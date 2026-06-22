@@ -16,7 +16,11 @@
 from typing import TYPE_CHECKING, Any, Dict, Literal, Optional
 
 import torch
-from transformers.initialization import no_init_weights
+
+try:
+    from transformers.initialization import no_init_weights
+except ImportError:
+    from transformers.modeling_utils import no_init_weights
 
 from ...arguments.arguments_types import OpsImplementationConfig
 from ...distributed.parallel_state import get_parallel_state

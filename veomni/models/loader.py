@@ -37,7 +37,10 @@ try:
 except ImportError:
     AutoModelForVision2Seq = AutoModelForImageTextToText
 
-from transformers.initialization import no_init_weights
+try:
+    from transformers.initialization import no_init_weights
+except ImportError:
+    from transformers.modeling_utils import no_init_weights
 
 from ..utils import logging
 from ..utils.env import get_env
