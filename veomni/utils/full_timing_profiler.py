@@ -15,8 +15,8 @@
 """Low-overhead JSONL timing profiler shared by VeOmni pretrain and verl RL.
 
 The profiler is environment-gated and intentionally has no dependency on wandb.
-It records CUDA events without synchronizing each section; synchronization happens
-once when a sampled step is flushed.
+It records accelerator events without synchronizing each section; synchronization
+happens once when a sampled step is flushed.
 """
 
 from __future__ import annotations
@@ -33,6 +33,13 @@ from typing import Any, Iterator
 import torch
 import torch.distributed as dist
 from torch import nn
+
+from .accelerator_timing import (
+    AcceleratorEvent,
+    cuda_nvtx_available,
+    record_accelerator_event,
+    synchronize_accelerator,
+)
 
 
 _GLOBAL_PROFILER: "FullTimingProfiler | None" = None
@@ -79,12 +86,8 @@ def _local_rank() -> int:
     return int(os.environ.get("LOCAL_RANK", os.environ.get("LOCAL_WORLD_RANK", "0")))
 
 
-def _record_event() -> torch.cuda.Event | None:
-    if not torch.cuda.is_available():
-        return None
-    event = torch.cuda.Event(enable_timing=True)
-    event.record()
-    return event
+def _record_event() -> AcceleratorEvent | None:
+    return record_accelerator_event()
 
 
 def _tensor_token_count(value: Any) -> int | None:
@@ -168,7 +171,7 @@ class FullTimingProfiler:
         annotate_this_rank = _rank_allowed_by_filter(annotation_rank_filter, self.rank, self.local_rank)
         self.emit_nvtx = (
             annotate_this_rank
-            and torch.cuda.is_available()
+            and cuda_nvtx_available()
             and _env_flag("VEOMNI_FULL_PROFILE_NVTX", annotate_default)
         )
         self.emit_record_function = annotate_this_rank and _env_flag(
@@ -183,7 +186,7 @@ class FullTimingProfiler:
         self.current_phase: str | None = None
         self.recording = False
         self._step_wall_start = 0.0
-        self._step_start_event: torch.cuda.Event | None = None
+        self._step_start_event: AcceleratorEvent | None = None
         self._step_annotation: dict[str, Any] | None = None
         self._step_metadata: dict[str, Any] = {}
         self._records: list[dict[str, Any]] = []
@@ -365,8 +368,7 @@ class FullTimingProfiler:
     def flush(self) -> None:
         if not self._records:
             return
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        synchronize_accelerator()
         for record in self._records:
             payload = self._payload_from_record(record)
             self._write_payload(record["record_type"], payload)
@@ -436,7 +438,7 @@ class FullTimingProfiler:
             return None
         label = self._annotation_label(record_type=record_type, section=section, metadata=metadata)
         token: dict[str, Any] = {"nvtx": False, "record_function": None}
-        if self.emit_nvtx and torch.cuda.is_available():
+        if self.emit_nvtx and cuda_nvtx_available():
             torch.cuda.nvtx.range_push(label)
             token["nvtx"] = True
         if emit_record_function:

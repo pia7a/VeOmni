@@ -26,6 +26,12 @@ from ....distributed.moe.timing import (
     record_moe_timing_span,
 )
 from ....distributed.parallel_state import get_parallel_state
+from ....utils.accelerator_timing import (
+    AcceleratorEvent,
+    accelerator_timing_available,
+    record_accelerator_event,
+    synchronize_accelerator,
+)
 from ._kernels.kernel.group_gemm import group_gemm_same_mn, group_gemm_same_nk
 from ._kernels.kernel.moe import expert_histogram, moe_gather, moe_scatter
 
@@ -35,13 +41,11 @@ _MOE_TIMING_CALL_INDEX = 0
 
 
 def _moe_timing_enabled() -> bool:
-    return bool(os.environ.get("VERL_MOE_TIMING_DIR")) and torch.cuda.is_available()
+    return bool(os.environ.get("VERL_MOE_TIMING_DIR")) and accelerator_timing_available()
 
 
-def _moe_timing_event() -> torch.cuda.Event:
-    event = torch.cuda.Event(enable_timing=True)
-    event.record()
-    return event
+def _moe_timing_event() -> AcceleratorEvent | None:
+    return record_accelerator_event()
 
 
 def _moe_timing_num_layers() -> int:
@@ -112,11 +116,11 @@ def flush_moe_timing_payload(current_step: int, num_layers: int | None = None) -
                 "num_layers_config": int(num_layers or _moe_timing_num_layers()),
                 "num_records": 0,
                 **span_payload,
-                "note": "CUDA-event span timings cover trainer-side EP MoE forward/backward components.",
+            "note": "Accelerator-event span timings cover trainer-side EP MoE forward/backward components.",
             }
         return {}
 
-    torch.cuda.synchronize()
+    synchronize_accelerator()
 
     configured_layers = num_layers or _moe_timing_num_layers()
     aggregates: dict[int, dict[str, Any]] = defaultdict(

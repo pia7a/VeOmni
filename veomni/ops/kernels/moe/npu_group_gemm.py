@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+import os
 from typing import List, Optional
 
 import torch
@@ -20,10 +21,57 @@ import torch.distributed as dist
 import torch_npu
 
 from ....distributed.moe.comm import all_to_all
+from ....distributed.moe.timing import (
+    current_full_profile_phase,
+    enter_moe_profile_range,
+    exit_moe_profile_range,
+    moe_timing_context,
+    moe_timing_enabled,
+    moe_timing_event,
+    record_moe_timing_span,
+)
 from ....distributed.moe.moe_utils import sort_chunks_by_idxs
 from ....distributed.parallel_state import get_parallel_state
 from ....utils.device import stream_synchronize
 from ._kernels.kernel.npu_group_gemm import npu_group_gemm
+
+
+_NPU_MOE_TIMING_CALL_INDEX = 0
+
+
+def _moe_timing_num_layers() -> int:
+    raw = os.environ.get("VERL_MOE_TIMING_NUM_LAYERS", "0")
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
+def _start_npu_moe_timing(
+    num_experts: int,
+    hidden_states: torch.Tensor,
+    selected_experts: torch.Tensor,
+    ep_group: Optional[dist.ProcessGroup],
+) -> dict[str, object] | None:
+    global _NPU_MOE_TIMING_CALL_INDEX
+    if not moe_timing_enabled():
+        return None
+
+    call_index = _NPU_MOE_TIMING_CALL_INDEX
+    _NPU_MOE_TIMING_CALL_INDEX += 1
+    num_layers = _moe_timing_num_layers()
+    ep_size = dist.get_world_size(ep_group) if ep_group is not None else 1
+    return {
+        "call_index": call_index,
+        "layer": call_index % num_layers if num_layers else None,
+        "num_layers": num_layers,
+        "num_experts": int(num_experts),
+        "ep_size": int(ep_size),
+        "tokens": int(hidden_states.shape[0]) if hidden_states.ndim > 1 else int(hidden_states.numel()),
+        "token_expert_assignments": int(selected_experts.numel()),
+        "top_k": int(selected_experts.shape[-1]) if selected_experts.ndim > 1 else 1,
+        "phase": current_full_profile_phase(),
+    }
 
 
 def _npu_fused_moe_forward(
@@ -76,42 +124,64 @@ def npu_ep_fused_moe_forward(
     Handles alltoall dispatch/combine for expert parallelism.
     """
     hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
+    timing_record = _start_npu_moe_timing(num_experts, hidden_states, selected_experts, ep_group)
     input_splits, output_splits, num_global_tokens_per_local_expert, num_global_sum_tokens_per_local_expert = (
         dispatch_preprocess(selected_experts, num_experts, ep_group)
     )
-    hidden_states, unpermute_indices = alltoall_dispatch(
-        hidden_states,
-        selected_experts,
-        input_splits,
-        output_splits,
-        num_experts,
-        num_global_tokens_per_local_expert,
-        ep_group,
-    )
+    with moe_timing_context(timing_record, component="all_to_all", section="pre_all_to_all"):
+        hidden_states, unpermute_indices = alltoall_dispatch(
+            hidden_states,
+            selected_experts,
+            input_splits,
+            output_splits,
+            num_experts,
+            num_global_tokens_per_local_expert,
+            ep_group,
+        )
 
     if fc1_1_2_weight is not None:
         fc1_weight = fc1_1_2_weight
     else:
         fc1_weight = torch.cat([fc1_1_weight, fc1_2_weight], dim=1)
     fc1_weight = fc1_weight.transpose(1, 2)
-    intermediate_hidden_states = npu_group_gemm(hidden_states, fc1_weight, num_global_sum_tokens_per_local_expert)
-    intermediate_activations = torch_npu.npu_swiglu(intermediate_hidden_states, dim=-1)
-    hidden_states = npu_group_gemm(
-        intermediate_activations, fc2_weight.transpose(1, 2), num_global_sum_tokens_per_local_expert
-    )
+    with moe_timing_context(timing_record, component="expert_compute", section="expert_compute"):
+        annotation = enter_moe_profile_range(
+            timing_record,
+            direction="forward",
+            component="expert_compute",
+            section="expert_compute",
+        )
+        timing_start = moe_timing_event() if timing_record is not None else None
+        try:
+            intermediate_hidden_states = npu_group_gemm(hidden_states, fc1_weight, num_global_sum_tokens_per_local_expert)
+            intermediate_activations = torch_npu.npu_swiglu(intermediate_hidden_states, dim=-1)
+            hidden_states = npu_group_gemm(
+                intermediate_activations, fc2_weight.transpose(1, 2), num_global_sum_tokens_per_local_expert
+            )
+        finally:
+            timing_end = moe_timing_event() if timing_record is not None else None
+            exit_moe_profile_range(annotation)
+        record_moe_timing_span(
+            timing_record,
+            direction="forward",
+            component="expert_compute",
+            section="expert_compute",
+            start_event=timing_start,
+            end_event=timing_end,
+        )
 
-    hidden_states = alltoall_combine(
-        hidden_states,
-        routing_weights,
-        unpermute_indices,
-        input_splits,
-        output_splits,
-        num_experts,
-        num_global_tokens_per_local_expert,
-        ep_group,
-    )
+    with moe_timing_context(timing_record, component="all_to_all", section="post_all_to_all"):
+        hidden_states = alltoall_combine(
+            hidden_states,
+            routing_weights,
+            unpermute_indices,
+            input_splits,
+            output_splits,
+            num_experts,
+            num_global_tokens_per_local_expert,
+            ep_group,
+        )
     return hidden_states
-
 
 def dispatch_preprocess(
     selected_experts: torch.Tensor,

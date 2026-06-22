@@ -1,4 +1,4 @@
-"""Lightweight MoE CUDA event spans shared by EP MoE components."""
+"""Lightweight MoE accelerator event spans shared by EP MoE components."""
 
 from __future__ import annotations
 
@@ -11,13 +11,21 @@ from typing import Any, Iterator
 import torch
 import torch.distributed as dist
 
+from ...utils.accelerator_timing import (
+    AcceleratorEvent,
+    accelerator_timing_available,
+    cuda_nvtx_available,
+    record_accelerator_event,
+    synchronize_accelerator,
+)
+
 
 _MOE_TIMING_CONTEXT_STACK: list[dict[str, Any]] = []
 _MOE_TIMING_SPANS: list[dict[str, Any]] = []
 
 
 def moe_timing_enabled() -> bool:
-    return bool(os.environ.get("VERL_MOE_TIMING_DIR")) and torch.cuda.is_available()
+    return bool(os.environ.get("VERL_MOE_TIMING_DIR")) and accelerator_timing_available()
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
@@ -105,7 +113,9 @@ def enter_moe_profile_range(
     )
     if not _rank_allowed(annotation_rank_filter, rank, local_rank):
         return None
-    emit_nvtx = torch.cuda.is_available() and _env_flag("VEOMNI_MOE_PROFILE_NVTX", _env_flag("VEOMNI_FULL_PROFILE_NVTX", default))
+    emit_nvtx = cuda_nvtx_available() and _env_flag(
+        "VEOMNI_MOE_PROFILE_NVTX", _env_flag("VEOMNI_FULL_PROFILE_NVTX", default)
+    )
     emit_record_function = _env_flag("VEOMNI_MOE_PROFILE_RECORD_FUNCTION", default)
     if not emit_nvtx and not emit_record_function:
         return None
@@ -147,12 +157,10 @@ def moe_profile_range(
         exit_moe_profile_range(token)
 
 
-def moe_timing_event() -> torch.cuda.Event | None:
+def moe_timing_event() -> AcceleratorEvent | None:
     if not moe_timing_enabled():
         return None
-    event = torch.cuda.Event(enable_timing=True)
-    event.record()
-    return event
+    return record_accelerator_event()
 
 
 @contextmanager
@@ -198,8 +206,8 @@ def record_moe_timing_span(
     direction: str,
     component: str,
     section: str,
-    start_event: torch.cuda.Event | None,
-    end_event: torch.cuda.Event | None,
+    start_event: AcceleratorEvent | None,
+    end_event: AcceleratorEvent | None,
 ) -> None:
     if meta is None or start_event is None or end_event is None:
         return
@@ -262,7 +270,7 @@ def flush_moe_timing_spans() -> dict[str, Any]:
     if not spans:
         return {}
 
-    torch.cuda.synchronize()
+    synchronize_accelerator()
     return {
         "span_layers": _sum_span_rows(spans, ["layer", "direction", "component", "section"]),
         "span_layers_by_phase": _sum_span_rows(spans, ["phase", "layer", "direction", "component", "section"]),
