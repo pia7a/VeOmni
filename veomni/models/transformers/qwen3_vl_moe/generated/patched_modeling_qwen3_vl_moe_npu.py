@@ -2459,17 +2459,21 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLMoePreTrainedModel, GenerationMi
                 loss = loss + self.config.text_config.router_aux_loss_coef * aux_loss.to(loss.device)
         # --- Patch.2 ---
 
-        return Qwen3VLMoeCausalLMOutputWithLogProbs(
-            loss=loss,
-            aux_loss=aux_loss,
-            logits=logits,
-            past_key_values=outputs.past_key_values,
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
-            rope_deltas=outputs.rope_deltas,
-            router_logits=getattr(outputs, "router_logits", None),
-            fused_linear_aux=fused_linear_aux,
-        )
+        output_kwargs = {
+            "loss": loss,
+            "aux_loss": aux_loss,
+            "logits": logits,
+            "past_key_values": outputs.past_key_values,
+            "hidden_states": outputs.hidden_states,
+            "attentions": outputs.attentions,
+            "rope_deltas": outputs.rope_deltas,
+            "router_logits": getattr(outputs, "router_logits", None),
+            "fused_linear_aux": fused_linear_aux,
+        }
+        output_fields = getattr(Qwen3VLMoeCausalLMOutputWithLogProbs, "__dataclass_fields__", {})
+        if output_fields:
+            output_kwargs = {key: value for key, value in output_kwargs.items() if key in output_fields}
+        return Qwen3VLMoeCausalLMOutputWithLogProbs(**output_kwargs)
 
     def prepare_inputs_for_generation(
         self,
