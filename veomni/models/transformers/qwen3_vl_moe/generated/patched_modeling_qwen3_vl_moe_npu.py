@@ -70,10 +70,21 @@ except ImportError:
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache
 from transformers.generation import GenerationMixin
-from transformers.integrations import (
-    use_kernel_forward_from_hub,
-    use_kernelized_func,
-)
+try:
+    from transformers.integrations import use_kernel_forward_from_hub
+except ImportError:
+
+    def use_kernel_forward_from_hub(*args, **kwargs):
+        return lambda cls: cls
+
+
+try:
+    from transformers.integrations import use_kernelized_func
+except ImportError:
+
+    def use_kernelized_func(*args, **kwargs):
+        return lambda cls: cls
+
 from transformers.masking_utils import create_causal_mask
 from transformers.modeling_flash_attention_utils import FlashAttentionKwargs
 from transformers.modeling_layers import GradientCheckpointingLayer
