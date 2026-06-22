@@ -63,7 +63,10 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import initialization as init
+try:
+    from transformers import initialization as init
+except ImportError:
+    import torch.nn.init as init
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache
 from transformers.generation import GenerationMixin
