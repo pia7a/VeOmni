@@ -550,6 +550,36 @@ def _get_attention_interface(attn_implementation: str) -> Callable:
     return ALL_ATTENTION_FUNCTIONS.get(attn_implementation) or eager_attention_forward
 
 
+def _create_causal_mask_compat(
+    config,
+    inputs_embeds,
+    attention_mask,
+    cache_position,
+    past_key_values,
+    position_ids,
+):
+    try:
+        return create_causal_mask(
+            config=config,
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            cache_position=cache_position,
+            past_key_values=past_key_values,
+            position_ids=position_ids,
+        )
+    except TypeError as exc:
+        if "inputs_embeds" not in str(exc):
+            raise
+        return create_causal_mask(
+            config=config,
+            input_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            cache_position=cache_position,
+            past_key_values=past_key_values,
+            position_ids=position_ids,
+        )
+
+
 # ======================================================================
 # [PATCHED FUNCTION] apply_rotary_pos_emb
 # Reason: OpSlot guard for NPU fused RoPE
@@ -1572,7 +1602,7 @@ class Qwen3VLMoeTextModel(Qwen3VLMoePreTrainedModel):
         else:
             text_position_ids = position_ids[0]
 
-        attention_mask = create_causal_mask(
+        attention_mask = _create_causal_mask_compat(
             config=self.config,
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
