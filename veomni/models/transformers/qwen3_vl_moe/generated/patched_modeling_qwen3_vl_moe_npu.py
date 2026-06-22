@@ -284,9 +284,7 @@ def _qwen3_vl_async_ulysses_attention_forward(
 
     query_states, key_states = apply_rotary_pos_emb(q, k, cos, sin)
 
-    attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
-        self.config._attn_implementation, eager_attention_forward
-    )
+    attention_interface = _get_attention_interface(self.config._attn_implementation)
     attn_output, attn_weights = attention_interface(
         self,
         query_states,
@@ -546,6 +544,12 @@ def eager_attention_forward(
     return attn_output, attn_weights
 
 
+def _get_attention_interface(attn_implementation: str) -> Callable:
+    if hasattr(ALL_ATTENTION_FUNCTIONS, "get_interface"):
+        return ALL_ATTENTION_FUNCTIONS.get_interface(attn_implementation, eager_attention_forward)
+    return ALL_ATTENTION_FUNCTIONS.get(attn_implementation) or eager_attention_forward
+
+
 # ======================================================================
 # [PATCHED FUNCTION] apply_rotary_pos_emb
 # Reason: OpSlot guard for NPU fused RoPE
@@ -651,9 +655,7 @@ class Qwen3VLMoeTextAttention(nn.Module):
             cache_kwargs = {"sin": sin, "cos": cos, "cache_position": cache_position}
             key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx, cache_kwargs)
 
-        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
-            self.config._attn_implementation, eager_attention_forward
-        )
+        attention_interface: Callable = _get_attention_interface(self.config._attn_implementation)
 
         attn_output, attn_weights = attention_interface(
             self,
@@ -857,9 +859,7 @@ class Qwen3VLMoeVisionAttention(nn.Module):
         key_states = key_states.transpose(0, 1).unsqueeze(0)
         value_states = value_states.transpose(0, 1).unsqueeze(0)
 
-        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
-            self.config._attn_implementation, eager_attention_forward
-        )
+        attention_interface: Callable = _get_attention_interface(self.config._attn_implementation)
 
         if is_flash_attention_requested(self.config):
             # --- Patch.1 ---
