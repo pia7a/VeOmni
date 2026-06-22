@@ -181,14 +181,35 @@ class MoERouterMonitorCallback(Callback):
         if self.timing_jsonl_path is None:
             return
 
+        payload: dict[str, Any] = {}
+        try:
+            from ...distributed.moe.timing import flush_moe_timing_spans
+
+            span_payload = flush_moe_timing_spans()
+            if span_payload:
+                payload.update(
+                    {
+                        "step": int(state.global_step),
+                        "num_records": 0,
+                        **span_payload,
+                        "note": "Accelerator-event span timings cover EP MoE forward/backward components.",
+                    }
+                )
+        except Exception as exc:
+            logger.warning_rank0(f"MoE span timing payload flush unavailable: {exc}")
+
         try:
             from ...ops.kernels.moe.group_gemm import flush_moe_timing_payload
-        except Exception as exc:
-            logger.warning_rank0(f"MoE timing payload flush unavailable: {exc}")
-            self.timing_jsonl_path = None
-            return
 
-        payload = flush_moe_timing_payload(current_step=state.global_step)
+            kernel_payload = flush_moe_timing_payload(current_step=state.global_step)
+            if kernel_payload:
+                payload.update(kernel_payload)
+        except Exception as exc:
+            if not payload:
+                logger.warning_rank0(f"MoE timing payload flush unavailable: {exc}")
+                self.timing_jsonl_path = None
+                return
+
         if not payload:
             return
 
