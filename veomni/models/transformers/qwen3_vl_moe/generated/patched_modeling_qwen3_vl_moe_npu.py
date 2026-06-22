@@ -1406,7 +1406,8 @@ class Qwen3VLMoeTextRotaryEmbedding(nn.Module):
 
         self.config = config
 
-        self.rope_type = self.config.rope_parameters["rope_type"]
+        rope_parameters = getattr(self.config, "rope_parameters", None) or getattr(self.config, "rope_scaling", None) or {}
+        self.rope_type = rope_parameters.get("rope_type", "default")
         rope_init_fn: Callable = self.compute_default_rope_parameters
         if self.rope_type != "default":
             rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type]
@@ -1415,7 +1416,7 @@ class Qwen3VLMoeTextRotaryEmbedding(nn.Module):
         self.register_buffer("inv_freq", inv_freq, persistent=False)
         self.register_buffer("original_inv_freq", inv_freq.clone(), persistent=False)
 
-        self.mrope_section = config.rope_parameters.get("mrope_section", [24, 20, 20])
+        self.mrope_section = rope_parameters.get("mrope_section", [24, 20, 20])
 
     @staticmethod
     def compute_default_rope_parameters(
@@ -1436,7 +1437,8 @@ class Qwen3VLMoeTextRotaryEmbedding(nn.Module):
             Tuple of (`torch.Tensor`, `float`), containing the inverse frequencies for the RoPE embeddings and the
             post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
         """
-        base = config.rope_parameters["rope_theta"]
+        rope_parameters = getattr(config, "rope_parameters", None) or {}
+        base = getattr(config, "rope_theta", rope_parameters.get("rope_theta", 10000.0))
         dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
 
         attention_factor = 1.0  # Unused in this type of RoPE
