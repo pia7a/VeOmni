@@ -52,6 +52,7 @@
 
 # Additional import blocks for patches
 import copy
+from contextlib import nullcontext
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache, partial
@@ -99,12 +100,51 @@ from transformers.models.qwen3_vl_moe.configuration_qwen3_vl_moe import (
 from transformers.processing_utils import Unpack
 from transformers.utils import (
     TransformersKwargs,
-    auto_docstring,
     can_return_tuple,
-    is_grouped_mm_available,
 )
-from transformers.utils.generic import is_flash_attention_requested, maybe_autocast, merge_with_config_defaults
-from transformers.utils.output_capturing import OutputRecorder, capture_outputs
+try:
+    from transformers.utils import is_grouped_mm_available
+except ImportError:
+
+    def is_grouped_mm_available():
+        return False
+
+try:
+    from transformers.utils.generic import is_flash_attention_requested, maybe_autocast, merge_with_config_defaults
+except ImportError:
+
+    def is_flash_attention_requested(config):
+        return "flash" in str(getattr(config, "_attn_implementation", "")).lower()
+
+    def maybe_autocast(device_type=None, enabled=True, **kwargs):
+        if not enabled:
+            return nullcontext()
+        return torch.autocast(device_type=device_type, enabled=enabled, **kwargs)
+
+    def merge_with_config_defaults(func):
+        return func
+
+try:
+    from transformers.utils.output_capturing import OutputRecorder, capture_outputs
+except ImportError:
+
+    class OutputRecorder:
+        def __init__(self, *args, **kwargs):
+            self.args = args
+            self.kwargs = kwargs
+
+    def capture_outputs(func):
+        return func
+
+
+def auto_docstring(obj=None, **kwargs):
+    if callable(obj) and not kwargs:
+        return obj
+
+    def decorator(target):
+        return target
+
+    return decorator
 
 from veomni.distributed.parallel_state import get_parallel_state
 from veomni.distributed.sequence_parallel import (
