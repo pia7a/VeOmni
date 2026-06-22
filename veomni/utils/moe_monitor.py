@@ -460,7 +460,12 @@ class MoERouterMonitor:
         max_vio, min_vio, avg_vio = vio["max_vio"], vio["min_vio"], vio["avg_vio"]
 
         metrics: Dict[str, Any] = {}
-        metrics[f"{prefix}/expert_load_heatmap"] = self.build_heatmap_image(load_matrix)
+        try:
+            metrics[f"{prefix}/expert_load_heatmap"] = self.build_heatmap_image(load_matrix)
+        except ImportError:
+            # Matplotlib is optional in lean runtime images; keep scalar imbalance
+            # metrics rather than failing a training step for the image summary.
+            pass
         for i in range(num_layers):
             metrics[f"{prefix}/max_vio/layer_{i}"] = max_vio[i].item()
             metrics[f"{prefix}/min_vio/layer_{i}"] = min_vio[i].item()
