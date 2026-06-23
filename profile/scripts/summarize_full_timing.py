@@ -979,18 +979,7 @@ def _plot_training_e2e_detailed_composition(plt: Any, fig_dir: Path, rows: list[
         component = str(row.get("component", ""))
         value = float(row.get("cuda_ms_sum", 0.0) or 0.0)
         pct = float(row.get("pct_of_train_step_total_cuda", 0.0) or 0.0)
-        ax.barh([0], [value], left=[left], label=component, color=colors.get(component, "#999999"))
-        if pct >= 3.0:
-            ax.text(
-                left + value / 2.0,
-                0,
-                f"{pct:.1f}%",
-                ha="center",
-                va="center",
-                color="white" if component != "FSDP/unattributed/residual" else "black",
-                fontsize=8,
-                fontweight="bold",
-            )
+        ax.barh([0], [value], left=[left], label=f"{component} ({pct:.1f}%)", color=colors.get(component, "#999999"))
         left += value
 
     ax.set_yticks([0])
