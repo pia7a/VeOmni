@@ -9,9 +9,12 @@ It writes per-layer CSV rows plus a JSON summary.  The predicted time follows
 the LAER-MoE model:
 
   T_comm = a2a_factor * V_comm * sum_{i,j,k}(S[i,j,k] / bw[i,k])
-  T_comp = (3 + F_ckpt) * max_k(tokens_on_rank[k] * V_comp / B_comp)
+  T_comp = (3 + F_ckpt) * max_k(tokens_on_rank[k] * V_comp / B_comp(tokens_on_rank[k]))
 
 For ordinary EP, S is nonzero only when k == expert_owner[j].
+When an expert benchmark curve is provided, B_comp(N) is interpolated from
+measured effective TFLOPS versus routed tokens; the scalar --b-comp-tflops
+formula remains available as a fallback.
 """
 
 from __future__ import annotations
@@ -124,6 +127,21 @@ def linear_interpolate(x: float, x0: float, y0: float, x1: float, y1: float) -> 
     if x1 == x0:
         return y0
     return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+
+
+def predict_expert_ms_from_tflops_curve(
+    expert_tflops_curve: list[tuple[float, float]] | None,
+    routed_tokens: float,
+    *,
+    v_comp_flops: float,
+    f_ckpt: int,
+) -> tuple[float, float]:
+    """Predict expert time by interpolating effective TFLOPS at routed_tokens."""
+    tflops = interpolate(expert_tflops_curve or [], routed_tokens)
+    if routed_tokens <= 0 or tflops <= 0:
+        return 0.0, 0.0
+    ms = (3 + int(f_ckpt)) * routed_tokens * v_comp_flops / (tflops * 1e12) * 1000.0
+    return ms, tflops
 
 
 def interpolate_pair_bandwidth(pair_curves: Any, src: int, dst: int, message_bytes: float) -> float:
@@ -507,7 +525,16 @@ def predict_row(
     use_curves = calibration_mode in {"auto", "curve"}
     bytes_per_peer = total_assignments * v_comm_bytes / max(1, ep_size * ep_size)
     comm_curve_ms = interpolate(comm_curve or [], bytes_per_peer) * a2a_factor if use_curves else 0.0
-    comp_curve_ms = interpolate(expert_curve or [], max_tokens) * (3 + int(f_ckpt)) if use_curves else 0.0
+    comp_curve_ms, comp_curve_tflops = (
+        predict_expert_ms_from_tflops_curve(
+            expert_curve,
+            max_tokens,
+            v_comp_flops=v_comp_flops,
+            f_ckpt=f_ckpt,
+        )
+        if use_curves
+        else (0.0, 0.0)
+    )
     split_item = (split_comm_by_layer or {}).get(str(routing.get("layer")))
     comm_split_ms = 0.0
     if use_curves and isinstance(split_item, dict):
@@ -525,6 +552,7 @@ def predict_row(
         "pred_comp_formula_ms": comp_formula_ms,
         "pred_comm_curve_ms": comm_curve_ms,
         "pred_comp_curve_ms": comp_curve_ms,
+        "comp_curve_effective_TFLOPS": comp_curve_tflops,
         "pred_comm_split_ms": comm_split_ms,
         "comm_curve_bytes_per_peer": bytes_per_peer,
         "comp_curve_tokens": max_tokens,
@@ -537,7 +565,7 @@ def predict_row(
                 else ("curve" if comm_curve_ms > 0 else ("pair_sum" if pair_bandwidth_curves else "formula"))
             )
         ),
-        "pred_comp_source": "curve" if comp_curve_ms > 0 else "formula",
+        "pred_comp_source": "tflops_curve" if comp_curve_ms > 0 else "formula",
         "max_tokens_per_rank": max_tokens,
         "mean_tokens_per_rank": mean_tokens,
         "min_tokens_per_rank": min(tokens_on_rank) if tokens_on_rank else 0,
@@ -562,6 +590,7 @@ def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
         "pred_comp_formula_ms",
         "pred_comm_curve_ms",
         "pred_comp_curve_ms",
+        "comp_curve_effective_TFLOPS",
         "pred_comm_split_ms",
         "pred_comm_pair_round_ms",
         "pred_comm_source",
@@ -802,7 +831,13 @@ def main() -> None:
     expert_curve = None
     comm_curve = None
     if args.calibration_mode != "formula":
-        expert_curve = interpolation_points(calib.get("expert_latency_curve"), "total_routed_tokens", "latency_ms_mean")
+        expert_curve = interpolation_points(
+            calib.get("expert_latency_curve"),
+            "total_routed_tokens",
+            "effective_expert_TFLOPS",
+        )
+        if not expert_curve:
+            expert_curve = interpolation_points(calib.get("expert_latency_curve"), "total_routed_tokens", "expert_tflops")
         comm_curve = interpolation_points(calib.get("all_to_all_latency_curve"), "bytes_per_peer", "global_latency_ms_mean")
     pair_bandwidth_curves = calib.get("pair_bandwidth_curves") if args.calibration_mode != "formula" else None
     split_comm_by_layer = calib.get("moe_all_to_all_split_latency_by_layer") if args.calibration_mode != "formula" else None
@@ -866,6 +901,7 @@ def main() -> None:
             "pred_comp_formula_ms": pred["pred_comp_formula_ms"],
             "pred_comm_curve_ms": pred["pred_comm_curve_ms"],
             "pred_comp_curve_ms": pred["pred_comp_curve_ms"],
+            "comp_curve_effective_TFLOPS": pred["comp_curve_effective_TFLOPS"],
             "pred_comm_split_ms": pred["pred_comm_split_ms"],
             "pred_comm_pair_round_ms": pred["pred_comm_pair_round_ms"],
             "pred_comm_source": pred["pred_comm_source"],

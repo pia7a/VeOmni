@@ -6,8 +6,8 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 from pathlib import Path
-from statistics import median
 from typing import Any
 
 
@@ -22,6 +22,30 @@ def _linear_fit(xs: list[float], ys: list[float]) -> tuple[float, float]:
     slope = sum((x - x_mean) * (y - y_mean) for x, y in zip(xs, ys, strict=True)) / denom
     intercept = y_mean - slope * x_mean
     return slope, intercept
+
+
+def _interpolate(points: list[tuple[float, float]], x: float) -> float:
+    if not points or x <= 0:
+        return 0.0
+    points = sorted(points)
+    if len(points) == 1:
+        return points[0][1]
+    if x <= points[0][0]:
+        (x0, y0), (x1, y1) = points[0], points[1]
+        return _linear_interpolate(x, x0, y0, x1, y1)
+    if x >= points[-1][0]:
+        (x0, y0), (x1, y1) = points[-2], points[-1]
+        return _linear_interpolate(x, x0, y0, x1, y1)
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        if x0 <= x <= x1:
+            return _linear_interpolate(x, x0, y0, x1, y1)
+    return points[-1][1]
+
+
+def _linear_interpolate(x: float, x0: float, y0: float, x1: float, y1: float) -> float:
+    if x1 == x0:
+        return y0
+    return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
 
 
 def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -42,51 +66,41 @@ def _plot_expert_curve(plt: Any, expert_json: Path, output_dir: Path) -> Path:
     xs = [float(row["total_routed_tokens"]) for row in curve]
     latency_ms = [float(row["latency_ms_mean"]) for row in curve]
     tflops = [float(row.get("effective_expert_TFLOPS") or row.get("expert_tflops")) for row in curve]
-
-    fit = data.get("expert_latency_linear_fit") or {}
-    slope = float(fit.get("slope_ms_per_token", 0.0) or 0.0)
-    intercept = float(fit.get("intercept_ms", 0.0) or 0.0)
-    if slope == 0.0 and intercept == 0.0:
-        slope, intercept = _linear_fit(xs, latency_ms)
-
-    flop_per_token = median(
-        tf * 1e12 * (lat_ms / 1000.0) / tokens
-        for tokens, lat_ms, tf in zip(xs, latency_ms, tflops, strict=True)
-        if tokens > 0 and lat_ms > 0 and tf > 0
-    )
-    fit_latency_ms = [max(1e-9, slope * x + intercept) for x in xs]
-    fit_tflops = [flop_per_token * x / (lat / 1000.0) / 1e12 for x, lat in zip(xs, fit_latency_ms, strict=True)]
+    points = sorted(zip(xs, tflops, strict=True))
+    dense_xs = [
+        math.exp(math.log(points[0][0]) + i * (math.log(points[-1][0]) - math.log(points[0][0])) / 199.0)
+        for i in range(200)
+    ]
+    dense_tflops = [_interpolate(points, x) for x in dense_xs]
 
     rows = []
-    for tokens, measured_latency, measured_tflops, pred_latency, pred_tflops in zip(
-        xs, latency_ms, tflops, fit_latency_ms, fit_tflops, strict=True
-    ):
+    for tokens, measured_latency, measured_tflops in zip(xs, latency_ms, tflops, strict=True):
         rows.append(
             {
                 "total_routed_tokens": tokens,
                 "tokens_per_expert_mean": tokens / 4.0,
                 "latency_ms_mean": measured_latency,
                 "effective_TFLOPS_measured": measured_tflops,
-                "latency_ms_linear_fit": pred_latency,
-                "effective_TFLOPS_from_latency_fit": pred_tflops,
+                "effective_TFLOPS_interpolated": _interpolate(points, tokens),
+                "model": "piecewise_linear_interpolation_of_effective_TFLOPS",
             }
         )
 
     _write_csv(output_dir / "expert_effective_tflops_fit.csv", rows)
 
     fig, ax = plt.subplots(figsize=(8.5, 5.2))
-    ax.plot(xs, tflops, "o-", label="Measured effective TFLOPS", color="#2563eb")
-    ax.plot(xs, fit_tflops, "--", label="From latency linear fit", color="#f97316")
+    ax.plot(dense_xs, dense_tflops, "-", label="Interpolated effective TFLOPS", color="#f97316")
+    ax.plot(xs, tflops, "o", label="Measured benchmark points", color="#2563eb")
     ax.set_xscale("log", base=2)
     ax.set_xlabel("Total routed tokens")
     ax.set_ylabel("Effective TFLOPS")
-    ax.set_title("Expert compute benchmark fit")
+    ax.set_title("Expert compute benchmark interpolation")
     ax.grid(True, which="both", alpha=0.25)
     ax.legend(frameon=False)
     ax.text(
         0.02,
         0.04,
-        f"latency fit: {slope:.3e} ms/token + {intercept:.3f} ms",
+        "prediction: T = FLOPs(tokens) / interp(TFLOPS_eff, tokens)",
         transform=ax.transAxes,
         fontsize=9,
         color="#374151",
