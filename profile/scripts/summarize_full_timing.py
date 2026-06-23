@@ -970,7 +970,7 @@ def _plot_training_e2e_detailed_composition(plt: Any, fig_dir: Path, rows: list[
     ax.set_yticks([0])
     ax.set_yticklabels([label], fontweight="bold")
     ax.set_xlabel("Time (ms)", fontweight="bold")
-    ax.set_title("End-to-end training CUDA composition", pad=10)
+    ax.set_title("End-to-end training NPU composition", pad=10)
     ax.set_xlim(0, total * 1.02)
     ax.grid(axis="x", alpha=0.2)
     handles, labels = ax.get_legend_handles_labels()
