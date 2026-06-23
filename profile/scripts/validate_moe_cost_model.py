@@ -86,15 +86,80 @@ def load_calibration(paths: list[Path] | None) -> dict[str, Any]:
     return merged
 
 
+def interpolation_points(curve: Any, x_key: str, y_key: str) -> list[tuple[float, float]]:
+    points: list[tuple[float, float]] = []
+    if not isinstance(curve, list):
+        return points
+    for item in curve:
+        if not isinstance(item, dict):
+            continue
+        x = as_float(item.get(x_key))
+        y = as_float(item.get(y_key))
+        if x > 0 and y > 0:
+            points.append((x, y))
+    return sorted(points)
+
+
+def interpolate(points: list[tuple[float, float]], x: float) -> float:
+    if not points or x <= 0:
+        return 0.0
+    if len(points) == 1:
+        x0, y0 = points[0]
+        return y0 * x / x0 if x0 > 0 else y0
+    if x <= points[0][0]:
+        x0, y0 = points[0]
+        x1, y1 = points[1]
+        return linear_interpolate(x, x0, y0, x1, y1)
+    if x >= points[-1][0]:
+        x0, y0 = points[-2]
+        x1, y1 = points[-1]
+        return linear_interpolate(x, x0, y0, x1, y1)
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        if x0 <= x <= x1:
+            return linear_interpolate(x, x0, y0, x1, y1)
+    return points[-1][1]
+
+
+def linear_interpolate(x: float, x0: float, y0: float, x1: float, y1: float) -> float:
+    if x1 == x0:
+        return y0
+    return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+
+
+def interpolate_pair_bandwidth(pair_curves: Any, src: int, dst: int, message_bytes: float) -> float:
+    if not isinstance(pair_curves, list) or message_bytes <= 0:
+        return 0.0
+    points: list[tuple[float, float]] = []
+    for curve in pair_curves:
+        if not isinstance(curve, dict):
+            continue
+        matrix = curve.get("bandwidth_matrix_GBps")
+        bytes_per_peer = as_float(curve.get("bytes_per_peer"))
+        if bytes_per_peer <= 0 or not isinstance(matrix, list):
+            continue
+        try:
+            bandwidth = float(matrix[src][dst])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if math.isfinite(bandwidth) and 0 < bandwidth < 1e11:
+            points.append((bytes_per_peer, bandwidth))
+    return interpolate(sorted(points), message_bytes)
+
+
 def bandwidth_gbps(
     src: int,
     dst: int,
     *,
     rank_to_node: list[int],
     matrix: list[list[float]] | None,
+    pair_bandwidth_curves: Any = None,
+    message_bytes: float = 0.0,
     intra_gbps: float,
     inter_gbps: float,
 ) -> float:
+    curve_bw = interpolate_pair_bandwidth(pair_bandwidth_curves, src, dst, message_bytes)
+    if curve_bw > 0:
+        return max(1e-12, curve_bw)
     if matrix is not None:
         return max(1e-12, float(matrix[src][dst]))
     if rank_to_node[src] == rank_to_node[dst]:
@@ -104,6 +169,24 @@ def bandwidth_gbps(
 
 def infer_rank_to_node(ep_size: int, ranks_per_node: int) -> list[int]:
     return [rank // max(1, ranks_per_node) for rank in range(ep_size)]
+
+
+def round_robin_matchings(world_size: int) -> list[list[tuple[int, int]]]:
+    if world_size <= 1:
+        return []
+    if world_size % 2 != 0:
+        raise ValueError("round_robin_matchings requires an even world_size")
+    ranks = list(range(world_size))
+    rounds: list[list[tuple[int, int]]] = []
+    for _ in range(world_size - 1):
+        pairs: list[tuple[int, int]] = []
+        for idx in range(world_size // 2):
+            src = ranks[idx]
+            dst = ranks[world_size - 1 - idx]
+            pairs.append((min(src, dst), max(src, dst)))
+        rounds.append(pairs)
+        ranks = [ranks[0]] + [ranks[-1]] + ranks[1:-1]
+    return rounds
 
 
 def add_matrix(a: list[list[int]] | None, b: list[list[int]]) -> list[list[int]]:
@@ -227,7 +310,7 @@ def add_routing_record(grouped: dict[tuple[int, int, int], dict[str, Any]], step
     row["token_expert_assignments"] += as_int(record.get("token_expert_assignments"))
 
 
-def load_profile_times(run_dir: Path, time_field: str) -> dict[tuple[int, int, int], dict[str, Any]]:
+def load_profile_times(run_dir: Path, time_field: str, profile_grain: str) -> dict[tuple[int, int, int], dict[str, Any]]:
     moe_dir = run_dir / "moe_timing"
     per_rank: dict[tuple[int, int, int, int, str], float] = defaultdict(float)
     per_rank_sections: dict[tuple[int, int, int, int, str], float] = defaultdict(float)
@@ -271,6 +354,10 @@ def load_profile_times(run_dir: Path, time_field: str) -> dict[tuple[int, int, i
                 elif direction == "backward":
                     per_rank_sections[(step, micro_batch, layer, rank, "expert_backward")] += ms
 
+    if profile_grain == "layer_step":
+        per_rank = rollup_per_rank_to_layer_step(per_rank)
+        per_rank_sections = rollup_per_rank_to_layer_step(per_rank_sections)
+
     keys = {(step, micro_batch, layer) for step, micro_batch, layer, _rank, _name in per_rank}
     out: dict[tuple[int, int, int], dict[str, Any]] = {}
     for key in sorted(keys):
@@ -295,6 +382,15 @@ def load_profile_times(run_dir: Path, time_field: str) -> dict[tuple[int, int, i
     return out
 
 
+def rollup_per_rank_to_layer_step(
+    values: dict[tuple[int, int, int, int, str], float],
+) -> dict[tuple[int, int, int, int, str], float]:
+    rolled: dict[tuple[int, int, int, int, str], float] = defaultdict(float)
+    for (step, _micro_batch, layer, rank, name), value in values.items():
+        rolled[(step, -1, layer, rank, name)] += float(value)
+    return rolled
+
+
 def predict_row(
     routing: dict[str, Any],
     *,
@@ -308,6 +404,12 @@ def predict_row(
     bw_matrix: list[list[float]] | None,
     intra_gbps: float,
     inter_gbps: float,
+    pair_bandwidth_curves: Any = None,
+    pair_comm_aggregation: str = "sum",
+    expert_curve: list[tuple[float, float]] | None = None,
+    comm_curve: list[tuple[float, float]] | None = None,
+    split_comm_by_layer: dict[str, Any] | None = None,
+    calibration_mode: str = "auto",
 ) -> dict[str, Any]:
     ep_size = int(routing["ep_size"])
     v_comm_bytes = hidden_size * dtype_bytes
@@ -316,6 +418,7 @@ def predict_row(
     comm_ms = 0.0
     total_assignments = 0
     tokens_on_rank = [0 for _ in range(ep_size)]
+    rank_to_rank_matrix = [[0 for _ in range(ep_size)] for _ in range(ep_size)]
     rank_to_rank_counts = routing.get("rank_to_rank_counts")
     if rank_to_rank_counts:
         for src, src_row in enumerate(rank_to_rank_counts):
@@ -323,11 +426,14 @@ def predict_row(
                 count = int(count)
                 if count == 0:
                     continue
+                rank_to_rank_matrix[src][dst] += count
                 bw = bandwidth_gbps(
                     src,
                     dst,
                     rank_to_node=rank_to_node,
                     matrix=bw_matrix,
+                    pair_bandwidth_curves=pair_bandwidth_curves,
+                    message_bytes=count * v_comm_bytes,
                     intra_gbps=intra_gbps,
                     inter_gbps=inter_gbps,
                 )
@@ -344,26 +450,94 @@ def predict_row(
                 if count == 0:
                     continue
                 dst = owner[expert_id]
+                rank_to_rank_matrix[src][dst] += count
                 bw = bandwidth_gbps(
                     src,
                     dst,
                     rank_to_node=rank_to_node,
                     matrix=bw_matrix,
+                    pair_bandwidth_curves=pair_bandwidth_curves,
+                    message_bytes=count * v_comm_bytes,
                     intra_gbps=intra_gbps,
                     inter_gbps=inter_gbps,
                 )
                 comm_ms += count * v_comm_bytes / (bw * 1e9) * 1000.0
                 tokens_on_rank[dst] += count
                 total_assignments += count
-    comm_ms *= a2a_factor
-
     max_tokens = max(tokens_on_rank) if tokens_on_rank else 0
     mean_tokens = sum(tokens_on_rank) / len(tokens_on_rank) if tokens_on_rank else 0.0
-    comp_ms = (3 + int(f_ckpt)) * max_tokens * v_comp_flops / (max(1e-12, b_comp_tflops) * 1e12) * 1000.0
+    comm_pair_round_ms = 0.0
+    if pair_bandwidth_curves and pair_comm_aggregation == "round_max":
+        for matching in round_robin_matchings(ep_size):
+            round_times = []
+            for src, dst in matching:
+                bytes_ab = rank_to_rank_matrix[src][dst] * v_comm_bytes
+                bytes_ba = rank_to_rank_matrix[dst][src] * v_comm_bytes
+                time_ab = 0.0
+                time_ba = 0.0
+                if bytes_ab > 0:
+                    bw_ab = bandwidth_gbps(
+                        src,
+                        dst,
+                        rank_to_node=rank_to_node,
+                        matrix=bw_matrix,
+                        pair_bandwidth_curves=pair_bandwidth_curves,
+                        message_bytes=bytes_ab,
+                        intra_gbps=intra_gbps,
+                        inter_gbps=inter_gbps,
+                    )
+                    time_ab = bytes_ab / (bw_ab * 1e9) * 1000.0
+                if bytes_ba > 0:
+                    bw_ba = bandwidth_gbps(
+                        dst,
+                        src,
+                        rank_to_node=rank_to_node,
+                        matrix=bw_matrix,
+                        pair_bandwidth_curves=pair_bandwidth_curves,
+                        message_bytes=bytes_ba,
+                        intra_gbps=intra_gbps,
+                        inter_gbps=inter_gbps,
+                    )
+                    time_ba = bytes_ba / (bw_ba * 1e9) * 1000.0
+                round_times.append(max(time_ab, time_ba))
+            comm_pair_round_ms += max(round_times) if round_times else 0.0
+    comm_formula_ms = (comm_pair_round_ms if comm_pair_round_ms > 0 else comm_ms) * a2a_factor
+    comp_formula_ms = (3 + int(f_ckpt)) * max_tokens * v_comp_flops / (max(1e-12, b_comp_tflops) * 1e12) * 1000.0
+
+    use_curves = calibration_mode in {"auto", "curve"}
+    bytes_per_peer = total_assignments * v_comm_bytes / max(1, ep_size * ep_size)
+    comm_curve_ms = interpolate(comm_curve or [], bytes_per_peer) * a2a_factor if use_curves else 0.0
+    comp_curve_ms = interpolate(expert_curve or [], max_tokens) * (3 + int(f_ckpt)) if use_curves else 0.0
+    split_item = (split_comm_by_layer or {}).get(str(routing.get("layer")))
+    comm_split_ms = 0.0
+    if use_curves and isinstance(split_item, dict):
+        pair_ms = as_float(split_item.get("pair_ms"))
+        if pair_ms > 0:
+            comm_split_ms = pair_ms * float(a2a_factor) / 2.0
+    comm_ms = comm_split_ms if comm_split_ms > 0 else (comm_curve_ms if comm_curve_ms > 0 else comm_formula_ms)
+    comp_ms = comp_curve_ms if comp_curve_ms > 0 else comp_formula_ms
 
     return {
         "pred_comm_ms": comm_ms,
         "pred_comp_ms": comp_ms,
+        "pred_comm_formula_ms": comm_formula_ms,
+        "pred_comm_pair_round_ms": comm_pair_round_ms * a2a_factor,
+        "pred_comp_formula_ms": comp_formula_ms,
+        "pred_comm_curve_ms": comm_curve_ms,
+        "pred_comp_curve_ms": comp_curve_ms,
+        "pred_comm_split_ms": comm_split_ms,
+        "comm_curve_bytes_per_peer": bytes_per_peer,
+        "comp_curve_tokens": max_tokens,
+        "pred_comm_source": (
+            "split"
+            if comm_split_ms > 0
+            else (
+                "pair_round_max"
+                if comm_pair_round_ms > 0
+                else ("curve" if comm_curve_ms > 0 else ("pair_sum" if pair_bandwidth_curves else "formula"))
+            )
+        ),
+        "pred_comp_source": "curve" if comp_curve_ms > 0 else "formula",
         "max_tokens_per_rank": max_tokens,
         "mean_tokens_per_rank": mean_tokens,
         "min_tokens_per_rank": min(tokens_on_rank) if tokens_on_rank else 0,
@@ -384,6 +558,16 @@ def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
         "prof_comm_ms",
         "pred_comp_ms",
         "prof_comp_ms",
+        "pred_comm_formula_ms",
+        "pred_comp_formula_ms",
+        "pred_comm_curve_ms",
+        "pred_comp_curve_ms",
+        "pred_comm_split_ms",
+        "pred_comm_pair_round_ms",
+        "pred_comm_source",
+        "pred_comp_source",
+        "comm_curve_bytes_per_peer",
+        "comp_curve_tokens",
         "pred_comm_ratio",
         "prof_comm_ratio",
         "pred_comp_ratio",
@@ -459,6 +643,9 @@ def summarize(rows: list[dict[str, Any]], args: argparse.Namespace) -> dict[str,
         "f_ckpt": args.f_ckpt,
         "b_comp_tflops": args.b_comp_tflops,
         "profile_time_field": args.profile_time_field,
+        "profile_grain": args.profile_grain,
+        "calibration_mode": args.calibration_mode,
+        "pair_comm_aggregation": args.pair_comm_aggregation,
         "intra_node_bandwidth_GBps": args.intra_node_bandwidth_gbps,
         "inter_node_bandwidth_GBps": args.inter_node_bandwidth_gbps,
         "overall_comm_mape": mean_nonzero(comm_mapes),
@@ -480,6 +667,24 @@ def summarize(rows: list[dict[str, Any]], args: argparse.Namespace) -> dict[str,
         "prof_expert_forward_ms_mean": mean_nonzero([as_float(row.get("prof_expert_forward_ms")) for row in rows]),
         "prof_expert_backward_ms_mean": mean_nonzero([as_float(row.get("prof_expert_backward_ms")) for row in rows]),
         "routing_sources": dict(sorted(routing_sources.items())),
+        "prediction_sources": {
+            "comm": dict(
+                sorted(
+                    {
+                        source: sum(1 for row in rows if row.get("pred_comm_source") == source)
+                        for source in {str(row.get("pred_comm_source", "unknown")) for row in rows}
+                    }.items()
+                )
+            ),
+            "comp": dict(
+                sorted(
+                    {
+                        source: sum(1 for row in rows if row.get("pred_comp_source") == source)
+                        for source in {str(row.get("pred_comp_source", "unknown")) for row in rows}
+                    }.items()
+                )
+            ),
+        },
         "worst_comm_error": {
             "layer_id": worst_comm.get("layer_id"),
             "iter": worst_comm.get("iter"),
@@ -524,6 +729,27 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--inter-node-bandwidth-gbps", type=float)
     parser.add_argument("--ranks-per-node", type=int, default=8)
     parser.add_argument("--routing-phase", default="forward", choices=("forward", "backward", "None", "all"))
+    parser.add_argument(
+        "--profile-grain",
+        default="call",
+        choices=("call", "layer_step"),
+        help=(
+            "call compares each recorded MoE call. layer_step sums all profile calls for the same step/layer; "
+            "use it with --routing-phase forward for activation-checkpointed full-layer validation."
+        ),
+    )
+    parser.add_argument(
+        "--calibration-mode",
+        default="auto",
+        choices=("auto", "formula", "curve"),
+        help="auto uses calibration curves when present, otherwise LAER formula with scalar bandwidth/TFLOPS.",
+    )
+    parser.add_argument(
+        "--pair-comm-aggregation",
+        default="sum",
+        choices=("sum", "round_max"),
+        help="Aggregation for pair_bandwidth_curves: sum follows the LAER pair sum; round_max models all-to-all pair parallelism.",
+    )
     parser.add_argument(
         "--routing-source",
         default="auto",
@@ -573,9 +799,16 @@ def main() -> None:
         or calib.get("bandwidth_matrix_GBps")
         or calib.get("bandwidth_matrix_gbps")
     )
+    expert_curve = None
+    comm_curve = None
+    if args.calibration_mode != "formula":
+        expert_curve = interpolation_points(calib.get("expert_latency_curve"), "total_routed_tokens", "latency_ms_mean")
+        comm_curve = interpolation_points(calib.get("all_to_all_latency_curve"), "bytes_per_peer", "global_latency_ms_mean")
+    pair_bandwidth_curves = calib.get("pair_bandwidth_curves") if args.calibration_mode != "formula" else None
+    split_comm_by_layer = calib.get("moe_all_to_all_split_latency_by_layer") if args.calibration_mode != "formula" else None
 
     routing = load_routing(args.run_dir, args.routing_phase, args.routing_source)
-    profile = load_profile_times(args.run_dir, args.profile_time_field)
+    profile = load_profile_times(args.run_dir, args.profile_time_field, args.profile_grain)
     if not routing:
         raise SystemExit(
             f"No routing records found under {args.run_dir / 'moe_validator'} or {args.run_dir / 'moe_monitor'}. "
@@ -598,6 +831,12 @@ def main() -> None:
             bw_matrix=bw_matrix,
             intra_gbps=float(args.intra_node_bandwidth_gbps),
             inter_gbps=float(args.inter_node_bandwidth_gbps),
+            pair_bandwidth_curves=pair_bandwidth_curves,
+            pair_comm_aggregation=args.pair_comm_aggregation,
+            expert_curve=expert_curve,
+            comm_curve=comm_curve,
+            split_comm_by_layer=split_comm_by_layer,
+            calibration_mode=args.calibration_mode,
         )
         prof = profile.get(key, profile.get((key[0], -1, key[2]), {}))
         prof_comm = as_float(prof.get("prof_comm_pure_ms"))
@@ -623,6 +862,16 @@ def main() -> None:
             "prof_comm_ms": prof_comm,
             "pred_comp_ms": pred["pred_comp_ms"],
             "prof_comp_ms": prof_comp,
+            "pred_comm_formula_ms": pred["pred_comm_formula_ms"],
+            "pred_comp_formula_ms": pred["pred_comp_formula_ms"],
+            "pred_comm_curve_ms": pred["pred_comm_curve_ms"],
+            "pred_comp_curve_ms": pred["pred_comp_curve_ms"],
+            "pred_comm_split_ms": pred["pred_comm_split_ms"],
+            "pred_comm_pair_round_ms": pred["pred_comm_pair_round_ms"],
+            "pred_comm_source": pred["pred_comm_source"],
+            "pred_comp_source": pred["pred_comp_source"],
+            "comm_curve_bytes_per_peer": pred["comm_curve_bytes_per_peer"],
+            "comp_curve_tokens": pred["comp_curve_tokens"],
             "pred_comm_ratio": pred["pred_comm_ms"] / pred_total if pred_total > 0 else 0.0,
             "prof_comm_ratio": prof_comm / prof_total if prof_total > 0 else 0.0,
             "pred_comp_ratio": pred["pred_comp_ms"] / pred_total if pred_total > 0 else 0.0,
