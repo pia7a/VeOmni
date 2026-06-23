@@ -424,6 +424,9 @@ def summarize(rows: list[dict[str, Any]], args: argparse.Namespace) -> dict[str,
     comp_mapes = [as_float(row.get("comp_mape")) for row in rows if as_float(row.get("prof_comp_ms")) > 0]
     worst_comm = max(rows, key=lambda row: as_float(row.get("comm_mape")), default={})
     worst_comp = max(rows, key=lambda row: as_float(row.get("comp_mape")), default={})
+    routing_sources: dict[str, int] = defaultdict(int)
+    for row in rows:
+        routing_sources[str(row.get("routing_source", "unknown"))] += 1
     return {
         "run_dir": str(args.run_dir),
         "row_count": len(rows),
@@ -438,6 +441,17 @@ def summarize(rows: list[dict[str, Any]], args: argparse.Namespace) -> dict[str,
         "inter_node_bandwidth_GBps": args.inter_node_bandwidth_gbps,
         "overall_comm_mape": mean_nonzero(comm_mapes),
         "overall_comp_mape": mean_nonzero(comp_mapes),
+        "prof_comm_ms_mean": mean_nonzero([as_float(row.get("prof_comm_ms")) for row in rows]),
+        "prof_comm_region_ms_mean": mean_nonzero([as_float(row.get("prof_comm_region_ms")) for row in rows]),
+        "prof_comm_region_minus_pure_ms_mean": mean_nonzero(
+            [as_float(row.get("prof_comm_region_minus_pure_ms")) for row in rows]
+        ),
+        "prof_dispatch_a2a_ms_mean": mean_nonzero([as_float(row.get("prof_dispatch_a2a_ms")) for row in rows]),
+        "prof_combine_a2a_ms_mean": mean_nonzero([as_float(row.get("prof_combine_a2a_ms")) for row in rows]),
+        "prof_backward_a2a_ms_mean": mean_nonzero([as_float(row.get("prof_backward_a2a_ms")) for row in rows]),
+        "prof_expert_forward_ms_mean": mean_nonzero([as_float(row.get("prof_expert_forward_ms")) for row in rows]),
+        "prof_expert_backward_ms_mean": mean_nonzero([as_float(row.get("prof_expert_backward_ms")) for row in rows]),
+        "routing_sources": dict(sorted(routing_sources.items())),
         "worst_comm_error": {
             "layer_id": worst_comm.get("layer_id"),
             "iter": worst_comm.get("iter"),
