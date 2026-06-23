@@ -34,6 +34,13 @@ def _env_flag(name: str, default: bool = False) -> bool:
         return default
     return raw.lower() in {"1", "true", "yes", "on", "y"}
 
+def _sync_timing_events() -> bool:
+    return _env_flag(
+        "VEOMNI_MOE_TIMING_SYNC_EVENTS",
+        _env_flag("VEOMNI_MOE_TIMING_SYNC_SPANS", False),
+    )
+
+
 
 def _torch_profiler_requested() -> bool:
     return _env_flag("VEOMNI_TORCH_PROFILE_ENABLE", False) or _env_flag("VERL_TORCH_PROFILE_ENABLE", False)
@@ -160,6 +167,8 @@ def moe_profile_range(
 def moe_timing_event() -> AcceleratorEvent | None:
     if not moe_timing_enabled():
         return None
+    if _sync_timing_events():
+        synchronize_accelerator()
     return record_accelerator_event()
 
 
