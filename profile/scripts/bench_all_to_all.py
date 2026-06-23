@@ -158,6 +158,15 @@ def aggregate_scope(group_summaries: dict[str, dict[str, float]], prefix: str) -
     return statistics.fmean(values) if values else 0.0
 
 
+def aggregate_scope_laer(group_summaries: dict[str, dict[str, float]], prefix: str) -> float:
+    values = [
+        float(row["GBps_mean"]) * float(row.get("rank_count", 0.0) or 0.0)
+        for name, row in group_summaries.items()
+        if name.startswith(prefix) and row
+    ]
+    return statistics.fmean(values) if values else 0.0
+
+
 def build_bandwidth_matrix(world_size: int, ranks_per_node: int, intra_gbps: float, inter_gbps: float) -> list[list[float]]:
     matrix: list[list[float]] = []
     for src in range(world_size):
@@ -252,6 +261,9 @@ def main() -> None:
         intra_gbps = aggregate_scope(group_summaries, "intra_node")
         inter_gbps = aggregate_scope(group_summaries, "inter_node")
         global_gbps = aggregate_scope(group_summaries, "global")
+        laer_intra_gbps = aggregate_scope_laer(group_summaries, "intra_node")
+        laer_inter_gbps = aggregate_scope_laer(group_summaries, "inter_node")
+        laer_global_gbps = aggregate_scope_laer(group_summaries, "global")
         payload: dict[str, Any] = {
             "benchmark": "all_to_all",
             "timestamp": datetime.now().isoformat(timespec="seconds"),
@@ -267,6 +279,9 @@ def main() -> None:
             "effective_bandwidth_GBps": global_gbps,
             "intra_node_bandwidth_GBps": intra_gbps or global_gbps,
             "inter_node_bandwidth_GBps": inter_gbps or global_gbps,
+            "laer_model_effective_bandwidth_GBps": laer_global_gbps or global_gbps,
+            "laer_model_intra_node_bandwidth_GBps": laer_intra_gbps or intra_gbps or global_gbps,
+            "laer_model_inter_node_bandwidth_GBps": laer_inter_gbps or inter_gbps or global_gbps,
             "group_summaries": group_summaries,
             "group_records": group_records,
         }
@@ -276,6 +291,12 @@ def main() -> None:
                 args.ranks_per_node,
                 float(payload["intra_node_bandwidth_GBps"]),
                 float(payload["inter_node_bandwidth_GBps"]),
+            )
+            payload["laer_model_bandwidth_matrix_GBps"] = build_bandwidth_matrix(
+                world_size,
+                args.ranks_per_node,
+                float(payload["laer_model_intra_node_bandwidth_GBps"]),
+                float(payload["laer_model_inter_node_bandwidth_GBps"]),
             )
         args.output_json.parent.mkdir(parents=True, exist_ok=True)
         args.output_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")

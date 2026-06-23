@@ -525,14 +525,25 @@ def main() -> None:
         100.0,
     )
     args.intra_node_bandwidth_gbps = args.intra_node_bandwidth_gbps or as_float(
-        calib.get("intra_node_bandwidth_GBps", calib.get("intra_node_bandwidth_gbps")),
-        as_float(calib.get("effective_bandwidth_GBps"), 300.0),
+        calib.get(
+            "laer_model_intra_node_bandwidth_GBps",
+            calib.get("intra_node_bandwidth_GBps", calib.get("intra_node_bandwidth_gbps")),
+        ),
+        as_float(calib.get("laer_model_effective_bandwidth_GBps", calib.get("effective_bandwidth_GBps")), 300.0),
     )
     args.inter_node_bandwidth_gbps = args.inter_node_bandwidth_gbps or as_float(
-        calib.get("inter_node_bandwidth_GBps", calib.get("inter_node_bandwidth_gbps")),
-        as_float(calib.get("effective_bandwidth_GBps"), 100.0),
+        calib.get(
+            "laer_model_inter_node_bandwidth_GBps",
+            calib.get("inter_node_bandwidth_GBps", calib.get("inter_node_bandwidth_gbps")),
+        ),
+        as_float(calib.get("laer_model_effective_bandwidth_GBps", calib.get("effective_bandwidth_GBps")), 100.0),
     )
-    bw_matrix = calib.get("bandwidth_matrix_GBps") or calib.get("bandwidth_matrix_gbps")
+    bw_matrix = (
+        calib.get("laer_model_bandwidth_matrix_GBps")
+        or calib.get("laer_model_bandwidth_matrix_gbps")
+        or calib.get("bandwidth_matrix_GBps")
+        or calib.get("bandwidth_matrix_gbps")
+    )
 
     routing = load_routing(args.run_dir, args.routing_phase, args.routing_source)
     profile = load_profile_times(args.run_dir, args.profile_time_field)
