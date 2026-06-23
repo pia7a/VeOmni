@@ -115,11 +115,14 @@ def add_matrix(a: list[list[int]] | None, b: list[list[int]]) -> list[list[int]]
     return a
 
 
-def load_routing(run_dir: Path, routing_phase: str) -> dict[tuple[int, int, int], dict[str, Any]]:
+def load_routing(run_dir: Path, routing_phase: str, routing_source: str) -> dict[tuple[int, int, int], dict[str, Any]]:
+    if routing_source == "monitor":
+        return load_monitor_routing(run_dir)
+
     validator_dir = run_dir / "moe_validator"
     grouped: dict[tuple[int, int, int], dict[str, Any]] = {}
     if not validator_dir.exists():
-        return grouped
+        return load_monitor_routing(run_dir) if routing_source == "auto" else grouped
 
     seen_for_phase = 0
     fallback_records: list[tuple[int, dict[str, Any]]] = []
@@ -136,6 +139,63 @@ def load_routing(run_dir: Path, routing_phase: str) -> dict[tuple[int, int, int]
         for step, record in fallback_records:
             add_routing_record(grouped, step, record)
 
+    if not grouped and routing_source == "auto":
+        return load_monitor_routing(run_dir)
+    return grouped
+
+
+def load_monitor_routing(run_dir: Path) -> dict[tuple[int, int, int], dict[str, Any]]:
+    """Fallback for older runs that only have monitor-level S[src,dst].
+
+    MoERouterMonitor emits rank_to_rank_token_expert_counts with shape
+    [layer][src_rank][dst_rank].  This is not the full R[src_rank, expert_id],
+    but for ordinary contiguous EP it is exactly sum_j S[src,j,dst], which is
+    sufficient for the LAER-MoE communication model and for tokens_on_rank.
+    """
+
+    monitor_dir = run_dir / "moe_monitor"
+    grouped: dict[tuple[int, int, int], dict[str, Any]] = {}
+    if not monitor_dir.exists():
+        return grouped
+
+    for payload in iter_jsonl(monitor_dir.glob("moe_monitor_rank*.jsonl")):
+        step = as_int(payload.get("step"))
+        counts_by_layer = payload.get("rank_to_rank_token_expert_counts") or []
+        if counts_by_layer and isinstance(counts_by_layer[0], list) and counts_by_layer[0]:
+            if isinstance(counts_by_layer[0][0], int):
+                counts_by_layer = [counts_by_layer]
+        num_layers = as_int(payload.get("num_layers"), len(counts_by_layer))
+        num_experts = as_int(payload.get("num_experts"))
+        ep_size = as_int(payload.get("expert_parallel_size"))
+        for layer, matrix in enumerate(counts_by_layer):
+            if not matrix:
+                continue
+            rank_to_rank_counts = [[int(value) for value in row] for row in matrix]
+            if ep_size <= 0:
+                ep_size = len(rank_to_rank_counts)
+            tokens_on_rank = [0 for _ in range(ep_size)]
+            total_assignments = 0
+            for src_row in rank_to_rank_counts:
+                for dst, count in enumerate(src_row):
+                    if dst < ep_size:
+                        tokens_on_rank[dst] += int(count)
+                    total_assignments += int(count)
+            grouped[(step, -1, layer)] = {
+                "step": step,
+                "micro_batch": -1,
+                "layer": layer,
+                "rank_to_rank_counts": rank_to_rank_counts,
+                "routing_histogram": None,
+                "expert_owner": [],
+                "ep_size": ep_size,
+                "num_experts": num_experts,
+                "num_layers": num_layers,
+                "records": 1,
+                "tokens": 0,
+                "token_expert_assignments": total_assignments,
+                "tokens_on_rank": tokens_on_rank,
+                "routing_source": "moe_monitor_rank_to_rank_token_expert_counts",
+            }
     return grouped
 
 
@@ -247,36 +307,54 @@ def predict_row(
     intra_gbps: float,
     inter_gbps: float,
 ) -> dict[str, Any]:
-    hist: list[list[int]] = routing["routing_histogram"]
-    owner: list[int] = [int(value) for value in routing["expert_owner"]]
     ep_size = int(routing["ep_size"])
     v_comm_bytes = hidden_size * dtype_bytes
     v_comp_flops = 6 * hidden_size * intermediate_size
 
     comm_ms = 0.0
     total_assignments = 0
-    for src, src_row in enumerate(hist):
-        for expert_id, count in enumerate(src_row):
-            count = int(count)
-            if count == 0:
-                continue
-            dst = owner[expert_id]
-            bw = bandwidth_gbps(
-                src,
-                dst,
-                rank_to_node=rank_to_node,
-                matrix=bw_matrix,
-                intra_gbps=intra_gbps,
-                inter_gbps=inter_gbps,
-            )
-            comm_ms += count * v_comm_bytes / (bw * 1e9) * 1000.0
-            total_assignments += count
+    tokens_on_rank = [0 for _ in range(ep_size)]
+    rank_to_rank_counts = routing.get("rank_to_rank_counts")
+    if rank_to_rank_counts:
+        for src, src_row in enumerate(rank_to_rank_counts):
+            for dst, count in enumerate(src_row):
+                count = int(count)
+                if count == 0:
+                    continue
+                bw = bandwidth_gbps(
+                    src,
+                    dst,
+                    rank_to_node=rank_to_node,
+                    matrix=bw_matrix,
+                    intra_gbps=intra_gbps,
+                    inter_gbps=inter_gbps,
+                )
+                comm_ms += count * v_comm_bytes / (bw * 1e9) * 1000.0
+                if dst < ep_size:
+                    tokens_on_rank[dst] += count
+                total_assignments += count
+    else:
+        hist: list[list[int]] = routing["routing_histogram"]
+        owner: list[int] = [int(value) for value in routing["expert_owner"]]
+        for src, src_row in enumerate(hist):
+            for expert_id, count in enumerate(src_row):
+                count = int(count)
+                if count == 0:
+                    continue
+                dst = owner[expert_id]
+                bw = bandwidth_gbps(
+                    src,
+                    dst,
+                    rank_to_node=rank_to_node,
+                    matrix=bw_matrix,
+                    intra_gbps=intra_gbps,
+                    inter_gbps=inter_gbps,
+                )
+                comm_ms += count * v_comm_bytes / (bw * 1e9) * 1000.0
+                tokens_on_rank[dst] += count
+                total_assignments += count
     comm_ms *= a2a_factor
 
-    tokens_on_rank = [0 for _ in range(ep_size)]
-    for src_row in hist:
-        for expert_id, count in enumerate(src_row):
-            tokens_on_rank[owner[expert_id]] += int(count)
     max_tokens = max(tokens_on_rank) if tokens_on_rank else 0
     mean_tokens = sum(tokens_on_rank) / len(tokens_on_rank) if tokens_on_rank else 0.0
     comp_ms = (3 + int(f_ckpt)) * max_tokens * v_comp_flops / (max(1e-12, b_comp_tflops) * 1e12) * 1000.0
@@ -327,6 +405,7 @@ def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
         "effective_expert_TFLOPS_from_profile",
         "routing_records",
         "total_routed_assignments",
+        "routing_source",
     ]
     extras = sorted({field for row in rows for field in row if field not in fields})
     with path.open("w", newline="", encoding="utf-8") as writer:
@@ -403,6 +482,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ranks-per-node", type=int, default=8)
     parser.add_argument("--routing-phase", default="forward", choices=("forward", "backward", "None", "all"))
     parser.add_argument(
+        "--routing-source",
+        default="auto",
+        choices=("auto", "validator", "monitor"),
+        help="auto prefers moe_validator/R[src,expert], then falls back to older moe_monitor/S[src,dst].",
+    )
+    parser.add_argument(
         "--profile-time-field",
         default="cuda_ms_sum",
         choices=("cuda_ms_sum", "wall_ms_sum"),
@@ -435,12 +520,12 @@ def main() -> None:
     )
     bw_matrix = calib.get("bandwidth_matrix_GBps") or calib.get("bandwidth_matrix_gbps")
 
-    routing = load_routing(args.run_dir, args.routing_phase)
+    routing = load_routing(args.run_dir, args.routing_phase, args.routing_source)
     profile = load_profile_times(args.run_dir, args.profile_time_field)
     if not routing:
         raise SystemExit(
-            f"No routing records found under {args.run_dir / 'moe_validator'}. "
-            "Run training with VEOMNI_MOE_VALIDATOR_ENABLE=1."
+            f"No routing records found under {args.run_dir / 'moe_validator'} or {args.run_dir / 'moe_monitor'}. "
+            "Run training with VEOMNI_MOE_VALIDATOR_ENABLE=1, or use a run with moe_monitor rank-to-rank counts."
         )
 
     rows: list[dict[str, Any]] = []
@@ -507,6 +592,7 @@ def main() -> None:
             "effective_expert_TFLOPS_from_profile": effective_tflops,
             "routing_records": routing_row["records"],
             "total_routed_assignments": pred["total_routed_assignments"],
+            "routing_source": routing_row.get("routing_source", "moe_validator_routing_histogram"),
         }
         rows.append(row)
 
