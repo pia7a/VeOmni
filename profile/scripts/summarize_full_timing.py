@@ -622,6 +622,32 @@ def summarize_training_e2e_detailed_composition(
     return rows
 
 
+def average_e2e_rows_over_sampled_steps(
+    rows: list[dict[str, Any]],
+    step_records: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    steps = sorted(
+        {int(row["step"]) for row in step_records if row.get("section") == "train_step_total" and row.get("step") is not None}
+    )
+    if not rows or not steps:
+        return rows
+    step_count = len(steps)
+    step_label = f"avg step {steps[0]}-{steps[-1]}" if steps == list(range(steps[0], steps[-1] + 1)) else "avg sampled steps"
+    out = []
+    for row in rows:
+        item = dict(row)
+        item["label"] = step_label
+        item["cuda_ms_sum"] = float(item.get("cuda_ms_sum", 0.0) or 0.0) / step_count
+        item["train_step_total_cuda_ms_sum"] = (
+            float(item.get("train_step_total_cuda_ms_sum", 0.0) or 0.0) / step_count
+        )
+        item["sampled_steps"] = ",".join(str(step) for step in steps)
+        item["sampled_step_count"] = step_count
+        item["value_basis"] = "average_rank_sum_per_sampled_step"
+        out.append(item)
+    return out
+
+
 def derive_step_unattributed(step_records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     groups: dict[tuple[Any, Any], list[dict[str, Any]]] = defaultdict(list)
     for row in step_records:
@@ -1070,6 +1096,16 @@ def main() -> None:
     parser.add_argument("--run-dir", required=True, type=Path)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--figure-dir", type=Path)
+    parser.add_argument(
+        "--only-e2e",
+        action="store_true",
+        help="Only write the end-to-end detailed composition CSV/PNG.",
+    )
+    parser.add_argument(
+        "--average-sampled-steps",
+        action="store_true",
+        help="For --only-e2e, divide component times by the number of sampled train steps.",
+    )
     args = parser.parse_args()
 
     run_dir = args.run_dir
@@ -1084,11 +1120,24 @@ def main() -> None:
     normal_forward = [row for row in module_forward if row.get("phase") in (None, "", "forward")]
     recompute_forward = [row for row in module_forward if row.get("phase") == "backward"]
     rl_phase = [row for row in step_rows if row.get("record_type") == "rl_phase"]
-    moe_rows = read_moe_internal_rows(run_dir)
     moe_span_rows = read_moe_span_rows(run_dir)
-    moe_rows = filter_rows_to_sampled_steps(moe_rows, step_records)
     moe_span_rows = filter_rows_to_sampled_steps(moe_span_rows, step_records)
     layer_other_rows = derive_layer_other(normal_forward, "forward") + derive_layer_other(module_backward, "backward")
+
+    if args.only_e2e:
+        rows = summarize_training_e2e_detailed_composition(
+            step_records, module_forward, module_backward, layer_other_rows, moe_span_rows
+        )
+        if args.average_sampled_steps:
+            rows = average_e2e_rows_over_sampled_steps(rows, step_records)
+        write_rows(output_dir / "training_e2e_detailed_composition_summary.csv", rows)
+        maybe_plot(figure_dir, {"training_e2e_detailed_composition_summary": rows})
+        print(f"Wrote {output_dir / 'training_e2e_detailed_composition_summary.csv'}")
+        print(f"Wrote {figure_dir / 'training_e2e_detailed_composition.png'}")
+        return
+
+    moe_rows = read_moe_internal_rows(run_dir)
+    moe_rows = filter_rows_to_sampled_steps(moe_rows, step_records)
     step_unattributed_rows = derive_step_unattributed(step_records)
 
     summaries = {
