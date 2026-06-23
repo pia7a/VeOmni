@@ -222,6 +222,11 @@ def record_moe_timing_span(
             "start_event": start_event,
             "end_event": end_event,
             "call_index": meta.get("call_index"),
+            "micro_batch": (
+                int(meta.get("call_index")) // int(meta.get("num_layers"))
+                if meta.get("call_index") is not None and meta.get("num_layers")
+                else None
+            ),
             "layer": meta.get("layer"),
             "num_layers": meta.get("num_layers"),
             "num_experts": meta.get("num_experts"),
@@ -239,17 +244,22 @@ def _sum_span_rows(spans: list[dict[str, Any]], keys: list[str]) -> list[dict[st
             "calls": 0,
             "cuda_ms_sum": 0.0,
             "cuda_ms_max": 0.0,
+            "wall_ms_sum": 0.0,
+            "wall_ms_max": 0.0,
             "tokens": 0,
             "token_expert_assignments": 0,
         }
     )
     for span in spans:
         cuda_ms = float(span["start_event"].elapsed_time(span["end_event"]))
+        wall_ms = float((span["end_event"].wall_time - span["start_event"].wall_time) * 1000.0)
         group_key = tuple(span.get(key) for key in keys)
         row = grouped[group_key]
         row["calls"] += 1
         row["cuda_ms_sum"] += cuda_ms
         row["cuda_ms_max"] = max(float(row["cuda_ms_max"]), cuda_ms)
+        row["wall_ms_sum"] += wall_ms
+        row["wall_ms_max"] = max(float(row["wall_ms_max"]), wall_ms)
         row["tokens"] += int(span.get("tokens") or 0)
         row["token_expert_assignments"] += int(span.get("token_expert_assignments") or 0)
 
@@ -259,6 +269,7 @@ def _sum_span_rows(spans: list[dict[str, Any]], keys: list[str]) -> list[dict[st
         item.update(row)
         calls = max(1, int(item["calls"]))
         item["cuda_ms_avg"] = float(item["cuda_ms_sum"]) / calls
+        item["wall_ms_avg"] = float(item["wall_ms_sum"]) / calls
         rows.append(item)
     return rows
 
@@ -274,6 +285,10 @@ def flush_moe_timing_spans() -> dict[str, Any]:
     return {
         "span_layers": _sum_span_rows(spans, ["layer", "direction", "component", "section"]),
         "span_layers_by_phase": _sum_span_rows(spans, ["phase", "layer", "direction", "component", "section"]),
+        "span_calls": _sum_span_rows(spans, ["call_index", "micro_batch", "layer", "direction", "component", "section"]),
+        "span_calls_by_phase": _sum_span_rows(
+            spans, ["phase", "call_index", "micro_batch", "layer", "direction", "component", "section"]
+        ),
         "span_components": _sum_span_rows(spans, ["direction", "component"]),
         "span_phase_components": _sum_span_rows(spans, ["phase", "direction", "component"]),
     }

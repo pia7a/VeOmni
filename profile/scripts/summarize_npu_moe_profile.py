@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 
-MOE_COMPONENTS = {"all_to_all", "expert_compute", "moe_total"}
+MOE_COMPONENTS = {"all_to_all", "moe_comm_region", "expert_compute", "moe_total"}
 
 
 def sort_key(value: Any) -> tuple[int, int | str]:
@@ -108,6 +108,7 @@ def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
 def component_color(component: str) -> str:
     return {
         "all_to_all": "#3498db",
+        "moe_comm_region": "#22a6b3",
         "expert_compute": "#e74c3c",
         "moe_total": "#7f8c8d",
         "others": "#f5a623",

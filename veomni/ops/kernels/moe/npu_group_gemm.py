@@ -30,6 +30,7 @@ from ....distributed.moe.timing import (
     moe_timing_event,
     record_moe_timing_span,
 )
+from ....distributed.moe.validation import moe_validation_enabled, record_moe_validation_routing
 from ....distributed.moe.moe_utils import sort_chunks_by_idxs
 from ....distributed.parallel_state import get_parallel_state
 from ....utils.device import stream_synchronize
@@ -54,7 +55,7 @@ def _start_npu_moe_timing(
     ep_group: Optional[dist.ProcessGroup],
 ) -> dict[str, object] | None:
     global _NPU_MOE_TIMING_CALL_INDEX
-    if not moe_timing_enabled():
+    if not moe_timing_enabled() and not moe_validation_enabled():
         return None
 
     call_index = _NPU_MOE_TIMING_CALL_INDEX
@@ -125,9 +126,16 @@ def npu_ep_fused_moe_forward(
     """
     hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
     timing_record = _start_npu_moe_timing(num_experts, hidden_states, selected_experts, ep_group)
+    record_moe_validation_routing(
+        timing_record,
+        selected_experts=selected_experts,
+        num_experts=num_experts,
+        ep_group=ep_group,
+    )
     input_splits, output_splits, num_global_tokens_per_local_expert, num_global_sum_tokens_per_local_expert = (
         dispatch_preprocess(selected_experts, num_experts, ep_group)
     )
+    region_start = moe_timing_event() if timing_record is not None else None
     with moe_timing_context(timing_record, component="all_to_all", section="pre_all_to_all"):
         hidden_states, unpermute_indices = alltoall_dispatch(
             hidden_states,
@@ -138,6 +146,15 @@ def npu_ep_fused_moe_forward(
             num_global_tokens_per_local_expert,
             ep_group,
         )
+    region_end = moe_timing_event() if timing_record is not None else None
+    record_moe_timing_span(
+        timing_record,
+        direction="forward",
+        component="moe_comm_region",
+        section="pre_all_to_all_region",
+        start_event=region_start,
+        end_event=region_end,
+    )
 
     if fc1_1_2_weight is not None:
         fc1_weight = fc1_1_2_weight
@@ -170,6 +187,7 @@ def npu_ep_fused_moe_forward(
             end_event=timing_end,
         )
 
+    region_start = moe_timing_event() if timing_record is not None else None
     with moe_timing_context(timing_record, component="all_to_all", section="post_all_to_all"):
         hidden_states = alltoall_combine(
             hidden_states,
@@ -181,6 +199,15 @@ def npu_ep_fused_moe_forward(
             num_global_tokens_per_local_expert,
             ep_group,
         )
+    region_end = moe_timing_event() if timing_record is not None else None
+    record_moe_timing_span(
+        timing_record,
+        direction="forward",
+        component="moe_comm_region",
+        section="post_all_to_all_region",
+        start_event=region_start,
+        end_event=region_end,
+    )
     return hidden_states
 
 def dispatch_preprocess(

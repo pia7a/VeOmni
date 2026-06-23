@@ -30,6 +30,13 @@ from .base import Callback, TrainerState
 logger = get_logger(__name__)
 
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.lower() in {"1", "true", "yes", "on", "y"}
+
+
 if TYPE_CHECKING:
     from ..base import BaseTrainer, VeOmniArguments
 
@@ -47,6 +54,7 @@ class MoERouterMonitorCallback(Callback):
         self.monitor = None
         self.monitor_jsonl_path: Path | None = None
         self.timing_jsonl_path: Path | None = None
+        self.validator_jsonl_path: Path | None = None
 
         args: "VeOmniArguments" = self.trainer.args
         monitor_dir = os.environ.get("VERL_MOE_MONITOR_DIR")
@@ -56,6 +64,14 @@ class MoERouterMonitorCallback(Callback):
         timing_dir = os.environ.get("VERL_MOE_TIMING_DIR")
         if timing_dir:
             self.timing_jsonl_path = Path(timing_dir) / f"moe_timing_rank{args.train.global_rank}.jsonl"
+
+        validator_dir = os.environ.get("VEOMNI_MOE_VALIDATOR_DIR") if _env_flag("VEOMNI_MOE_VALIDATOR_ENABLE") else None
+        if validator_dir is None and _env_flag("VEOMNI_MOE_VALIDATOR_ENABLE"):
+            profile_dir = os.environ.get("VERL_MOE_PROFILE_DIR")
+            if profile_dir:
+                validator_dir = str(Path(profile_dir) / "moe_validator")
+        if validator_dir:
+            self.validator_jsonl_path = Path(validator_dir) / f"moe_validator_rank{args.train.global_rank}.jsonl"
 
         if args.train.moe_load_balance_monitor_interval <= 0:
             logger.info_rank0("MoE router monitor disabled (moe_load_balance_monitor_interval=0).")
@@ -122,16 +138,20 @@ class MoERouterMonitorCallback(Callback):
 
     def on_step_end(self, state: TrainerState, **kwargs) -> None:
         args: "VeOmniArguments" = self.trainer.args
-        if self.monitor is None or state.global_step % args.train.moe_load_balance_monitor_interval != 0:
+        interval = max(1, int(args.train.moe_load_balance_monitor_interval))
+        if state.global_step % interval != 0:
             return
 
         # compute_metrics runs an all-reduce across EP/DP groups, so every rank
         # must call it — but only rank 0 logs.
-        metrics = self.monitor.compute_metrics(current_step=state.global_step)
-        self._write_monitor_payload(state)
+        metrics: dict[str, Any] = {}
+        if self.monitor is not None:
+            metrics = self.monitor.compute_metrics(current_step=state.global_step)
+            self._write_monitor_payload(state)
         self._write_timing_payload(state)
+        self._write_validator_payload(state)
 
-        if not metrics or args.train.global_rank != 0 or not args.train.wandb.enable:
+        if self.monitor is None or not metrics or args.train.global_rank != 0 or not args.train.wandb.enable:
             return
 
         import wandb
@@ -217,6 +237,28 @@ class MoERouterMonitorCallback(Callback):
         payload.update({"step": int(state.global_step), "rank": int(args.train.global_rank)})
         self.timing_jsonl_path.parent.mkdir(parents=True, exist_ok=True)
         with self.timing_jsonl_path.open("a", encoding="utf-8") as writer:
+            writer.write(json.dumps(payload, ensure_ascii=False) + "\n")
+
+    def _write_validator_payload(self, state: TrainerState) -> None:
+        if self.validator_jsonl_path is None:
+            return
+
+        try:
+            from ...distributed.moe.validation import flush_moe_validation_records
+
+            payload = flush_moe_validation_records(current_step=state.global_step)
+        except Exception as exc:
+            logger.warning_rank0(f"MoE validation payload flush unavailable: {exc}")
+            self.validator_jsonl_path = None
+            return
+
+        if not payload:
+            return
+
+        args: "VeOmniArguments" = self.trainer.args
+        payload.update({"step": int(state.global_step), "rank": int(args.train.global_rank)})
+        self.validator_jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.validator_jsonl_path.open("a", encoding="utf-8") as writer:
             writer.write(json.dumps(payload, ensure_ascii=False) + "\n")
 
     def on_train_end(self, state: TrainerState, **kwargs) -> None:

@@ -25,6 +25,7 @@ from ....distributed.moe.timing import (
     moe_timing_context,
     record_moe_timing_span,
 )
+from ....distributed.moe.validation import moe_validation_enabled, record_moe_validation_routing
 from ....distributed.parallel_state import get_parallel_state
 from ....utils.accelerator_timing import (
     AcceleratorEvent,
@@ -45,6 +46,8 @@ def _moe_timing_enabled() -> bool:
 
 
 def _moe_timing_event() -> AcceleratorEvent | None:
+    if not _moe_timing_enabled():
+        return None
     return record_accelerator_event()
 
 
@@ -62,7 +65,8 @@ def _start_moe_timing(
     selected_experts: torch.Tensor,
 ) -> dict[str, Any] | None:
     global _MOE_TIMING_CALL_INDEX
-    if not _moe_timing_enabled():
+    timing_enabled = _moe_timing_enabled()
+    if not timing_enabled and not moe_validation_enabled():
         return None
 
     call_index = _MOE_TIMING_CALL_INDEX
@@ -80,17 +84,18 @@ def _start_moe_timing(
         "token_expert_assignments": int(selected_experts.numel()),
         "top_k": int(selected_experts.shape[-1]) if selected_experts.ndim > 1 else 1,
         "phase": current_full_profile_phase(),
-        "events": {"start": _moe_timing_event()},
+        "events": {"start": _moe_timing_event()} if timing_enabled else {},
+        "timing_enabled": timing_enabled,
     }
 
 
 def _mark_moe_timing(record: dict[str, Any] | None, name: str) -> None:
-    if record is not None:
+    if record is not None and record.get("timing_enabled"):
         record["events"][name] = _moe_timing_event()
 
 
 def _finish_moe_timing(record: dict[str, Any] | None) -> None:
-    if record is not None:
+    if record is not None and record.get("timing_enabled"):
         record["events"]["end"] = _moe_timing_event()
         record_moe_timing_span(
             record,
@@ -640,6 +645,12 @@ def group_gemm_fused_moe_forward(
     """
     if get_parallel_state().ep_enabled:
         timing_record = _start_moe_timing(num_experts, hidden_states, selected_experts)
+        record_moe_validation_routing(
+            timing_record,
+            selected_experts=selected_experts,
+            num_experts=num_experts,
+            ep_group=get_parallel_state().ep_group,
+        )
         if fc1_1_2_weight is not None:
             if fc1_1_weight is not None or fc1_2_weight is not None:
                 raise ValueError("Provide either split fc1 weights or merged fc1_1_2_weight, not both.")
@@ -656,6 +667,7 @@ def group_gemm_fused_moe_forward(
             )
         )
         _mark_moe_timing(timing_record, "after_preprocess")
+        region_start = _moe_timing_event() if timing_record is not None else None
         with moe_timing_context(timing_record, component="all_to_all", section="pre_all_to_all"):
             permute_tokens, routing_map, local_input_permutation_mapping, org_hidden_states_shape = token_pre_all2all(
                 hidden_states=hidden_states,
@@ -666,6 +678,15 @@ def group_gemm_fused_moe_forward(
                 num_global_tokens_per_local_expert=num_global_tokens_per_local_expert,
                 ep_group=get_parallel_state().ep_group,
             )
+        region_end = _moe_timing_event() if timing_record is not None else None
+        record_moe_timing_span(
+            timing_record,
+            direction="forward",
+            component="moe_comm_region",
+            section="pre_all_to_all_region",
+            start_event=region_start,
+            end_event=region_end,
+        )
         _mark_moe_timing(timing_record, "after_pre_all2all")
 
         cumsum = torch.cumsum(num_global_sum_tokens_per_local_expert, dim=0).to(permute_tokens.device)
@@ -690,6 +711,7 @@ def group_gemm_fused_moe_forward(
         _mark_moe_timing(timing_record, "after_expert_compute")
 
         # unpermute with routing_weight
+        region_start = _moe_timing_event() if timing_record is not None else None
         with moe_timing_context(timing_record, component="all_to_all", section="post_all_to_all"):
             final_hidden_states = tokens_post_all2all(
                 expert_outputs=final_permute_tokens,
@@ -704,6 +726,15 @@ def group_gemm_fused_moe_forward(
                 org_hidden_states_shape=org_hidden_states_shape,
                 ep_group=get_parallel_state().ep_group,
             )
+        region_end = _moe_timing_event() if timing_record is not None else None
+        record_moe_timing_span(
+            timing_record,
+            direction="forward",
+            component="moe_comm_region",
+            section="post_all_to_all_region",
+            start_event=region_start,
+            end_event=region_end,
+        )
         _finish_moe_timing(timing_record)
     else:
         if fc1_1_2_weight is not None:
