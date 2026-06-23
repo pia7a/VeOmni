@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -360,6 +361,7 @@ def write_distribution_csv(points: list[LayerGroupPoint], output_path: Path) -> 
 def plot_distribution(
     points: list[LayerGroupPoint],
     layers: list[int],
+    layer_labels: list[int],
     output_path: Path,
     dpi: int,
 ) -> None:
@@ -368,20 +370,21 @@ def plot_distribution(
     Args:
         points: Flat layer/group observations from ``iter_distribution_points``.
         layers: Zero-based layer indices to plot.
+        layer_labels: Reader-facing layer labels to render in subplot titles.
         output_path: Destination PNG path.
         dpi: PNG resolution.
     """
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     layer_count = len(layers)
-    fig, axes = plt.subplots(1, layer_count, figsize=(4.1 * layer_count, 3.0), sharey=True)
+    fig, axes = plt.subplots(1, layer_count, figsize=(5.0 * layer_count, 3.4), sharey=True)
     if layer_count == 1:
         axes = [axes]
 
     max_group = max((point.expert_group for point in points), default=0)
     color_map = "tab20" if max_group >= 10 else "tab10"
     colors = plt.get_cmap(color_map).colors
-    for axis, layer in zip(axes, layers, strict=True):
+    for axis, layer, layer_label in zip(axes, layers, layer_labels, strict=True):
         layer_points = [point for point in points if point.layer == layer]
         steps = sorted({point.step for point in layer_points})
         groups = sorted({point.expert_group for point in layer_points})
@@ -402,7 +405,7 @@ def plot_distribution(
             linewidth=0.0,
             alpha=0.86,
         )
-        axis.set_title(f"Layer {layer}", fontsize=13, weight="bold")
+        axis.set_title(f"Layer {layer_label}", fontsize=13, weight="bold")
         axis.set_xlabel("Training Iterations")
         axis.set_xlim(min(steps), max(steps))
         axis.set_ylim(0.0, 1.0)
@@ -411,15 +414,19 @@ def plot_distribution(
 
     axes[0].set_ylabel("Token Distribution")
     handles, labels = axes[-1].get_legend_handles_labels()
+    legend_cols = min(8, len(labels))
+    legend_rows = max(1, math.ceil(len(labels) / legend_cols))
+    bottom_margin = min(0.42, 0.12 + 0.07 * legend_rows)
     fig.legend(
         handles,
         labels,
         loc="lower center",
-        ncol=min(8, len(labels)),
+        ncol=legend_cols,
         frameon=False,
-        bbox_to_anchor=(0.5, -0.05),
+        bbox_to_anchor=(0.5, 0.02),
+        fontsize=9,
     )
-    fig.tight_layout(rect=(0.0, 0.08, 1.0, 1.0))
+    fig.tight_layout(rect=(0.0, bottom_margin, 1.0, 1.0))
     fig.savefig(output_path, dpi=dpi, bbox_inches="tight")
     plt.close(fig)
 
@@ -429,6 +436,7 @@ def main() -> None:
 
     args = parse_args()
     layers = [layer - 1 for layer in args.layers] if args.one_based_layers else list(args.layers)
+    layer_labels = list(args.layers) if args.one_based_layers else list(layers)
     if any(layer < 0 for layer in layers):
         raise ValueError(f"Layer indices must be non-negative after conversion: {layers}")
 
@@ -438,7 +446,7 @@ def main() -> None:
     output_relative_dir = infer_output_relative_dir(args.run_dir, monitor_jsonl, profile_root)
     output_dir = args.output_dir or profile_root / "figures" / output_relative_dir
     processed_dir = args.processed_dir or profile_root / "processed" / output_relative_dir
-    layer_suffix = "_".join(str(layer) for layer in layers)
+    layer_suffix = "_".join(str(layer_label) for layer_label in layer_labels)
     source_suffix = args.group_source
     if args.expert_groups is not None:
         source_suffix = f"{source_suffix}_{args.expert_groups}groups"
@@ -453,7 +461,7 @@ def main() -> None:
     csv_path = processed_dir / f"{output_stem}.csv"
     figure_path = output_dir / figure_name
     write_distribution_csv(points, csv_path)
-    plot_distribution(points, layers, figure_path, dpi=args.dpi)
+    plot_distribution(points, layers, layer_labels, figure_path, dpi=args.dpi)
 
     print(f"Wrote CSV: {csv_path}")
     print(f"Wrote figure: {figure_path}")
