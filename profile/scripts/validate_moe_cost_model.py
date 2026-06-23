@@ -66,8 +66,8 @@ def load_model_dims(model_config: Path | None) -> dict[str, int]:
     for item in candidates:
         for src, dst in (
             ("hidden_size", "hidden_size"),
-            ("intermediate_size", "intermediate_size"),
             ("moe_intermediate_size", "intermediate_size"),
+            ("intermediate_size", "intermediate_size"),
             ("num_experts", "num_experts"),
             ("num_experts_per_tok", "top_k"),
             ("num_selected_experts", "top_k"),

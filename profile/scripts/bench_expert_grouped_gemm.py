@@ -102,8 +102,8 @@ def load_model_dims(model_config: Path | None) -> dict[str, int]:
     for item in candidates:
         for src, dst in (
             ("hidden_size", "hidden_size"),
-            ("intermediate_size", "intermediate_size"),
             ("moe_intermediate_size", "intermediate_size"),
+            ("intermediate_size", "intermediate_size"),
             ("num_experts", "num_experts"),
         ):
             if dst not in dims and item.get(src) is not None:
