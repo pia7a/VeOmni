@@ -260,8 +260,10 @@ def load_profile_times(run_dir: Path, time_field: str) -> dict[tuple[int, int, i
                     per_rank_sections[(step, micro_batch, layer, rank, "combine_a2a")] += ms
                 elif direction == "backward":
                     per_rank_sections[(step, micro_batch, layer, rank, "backward_a2a")] += ms
+                    per_rank[(step, micro_batch, layer, rank, "comm_region")] += ms
             elif component == "moe_comm_region":
                 per_rank[(step, micro_batch, layer, rank, "comm_region")] += ms
+                per_rank[(step, micro_batch, layer, rank, "forward_comm_region")] += ms
             elif component == "expert_compute":
                 per_rank[(step, micro_batch, layer, rank, "comp")] += ms
                 if direction == "forward":
@@ -274,7 +276,7 @@ def load_profile_times(run_dir: Path, time_field: str) -> dict[tuple[int, int, i
     for key in sorted(keys):
         step, micro_batch, layer = key
         row: dict[str, Any] = {"step": step, "micro_batch": micro_batch, "layer": layer}
-        for name in ("comm_pure", "comm_region", "comp"):
+        for name in ("comm_pure", "comm_region", "forward_comm_region", "comp"):
             values = [
                 value
                 for (s, mb, l, _r, n), value in per_rank.items()
@@ -395,6 +397,7 @@ def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
         "min_tokens_per_rank",
         "token_imbalance_ratio",
         "prof_comm_region_ms",
+        "prof_forward_comm_region_ms",
         "prof_dispatch_a2a_ms",
         "prof_combine_a2a_ms",
         "prof_backward_a2a_ms",
@@ -419,6 +422,25 @@ def mean_nonzero(values: list[float]) -> float:
     return sum(values) / len(values) if values else 0.0
 
 
+def validation_warnings(rows: list[dict[str, Any]], args: argparse.Namespace) -> list[str]:
+    warnings: list[str] = []
+    inferred_tflops = mean_nonzero([as_float(row.get("effective_expert_TFLOPS_from_profile")) for row in rows])
+    if args.b_comp_tflops and inferred_tflops > float(args.b_comp_tflops) * 3.0:
+        warnings.append(
+            "Profiled expert_compute is likely undercounted: inferred expert throughput "
+            f"{inferred_tflops:.2f} TFLOPS is >3x the grouped-GEMM benchmark "
+            f"{float(args.b_comp_tflops):.2f} TFLOPS. Check NPU grouped GEMM stream/event attribution "
+            "or missing expert kernel spans before using prof_comp_ms as ground truth."
+        )
+    region_minus_pure = mean_nonzero([as_float(row.get("prof_comm_region_minus_pure_ms")) for row in rows])
+    if region_minus_pure < -1e-6:
+        warnings.append(
+            "MoE communication region is smaller than pure all-to-all on average; "
+            "region spans are incomplete for this run, so treat prof_comm_region_ms as diagnostic only."
+        )
+    return warnings
+
+
 def summarize(rows: list[dict[str, Any]], args: argparse.Namespace) -> dict[str, Any]:
     comm_mapes = [as_float(row.get("comm_mape")) for row in rows if as_float(row.get("prof_comm_ms")) > 0]
     comp_mapes = [as_float(row.get("comp_mape")) for row in rows if as_float(row.get("prof_comp_ms")) > 0]
@@ -441,8 +463,14 @@ def summarize(rows: list[dict[str, Any]], args: argparse.Namespace) -> dict[str,
         "inter_node_bandwidth_GBps": args.inter_node_bandwidth_gbps,
         "overall_comm_mape": mean_nonzero(comm_mapes),
         "overall_comp_mape": mean_nonzero(comp_mapes),
+        "pred_comm_ms_mean": mean_nonzero([as_float(row.get("pred_comm_ms")) for row in rows]),
+        "pred_comp_ms_mean": mean_nonzero([as_float(row.get("pred_comp_ms")) for row in rows]),
         "prof_comm_ms_mean": mean_nonzero([as_float(row.get("prof_comm_ms")) for row in rows]),
+        "prof_comp_ms_mean": mean_nonzero([as_float(row.get("prof_comp_ms")) for row in rows]),
         "prof_comm_region_ms_mean": mean_nonzero([as_float(row.get("prof_comm_region_ms")) for row in rows]),
+        "prof_forward_comm_region_ms_mean": mean_nonzero(
+            [as_float(row.get("prof_forward_comm_region_ms")) for row in rows]
+        ),
         "prof_comm_region_minus_pure_ms_mean": mean_nonzero(
             [as_float(row.get("prof_comm_region_minus_pure_ms")) for row in rows]
         ),
@@ -476,6 +504,7 @@ def summarize(rows: list[dict[str, Any]], args: argparse.Namespace) -> dict[str,
         "effective_expert_TFLOPS_from_profile_mean": mean_nonzero(
             [as_float(row.get("effective_expert_TFLOPS_from_profile")) for row in rows]
         ),
+        "warnings": validation_warnings(rows, args),
     }
 
 
@@ -607,12 +636,13 @@ def main() -> None:
             "min_tokens_per_rank": pred["min_tokens_per_rank"],
             "token_imbalance_ratio": pred["token_imbalance_ratio"],
             "prof_comm_region_ms": as_float(prof.get("prof_comm_region_ms")),
+            "prof_forward_comm_region_ms": as_float(prof.get("prof_forward_comm_region_ms")),
             "prof_dispatch_a2a_ms": as_float(prof.get("prof_dispatch_a2a_ms")),
             "prof_combine_a2a_ms": as_float(prof.get("prof_combine_a2a_ms")),
             "prof_backward_a2a_ms": as_float(prof.get("prof_backward_a2a_ms")),
             "prof_expert_forward_ms": as_float(prof.get("prof_expert_forward_ms")),
             "prof_expert_backward_ms": as_float(prof.get("prof_expert_backward_ms")),
-            "prof_comm_region_minus_pure_ms": max(0.0, as_float(prof.get("prof_comm_region_ms")) - prof_comm),
+            "prof_comm_region_minus_pure_ms": as_float(prof.get("prof_comm_region_ms")) - prof_comm,
             "effective_bandwidth_GBps_from_profile": effective_bw,
             "effective_expert_TFLOPS_from_profile": effective_tflops,
             "routing_records": routing_row["records"],
