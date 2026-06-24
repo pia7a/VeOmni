@@ -147,6 +147,21 @@ def parse_args() -> argparse.Namespace:
         default=10,
         help="Number of largest groups to show in average top-group plots.",
     )
+    parser.add_argument(
+        "--plot-step-top-groups",
+        action="store_true",
+        help=(
+            "Also plot token share at selected training steps, keeping the "
+            "largest groups and merging the rest into Others."
+        ),
+    )
+    parser.add_argument(
+        "--target-steps",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Training steps to plot when --plot-step-top-groups is set, for example --target-steps 200.",
+    )
     parser.add_argument("--dpi", type=int, default=200, help="Output PNG resolution.")
     return parser.parse_args()
 
@@ -477,6 +492,93 @@ def write_average_top_groups_csv(rows: list[dict[str, int | float | str | bool]]
         writer.writerows(rows)
 
 
+def step_top_group_rows(
+    points: list[LayerGroupPoint],
+    layer: int,
+    layer_label: int,
+    step: int,
+    top_groups: int,
+) -> list[dict[str, int | float | str | bool]]:
+    """Return top group shares for one layer at a selected step."""
+
+    layer_points = [point for point in points if point.layer == layer]
+    step_points = [point for point in layer_points if point.step == step]
+    if not step_points:
+        available_steps = sorted({point.step for point in layer_points})
+        if not available_steps:
+            raise ValueError(f"Layer {layer_label} has no token-distribution points.")
+        raise ValueError(
+            f"Layer {layer_label} has no token-distribution points at step {step}; "
+            f"available range is {available_steps[0]}..{available_steps[-1]}."
+        )
+
+    total_tokens = sum(point.token_expert_assignments for point in step_points)
+    if total_tokens <= 0:
+        return []
+
+    top_group_count = max(0, min(top_groups, len(step_points)))
+    top_points = sorted(
+        step_points,
+        key=lambda point: (-point.token_expert_assignments, point.expert_group),
+    )[:top_group_count]
+    top_group_ids = {point.expert_group for point in top_points}
+
+    rows: list[dict[str, int | float | str | bool]] = []
+    for rank, point in enumerate(top_points, start=1):
+        rows.append(
+            {
+                "step": step,
+                "layer": layer,
+                "layer_label": layer_label,
+                "display_rank": rank,
+                "expert_group": point.expert_group,
+                "display_name": f"Group {point.expert_group}",
+                "is_others": False,
+                "token_expert_assignments": point.token_expert_assignments,
+                "token_distribution": point.token_expert_assignments / total_tokens,
+            }
+        )
+
+    other_points = [point for point in step_points if point.expert_group not in top_group_ids]
+    if other_points:
+        other_tokens = sum(point.token_expert_assignments for point in other_points)
+        rows.append(
+            {
+                "step": step,
+                "layer": layer,
+                "layer_label": layer_label,
+                "display_rank": len(rows) + 1,
+                "expert_group": -1,
+                "display_name": "Others",
+                "is_others": True,
+                "token_expert_assignments": other_tokens,
+                "token_distribution": other_tokens / total_tokens,
+            }
+        )
+    return rows
+
+
+def write_step_top_groups_csv(rows: list[dict[str, int | float | str | bool]], output_path: Path) -> None:
+    """Write selected-step top-group token shares for downstream analysis."""
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = [
+        "step",
+        "layer",
+        "layer_label",
+        "display_rank",
+        "expert_group",
+        "display_name",
+        "is_others",
+        "token_expert_assignments",
+        "token_distribution",
+    ]
+    with output_path.open("w", newline="", encoding="utf-8") as writer_file:
+        writer = csv.DictWriter(writer_file, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def plot_distribution(
     points: list[LayerGroupPoint],
     layers: list[int],
@@ -631,6 +733,80 @@ def plot_average_top_groups(
     plt.close(fig)
 
 
+def plot_step_top_groups(
+    rows: list[dict[str, int | float | str | bool]],
+    layer_label: int,
+    step: int,
+    output_path: Path,
+    dpi: int,
+) -> None:
+    """Render a single-layer selected-step top-group stacked bar chart."""
+
+    if not rows:
+        return
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    rows = sorted(rows, key=lambda row: int(row["display_rank"]))
+    color_map = plt.get_cmap("tab20").colors
+    colors = [
+        "#cfcfcf" if bool(row["is_others"]) else color_map[int(row["expert_group"]) % len(color_map)]
+        for row in rows
+    ]
+    labels = [
+        f"{row['display_name']} ({float(row['token_distribution']) * 100.0:.1f}%)"
+        for row in rows
+    ]
+
+    legend_cols = min(4, len(labels))
+    legend_rows = max(1, math.ceil(len(labels) / legend_cols))
+    fig_height = 2.5 + 0.34 * legend_rows
+    fig, axis = plt.subplots(figsize=(10.8, fig_height))
+
+    left = 0.0
+    handles = []
+    for row, color, label in zip(rows, colors, labels, strict=True):
+        width = float(row["token_distribution"])
+        handle = axis.barh(
+            [0],
+            [width],
+            left=[left],
+            color=color,
+            edgecolor="white",
+            linewidth=0.7,
+            height=0.42,
+            label=label,
+        )[0]
+        handles.append(handle)
+        left += width
+
+    axis.set_xlim(0.0, 1.0)
+    axis.set_yticks([0])
+    axis.set_yticklabels([f"Layer {layer_label} step {step}"])
+    axis.set_xlabel(f"Token share at training step {step}")
+    axis.set_title(f"Token distribution for Layer {layer_label} at Step {step}", pad=12)
+    axis.xaxis.set_major_formatter(PercentFormatter(xmax=1.0))
+    axis.grid(axis="x", color="#d7d7d7", linewidth=0.6, alpha=0.8)
+    axis.set_axisbelow(True)
+
+    top_margin = max(0.40, 1.0 - (0.34 * legend_rows + 0.28) / fig_height)
+    fig.subplots_adjust(top=top_margin, left=0.13, right=0.985, bottom=0.22)
+    fig.legend(
+        handles,
+        labels,
+        loc="upper center",
+        ncol=legend_cols,
+        frameon=False,
+        bbox_to_anchor=(0.5, 0.99),
+        fontsize=9,
+        handlelength=1.8,
+        columnspacing=1.4,
+        labelspacing=0.55,
+        borderaxespad=0.0,
+    )
+    fig.savefig(output_path, dpi=dpi, bbox_inches="tight", pad_inches=0.18)
+    plt.close(fig)
+
+
 def main() -> None:
     """Load monitor data, write CSV, and save the expert-group distribution plot."""
 
@@ -689,6 +865,44 @@ def main() -> None:
             average_figure_path = output_dir / f"expert_group_token_average_top{args.top_groups}_layer_{layer_label}.png"
             plot_average_top_groups(layer_rows, layer_label, average_figure_path, dpi=args.dpi)
             print(f"Wrote average figure: {average_figure_path}")
+
+    if args.plot_step_top_groups:
+        if args.top_groups <= 0:
+            raise ValueError("--top-groups must be positive.")
+        if not args.target_steps:
+            raise ValueError("--target-steps is required when --plot-step-top-groups is set.")
+        step_rows = []
+        for target_step in args.target_steps:
+            for layer, layer_label in zip(layers, layer_labels, strict=True):
+                step_rows.extend(
+                    step_top_group_rows(
+                        points,
+                        layer=layer,
+                        layer_label=layer_label,
+                        step=target_step,
+                        top_groups=args.top_groups,
+                    )
+                )
+
+        step_suffix = "_".join(str(step) for step in args.target_steps)
+        step_stem = f"expert_group_token_step_top{args.top_groups}_layers_{layer_suffix}_steps_{step_suffix}"
+        step_csv_path = processed_dir / f"{step_stem}.csv"
+        write_step_top_groups_csv(step_rows, step_csv_path)
+        print(f"Wrote step CSV: {step_csv_path}")
+
+        for target_step in args.target_steps:
+            for layer, layer_label in zip(layers, layer_labels, strict=True):
+                layer_step_rows = [
+                    row
+                    for row in step_rows
+                    if int(row["layer"]) == layer and int(row["step"]) == target_step
+                ]
+                step_figure_path = (
+                    output_dir
+                    / f"expert_group_token_step_top{args.top_groups}_layer_{layer_label}_step_{target_step}.png"
+                )
+                plot_step_top_groups(layer_step_rows, layer_label, target_step, step_figure_path, dpi=args.dpi)
+                print(f"Wrote step figure: {step_figure_path}")
 
 
 if __name__ == "__main__":
