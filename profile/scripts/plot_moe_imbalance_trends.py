@@ -47,7 +47,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--plot-balance-speedup",
         action="store_true",
-        help="Also estimate ideal all-to-all balance speedup from communication imbalance.",
+        help="Also estimate fixed-traffic all-to-all balance speedup from communication imbalance.",
     )
     parser.add_argument(
         "--all-to-all-fraction",
@@ -397,6 +397,7 @@ def build_balance_speedup_rows(step_rows: list[dict[str, Any]], all_to_all_fract
                 "all_to_all_fraction": all_to_all_fraction,
                 "communication_imbalance_weighted": a2a_speedup,
                 "estimated_all_to_all_speedup": a2a_speedup,
+                "estimated_fixed_traffic_all_to_all_speedup": a2a_speedup,
                 "estimated_overall_training_speedup": overall_speedup,
                 "estimated_overall_time_reduction_pct": reduction_pct,
             }
@@ -671,7 +672,7 @@ def main() -> None:
             figure_dir / "moe_all_to_all_balance_speedup_trend.png",
             speedup_rows,
             [
-                ("estimated_all_to_all_speedup", "all-to-all speedup upper bound"),
+                ("estimated_fixed_traffic_all_to_all_speedup", "fixed-traffic all-to-all balance speedup"),
                 ("estimated_overall_training_speedup", "overall training speedup estimate"),
             ],
             title="Estimated speedup from ideal all-to-all balance",
