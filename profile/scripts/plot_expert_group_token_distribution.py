@@ -377,7 +377,7 @@ def plot_distribution(
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     layer_count = len(layers)
-    fig, axes = plt.subplots(1, layer_count, figsize=(5.0 * layer_count, 3.4), sharey=True)
+    fig, axes = plt.subplots(1, layer_count, figsize=(5.0 * layer_count, 3.8), sharey=True)
     if layer_count == 1:
         axes = [axes]
 
@@ -416,18 +416,26 @@ def plot_distribution(
     handles, labels = axes[-1].get_legend_handles_labels()
     legend_cols = min(8, len(labels))
     legend_rows = max(1, math.ceil(len(labels) / legend_cols))
-    bottom_margin = min(0.42, 0.12 + 0.07 * legend_rows)
+    legend_band_inches = 0.38 * legend_rows + 0.35
+    figure_height = max(3.8, 2.8 + legend_band_inches)
+    fig.set_size_inches(5.2 * layer_count, figure_height, forward=True)
+    bottom_margin = min(0.62, (legend_band_inches + 0.20) / figure_height)
+    legend_y = max(0.025, (0.12 * legend_rows) / figure_height)
+    fig.tight_layout(rect=(0.02, bottom_margin, 1.0, 0.98))
     fig.legend(
         handles,
         labels,
         loc="lower center",
         ncol=legend_cols,
         frameon=False,
-        bbox_to_anchor=(0.5, 0.02),
+        bbox_to_anchor=(0.5, legend_y),
         fontsize=9,
+        handlelength=1.8,
+        columnspacing=1.6,
+        labelspacing=0.6,
+        borderaxespad=0.0,
     )
-    fig.tight_layout(rect=(0.0, bottom_margin, 1.0, 1.0))
-    fig.savefig(output_path, dpi=dpi, bbox_inches="tight")
+    fig.savefig(output_path, dpi=dpi, bbox_inches="tight", pad_inches=0.18)
     plt.close(fig)
 
 

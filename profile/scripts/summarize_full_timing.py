@@ -917,10 +917,10 @@ def _plot_training_moe_composition(plt: Any, fig_dir: Path, rows: list[dict[str,
     ax.margins(y=0.8)
     ax.set_xlabel("Time (ms)", fontweight="bold")
     ax.set_title("Training time composition: MoE all-to-all / expert / others")
-    ax.legend(loc="upper center", ncol=3, bbox_to_anchor=(0.5, 1.28), frameon=False)
+    ax.legend(loc="upper center", ncol=3, bbox_to_anchor=(0.5, 1.30), frameon=False, borderaxespad=0.0)
     ax.grid(axis="x", alpha=0.2)
-    fig.tight_layout()
-    fig.savefig(fig_dir / "training_moe_composition.png", dpi=180)
+    fig.subplots_adjust(top=0.76, bottom=0.22, left=0.20, right=0.98)
+    fig.savefig(fig_dir / "training_moe_composition.png", dpi=180, bbox_inches="tight", pad_inches=0.16)
     plt.close(fig)
 
 
@@ -973,7 +973,7 @@ def _plot_training_e2e_detailed_composition(plt: Any, fig_dir: Path, rows: list[
         "FSDP/unattributed/residual": "#d4d4d8",
     }
 
-    fig, ax = plt.subplots(figsize=(13, 3.6))
+    fig, ax = plt.subplots(figsize=(13.5, 4.2))
     total = sum(float(row.get("cuda_ms_sum", 0.0) or 0.0) for row in rows)
     for row in rows:
         component = str(row.get("component", ""))
@@ -985,7 +985,7 @@ def _plot_training_e2e_detailed_composition(plt: Any, fig_dir: Path, rows: list[
     ax.set_yticks([0])
     ax.set_yticklabels([label], fontweight="bold")
     ax.set_xlabel("Time (ms)", fontweight="bold")
-    ax.set_title("End-to-end training NPU composition", pad=10)
+    ax.set_title("End-to-end training NPU composition", pad=14)
     ax.set_xlim(0, total * 1.02)
     ax.grid(axis="x", alpha=0.2)
     handles, labels = ax.get_legend_handles_labels()
@@ -997,9 +997,12 @@ def _plot_training_e2e_detailed_composition(plt: Any, fig_dir: Path, rows: list[
         bbox_to_anchor=(0.5, 0.98),
         frameon=False,
         fontsize=8,
+        columnspacing=1.8,
+        labelspacing=0.7,
+        borderaxespad=0.0,
     )
-    fig.subplots_adjust(top=0.60, bottom=0.24, left=0.09, right=0.98)
-    fig.savefig(fig_dir / "training_e2e_detailed_composition.png", dpi=180)
+    fig.subplots_adjust(top=0.58, bottom=0.28, left=0.13, right=0.98)
+    fig.savefig(fig_dir / "training_e2e_detailed_composition.png", dpi=180, bbox_inches="tight", pad_inches=0.16)
     plt.close(fig)
 
 
