@@ -40,6 +40,11 @@ def parse_args() -> argparse.Namespace:
         help="Interpret --layers as one-based labels and convert them to zero-based indices.",
     )
     parser.add_argument(
+        "--plot-token-imbalance",
+        action="store_true",
+        help="Also plot rank received-token max/mean imbalance trends.",
+    )
+    parser.add_argument(
         "--comm-direction",
         choices=("dispatch", "dispatch_combine"),
         default="dispatch_combine",
@@ -582,6 +587,17 @@ def main() -> None:
         ylabel="Violation",
         dpi=args.dpi,
     )
+    if args.plot_token_imbalance:
+        plot_line(
+            figure_dir / "moe_token_receive_imbalance_trend.png",
+            step_rows,
+            [
+                ("token_imbalance_max_mean_layer_mean", "layer mean max/mean"),
+            ],
+            title="MoE received-token imbalance over training",
+            ylabel="Rank received-token max/mean",
+            dpi=args.dpi,
+        )
 
     if args.layers:
         selected_layers = []
@@ -615,9 +631,21 @@ def main() -> None:
             selected_layers,
             dpi=args.dpi,
         )
+        if args.plot_token_imbalance:
+            plot_layer_metric(
+                figure_dir / f"moe_token_receive_imbalance_layers_{suffix}.png",
+                layer_rows,
+                selected_layers,
+                "token_imbalance_max_mean",
+                title="MoE received-token imbalance by selected layer",
+                ylabel="Rank received-token max/mean",
+                dpi=args.dpi,
+            )
         print(f"Wrote {figure_dir / f'moe_compute_imbalance_layers_{suffix}.png'}")
         print(f"Wrote {figure_dir / f'moe_communication_imbalance_layers_{suffix}.png'}")
         print(f"Wrote {figure_dir / f'moe_native_expert_load_balance_layers_{suffix}.png'}")
+        if args.plot_token_imbalance:
+            print(f"Wrote {figure_dir / f'moe_token_receive_imbalance_layers_{suffix}.png'}")
 
     print(f"Wrote {output_dir / 'moe_imbalance_by_layer.csv'}")
     print(f"Wrote {output_dir / 'moe_imbalance_by_step.csv'}")
@@ -625,6 +653,8 @@ def main() -> None:
     print(f"Wrote {figure_dir / 'moe_compute_imbalance_trend.png'}")
     print(f"Wrote {figure_dir / 'moe_communication_imbalance_trend.png'}")
     print(f"Wrote {figure_dir / 'moe_native_expert_load_balance_trend.png'}")
+    if args.plot_token_imbalance:
+        print(f"Wrote {figure_dir / 'moe_token_receive_imbalance_trend.png'}")
 
 
 if __name__ == "__main__":
