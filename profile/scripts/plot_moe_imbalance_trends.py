@@ -28,6 +28,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--expert-tflops", type=float, default=100.0)
     parser.add_argument("--f-ckpt", type=int, choices=(0, 1), default=1)
     parser.add_argument(
+        "--layers",
+        type=int,
+        nargs="*",
+        default=None,
+        help="Optional layer labels to plot separately. Use with --one-based-layers for reader-facing layer numbers.",
+    )
+    parser.add_argument(
+        "--one-based-layers",
+        action="store_true",
+        help="Interpret --layers as one-based labels and convert them to zero-based indices.",
+    )
+    parser.add_argument(
         "--comm-direction",
         choices=("dispatch", "dispatch_combine"),
         default="dispatch_combine",
@@ -343,6 +355,88 @@ def plot_line(path: Path, rows: list[dict[str, Any]], y_fields: list[tuple[str, 
     plt.close(fig)
 
 
+def plot_layer_metric(
+    path: Path,
+    rows: list[dict[str, Any]],
+    selected_layers: list[tuple[int, int]],
+    metric: str,
+    *,
+    title: str,
+    ylabel: str,
+    dpi: int,
+) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    by_layer: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        by_layer[int(row["layer"])].append(row)
+
+    fig, ax = plt.subplots(figsize=(9, 4.2))
+    for layer_idx, layer_label in selected_layers:
+        layer_rows = sorted(by_layer.get(layer_idx, []), key=lambda row: int(row["step"]))
+        if not layer_rows:
+            continue
+        ax.plot(
+            [int(row["step"]) for row in layer_rows],
+            [float(row.get(metric, 0.0) or 0.0) for row in layer_rows],
+            linewidth=1.8,
+            label=f"Layer {layer_label}",
+        )
+    ax.set_xlabel("Training step")
+    ax.set_ylabel(ylabel)
+    ax.set_title(title)
+    ax.grid(alpha=0.25)
+    ax.legend(frameon=False, loc="best")
+    fig.tight_layout()
+    fig.savefig(path, dpi=dpi, bbox_inches="tight", pad_inches=0.14)
+    plt.close(fig)
+
+
+def plot_native_layer_vio(
+    path: Path,
+    rows: list[dict[str, Any]],
+    selected_layers: list[tuple[int, int]],
+    *,
+    dpi: int,
+) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    by_layer: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        by_layer[int(row["layer"])].append(row)
+
+    fig, axes = plt.subplots(len(selected_layers), 1, figsize=(9, max(3.0, 2.6 * len(selected_layers))), sharex=True)
+    if len(selected_layers) == 1:
+        axes = [axes]
+    for axis, (layer_idx, layer_label) in zip(axes, selected_layers, strict=True):
+        layer_rows = sorted(by_layer.get(layer_idx, []), key=lambda row: int(row["step"]))
+        if not layer_rows:
+            axis.set_title(f"Layer {layer_label} (no data)")
+            continue
+        steps = [int(row["step"]) for row in layer_rows]
+        axis.plot(steps, [float(row.get("max_vio", 0.0) or 0.0) for row in layer_rows], label="max_vio", linewidth=1.8)
+        axis.plot(steps, [float(row.get("min_vio", 0.0) or 0.0) for row in layer_rows], label="min_vio", linewidth=1.8)
+        axis.plot(steps, [float(row.get("avg_vio", 0.0) or 0.0) for row in layer_rows], label="avg_vio", linewidth=1.8)
+        axis.axhline(0.0, color="#777777", linewidth=0.8, alpha=0.7)
+        axis.set_ylabel("Violation")
+        axis.set_title(f"Layer {layer_label}")
+        axis.grid(alpha=0.25)
+        axis.legend(frameon=False, loc="best")
+    axes[-1].set_xlabel("Training step")
+    fig.suptitle("VeOmni native expert-load balance violation by layer", y=0.995)
+    fig.tight_layout()
+    fig.savefig(path, dpi=dpi, bbox_inches="tight", pad_inches=0.14)
+    plt.close(fig)
+
+
 def main() -> None:
     args = parse_args()
     output_dir = args.output_dir or infer_relative_output(args.run_dir, "processed")
@@ -375,7 +469,7 @@ def main() -> None:
         for vio_row in compute_native_vio(expert_load):
             native_rows.append({"step": step, **vio_row})
             step_values[step]["native_max_vio"].append(vio_row["max_vio"])
-            step_values[step]["native_abs_min_vio"].append(abs(vio_row["min_vio"]))
+            step_values[step]["native_min_vio"].append(vio_row["min_vio"])
             step_values[step]["native_avg_vio"].append(vio_row["avg_vio"])
 
         for layer, matrix in enumerate(matrices):
@@ -481,13 +575,49 @@ def main() -> None:
         step_rows,
         [
             ("native_max_vio_layer_mean", "mean max_vio"),
-            ("native_abs_min_vio_layer_mean", "mean |min_vio|"),
+            ("native_min_vio_layer_mean", "mean min_vio"),
             ("native_avg_vio_layer_mean", "mean avg_vio"),
         ],
         title="VeOmni native expert-load balance violation",
         ylabel="Violation",
         dpi=args.dpi,
     )
+
+    if args.layers:
+        selected_layers = []
+        for layer in args.layers:
+            layer_idx = layer - 1 if args.one_based_layers else layer
+            if layer_idx < 0:
+                raise ValueError(f"Layer index must be non-negative after conversion: {layer}")
+            selected_layers.append((layer_idx, layer))
+        suffix = "_".join(str(layer_label) for _, layer_label in selected_layers)
+        plot_layer_metric(
+            figure_dir / f"moe_compute_imbalance_layers_{suffix}.png",
+            layer_rows,
+            selected_layers,
+            "compute_imbalance_max_mean",
+            title="MoE expert-compute imbalance by selected layer",
+            ylabel="Rank imbalance ratio",
+            dpi=args.dpi,
+        )
+        plot_layer_metric(
+            figure_dir / f"moe_communication_imbalance_layers_{suffix}.png",
+            layer_rows,
+            selected_layers,
+            "communication_imbalance_max_mean",
+            title="MoE round-robin all-to-all imbalance by selected layer",
+            ylabel="Rank imbalance ratio",
+            dpi=args.dpi,
+        )
+        plot_native_layer_vio(
+            figure_dir / f"moe_native_expert_load_balance_layers_{suffix}.png",
+            native_rows,
+            selected_layers,
+            dpi=args.dpi,
+        )
+        print(f"Wrote {figure_dir / f'moe_compute_imbalance_layers_{suffix}.png'}")
+        print(f"Wrote {figure_dir / f'moe_communication_imbalance_layers_{suffix}.png'}")
+        print(f"Wrote {figure_dir / f'moe_native_expert_load_balance_layers_{suffix}.png'}")
 
     print(f"Wrote {output_dir / 'moe_imbalance_by_layer.csv'}")
     print(f"Wrote {output_dir / 'moe_imbalance_by_step.csv'}")
