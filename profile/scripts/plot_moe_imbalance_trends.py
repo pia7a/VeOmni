@@ -771,35 +771,36 @@ def main() -> None:
         all_to_all_fraction = load_all_to_all_fraction(output_dir, args.all_to_all_fraction)
         speedup_rows = build_balance_speedup_rows(step_rows, all_to_all_fraction)
         write_csv(output_dir / "moe_all_to_all_balance_speedup_by_step.csv", speedup_rows)
-        speedup_fields = []
         if args.plot_balance_speedup:
-            speedup_fields.extend(
+            plot_line(
+                figure_dir / "moe_fixed_traffic_all_to_all_balance_speedup_trend.png",
+                speedup_rows,
                 [
-                ("estimated_fixed_traffic_all_to_all_speedup", "fixed-traffic all-to-all balance speedup"),
-                ("estimated_overall_training_speedup", "overall training speedup estimate"),
-                ]
+                    ("estimated_fixed_traffic_all_to_all_speedup", "all-to-all speedup"),
+                    ("estimated_fixed_traffic_overall_training_speedup", "overall speedup"),
+                ],
+                title="Estimated speedup from ideal fixed-traffic all-to-all balance",
+                ylabel="Estimated speedup",
+                dpi=args.dpi,
             )
         if args.plot_perfect_local_speedup:
-            speedup_fields.extend(
+            plot_line(
+                figure_dir / "moe_perfect_local_all_to_all_balance_speedup_trend.png",
+                speedup_rows,
                 [
                     (
                         "estimated_perfect_local_all_to_all_speedup",
-                        "perfect-local all-to-all speedup ceiling",
+                        "all-to-all speedup",
                     ),
                     (
                         "estimated_perfect_local_overall_training_speedup",
-                        "perfect-local overall training speedup estimate",
+                        "overall speedup",
                     ),
-                ]
+                ],
+                title="Estimated speedup from perfect-local all-to-all balance",
+                ylabel="Estimated speedup",
+                dpi=args.dpi,
             )
-        plot_line(
-            figure_dir / "moe_all_to_all_balance_speedup_trend.png",
-            speedup_rows,
-            speedup_fields,
-            title="Estimated speedup from ideal all-to-all balance",
-            ylabel="Estimated speedup",
-            dpi=args.dpi,
-        )
 
     if args.layers:
         selected_layers = []
@@ -859,7 +860,10 @@ def main() -> None:
         print(f"Wrote {figure_dir / 'moe_token_receive_imbalance_trend.png'}")
     if args.plot_balance_speedup or args.plot_perfect_local_speedup:
         print(f"Wrote {output_dir / 'moe_all_to_all_balance_speedup_by_step.csv'}")
-        print(f"Wrote {figure_dir / 'moe_all_to_all_balance_speedup_trend.png'}")
+    if args.plot_balance_speedup:
+        print(f"Wrote {figure_dir / 'moe_fixed_traffic_all_to_all_balance_speedup_trend.png'}")
+    if args.plot_perfect_local_speedup:
+        print(f"Wrote {figure_dir / 'moe_perfect_local_all_to_all_balance_speedup_trend.png'}")
 
 
 if __name__ == "__main__":
