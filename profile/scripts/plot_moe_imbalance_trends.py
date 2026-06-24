@@ -50,6 +50,14 @@ def parse_args() -> argparse.Namespace:
         help="Also estimate fixed-traffic all-to-all balance speedup from communication imbalance.",
     )
     parser.add_argument(
+        "--plot-perfect-local-speedup",
+        action="store_true",
+        help=(
+            "Also estimate an optimistic all-to-all ceiling with perfectly balanced "
+            "per-rank tokens and only intra-node communication."
+        ),
+    )
+    parser.add_argument(
         "--all-to-all-fraction",
         type=float,
         default=None,
@@ -261,6 +269,33 @@ def pair_bandwidth_gbps(
     return intra_gbps if rank_to_node[src] == rank_to_node[dst] else inter_gbps
 
 
+def average_intra_bandwidth_gbps(
+    *,
+    bytes_value: float,
+    rank_to_node: list[int],
+    calibration: dict[str, Any],
+    intra_gbps: float,
+    inter_gbps: float,
+) -> float:
+    values = []
+    for src, src_node in enumerate(rank_to_node):
+        for dst, dst_node in enumerate(rank_to_node):
+            if src == dst or src_node != dst_node:
+                continue
+            values.append(
+                pair_bandwidth_gbps(
+                    src,
+                    dst,
+                    bytes_value=bytes_value,
+                    rank_to_node=rank_to_node,
+                    calibration=calibration,
+                    intra_gbps=intra_gbps,
+                    inter_gbps=inter_gbps,
+                )
+            )
+    return mean(values) if values else intra_gbps
+
+
 def compute_rank_times(tokens_on_rank: list[int], *, v_comp_flops: float, f_ckpt: int, tflops_curve: list[tuple[float, float]], fallback_tflops: float) -> list[float]:
     times = []
     for tokens in tokens_on_rank:
@@ -311,6 +346,31 @@ def communication_rank_times(
             rank_times[src] += dispatch_time + combine_time
             rank_times[dst] += dispatch_time + combine_time
     return rank_times
+
+
+def perfect_local_communication_time_ms(
+    total_tokens: int,
+    *,
+    ep_size: int,
+    bytes_per_token: int,
+    rank_to_node: list[int],
+    calibration: dict[str, Any],
+    intra_gbps: float,
+    inter_gbps: float,
+    include_combine: bool,
+) -> float:
+    if total_tokens <= 0 or ep_size <= 0:
+        return 0.0
+    bytes_per_rank = (float(total_tokens) / ep_size) * bytes_per_token
+    bw = average_intra_bandwidth_gbps(
+        bytes_value=bytes_per_rank,
+        rank_to_node=rank_to_node,
+        calibration=calibration,
+        intra_gbps=intra_gbps,
+        inter_gbps=inter_gbps,
+    )
+    direction_factor = 2.0 if include_combine else 1.0
+    return direction_factor * bytes_per_rank / (max(bw, 1e-12) * 1e9) * 1000.0
 
 
 def ratio(values: list[float]) -> tuple[float, float, float, float]:
@@ -380,26 +440,45 @@ def load_all_to_all_fraction(output_dir: Path, explicit_fraction: float | None) 
     raise ValueError(f"Cannot find MoE all-to-all row in {summary_path}")
 
 
+def amdahl_speedup(component_fraction: float, component_speedup: float) -> tuple[float, float]:
+    if component_speedup <= 0:
+        return 0.0, 0.0
+    denominator = (1.0 - component_fraction) + component_fraction / component_speedup
+    overall_speedup = 1.0 / denominator if denominator > 0 else 0.0
+    reduction_pct = (1.0 - 1.0 / overall_speedup) * 100.0 if overall_speedup > 0 else 0.0
+    return overall_speedup, reduction_pct
+
+
 def build_balance_speedup_rows(step_rows: list[dict[str, Any]], all_to_all_fraction: float) -> list[dict[str, Any]]:
     rows = []
     for row in step_rows:
-        a2a_speedup = as_float(row.get("communication_imbalance_weighted"))
-        if a2a_speedup <= 0:
-            overall_speedup = 0.0
-            reduction_pct = 0.0
-        else:
-            denominator = (1.0 - all_to_all_fraction) + all_to_all_fraction / a2a_speedup
-            overall_speedup = 1.0 / denominator if denominator > 0 else 0.0
-            reduction_pct = (1.0 - 1.0 / overall_speedup) * 100.0 if overall_speedup > 0 else 0.0
+        fixed_traffic_a2a_speedup = as_float(row.get("communication_imbalance_weighted"))
+        fixed_overall_speedup, fixed_reduction_pct = amdahl_speedup(
+            all_to_all_fraction,
+            fixed_traffic_a2a_speedup,
+        )
+        perfect_local_a2a_speedup = as_float(row.get("perfect_local_all_to_all_speedup"))
+        perfect_overall_speedup, perfect_reduction_pct = amdahl_speedup(
+            all_to_all_fraction,
+            perfect_local_a2a_speedup,
+        )
         rows.append(
             {
                 "step": int(row["step"]),
                 "all_to_all_fraction": all_to_all_fraction,
-                "communication_imbalance_weighted": a2a_speedup,
-                "estimated_all_to_all_speedup": a2a_speedup,
-                "estimated_fixed_traffic_all_to_all_speedup": a2a_speedup,
-                "estimated_overall_training_speedup": overall_speedup,
-                "estimated_overall_time_reduction_pct": reduction_pct,
+                "communication_imbalance_weighted": fixed_traffic_a2a_speedup,
+                "communication_time_actual_ms_sum": as_float(row.get("communication_time_actual_ms_sum")),
+                "communication_time_mean_ms_sum": as_float(row.get("communication_time_mean_ms_sum")),
+                "communication_time_perfect_local_ms_sum": as_float(row.get("communication_time_perfect_local_ms_sum")),
+                "estimated_all_to_all_speedup": fixed_traffic_a2a_speedup,
+                "estimated_fixed_traffic_all_to_all_speedup": fixed_traffic_a2a_speedup,
+                "estimated_fixed_traffic_overall_training_speedup": fixed_overall_speedup,
+                "estimated_fixed_traffic_overall_time_reduction_pct": fixed_reduction_pct,
+                "estimated_overall_training_speedup": fixed_overall_speedup,
+                "estimated_overall_time_reduction_pct": fixed_reduction_pct,
+                "estimated_perfect_local_all_to_all_speedup": perfect_local_a2a_speedup,
+                "estimated_perfect_local_overall_training_speedup": perfect_overall_speedup,
+                "estimated_perfect_local_overall_time_reduction_pct": perfect_reduction_pct,
             }
         )
     return rows
@@ -565,6 +644,16 @@ def main() -> None:
                 inter_gbps=args.inter_node_bandwidth_gbps,
                 include_combine=args.comm_direction == "dispatch_combine",
             )
+            perfect_local_comm_time = perfect_local_communication_time_ms(
+                sum(tokens_on_rank),
+                ep_size=ep_size,
+                bytes_per_token=bytes_per_token,
+                rank_to_node=rank_to_node,
+                calibration=calibration,
+                intra_gbps=args.intra_node_bandwidth_gbps,
+                inter_gbps=args.inter_node_bandwidth_gbps,
+                include_combine=args.comm_direction == "dispatch_combine",
+            )
             comp_ratio, comp_max, comp_mean, comp_min = ratio(comp_times)
             token_ratio, token_max, token_mean, token_min = ratio([float(value) for value in tokens_on_rank])
             comm_ratio, comm_max, comm_mean, comm_min = ratio(comm_times)
@@ -581,6 +670,10 @@ def main() -> None:
                 "communication_time_max_ms": comm_max,
                 "communication_time_mean_ms": comm_mean,
                 "communication_time_min_ms": comm_min,
+                "communication_time_perfect_local_ms": perfect_local_comm_time,
+                "perfect_local_all_to_all_speedup": comm_max / perfect_local_comm_time
+                if perfect_local_comm_time > 0
+                else 0.0,
                 "tokens_max_rank": token_max,
                 "tokens_mean_rank": token_mean,
                 "tokens_min_rank": token_min,
@@ -595,6 +688,8 @@ def main() -> None:
                 "compute_time_mean_ms",
                 "communication_time_max_ms",
                 "communication_time_mean_ms",
+                "communication_time_perfect_local_ms",
+                "perfect_local_all_to_all_speedup",
             ):
                 step_values[step][key].append(float(layer_row[key]))
 
@@ -606,12 +701,20 @@ def main() -> None:
             row[f"{key}_layer_mean"] = mean(nums)
             row[f"{key}_layer_max"] = max(nums) if nums else 0.0
         comp_mean_sum = sum(values.get("compute_time_mean_ms", []))
+        comm_actual_sum = sum(values.get("communication_time_max_ms", []))
         comm_mean_sum = sum(values.get("communication_time_mean_ms", []))
+        comm_perfect_local_sum = sum(values.get("communication_time_perfect_local_ms", []))
+        row["communication_time_actual_ms_sum"] = comm_actual_sum
+        row["communication_time_mean_ms_sum"] = comm_mean_sum
+        row["communication_time_perfect_local_ms_sum"] = comm_perfect_local_sum
         row["compute_imbalance_weighted"] = (
             sum(values.get("compute_time_max_ms", [])) / comp_mean_sum if comp_mean_sum > 0 else 0.0
         )
         row["communication_imbalance_weighted"] = (
-            sum(values.get("communication_time_max_ms", [])) / comm_mean_sum if comm_mean_sum > 0 else 0.0
+            comm_actual_sum / comm_mean_sum if comm_mean_sum > 0 else 0.0
+        )
+        row["perfect_local_all_to_all_speedup"] = (
+            comm_actual_sum / comm_perfect_local_sum if comm_perfect_local_sum > 0 else 0.0
         )
         step_rows.append(row)
 
@@ -664,17 +767,35 @@ def main() -> None:
             ylabel="Rank received-token max/mean",
             dpi=args.dpi,
         )
-    if args.plot_balance_speedup:
+    if args.plot_balance_speedup or args.plot_perfect_local_speedup:
         all_to_all_fraction = load_all_to_all_fraction(output_dir, args.all_to_all_fraction)
         speedup_rows = build_balance_speedup_rows(step_rows, all_to_all_fraction)
         write_csv(output_dir / "moe_all_to_all_balance_speedup_by_step.csv", speedup_rows)
+        speedup_fields = []
+        if args.plot_balance_speedup:
+            speedup_fields.extend(
+                [
+                ("estimated_fixed_traffic_all_to_all_speedup", "fixed-traffic all-to-all balance speedup"),
+                ("estimated_overall_training_speedup", "overall training speedup estimate"),
+                ]
+            )
+        if args.plot_perfect_local_speedup:
+            speedup_fields.extend(
+                [
+                    (
+                        "estimated_perfect_local_all_to_all_speedup",
+                        "perfect-local all-to-all speedup ceiling",
+                    ),
+                    (
+                        "estimated_perfect_local_overall_training_speedup",
+                        "perfect-local overall training speedup estimate",
+                    ),
+                ]
+            )
         plot_line(
             figure_dir / "moe_all_to_all_balance_speedup_trend.png",
             speedup_rows,
-            [
-                ("estimated_fixed_traffic_all_to_all_speedup", "fixed-traffic all-to-all balance speedup"),
-                ("estimated_overall_training_speedup", "overall training speedup estimate"),
-            ],
+            speedup_fields,
             title="Estimated speedup from ideal all-to-all balance",
             ylabel="Estimated speedup",
             dpi=args.dpi,
@@ -736,7 +857,7 @@ def main() -> None:
     print(f"Wrote {figure_dir / 'moe_native_expert_load_balance_trend.png'}")
     if args.plot_token_imbalance:
         print(f"Wrote {figure_dir / 'moe_token_receive_imbalance_trend.png'}")
-    if args.plot_balance_speedup:
+    if args.plot_balance_speedup or args.plot_perfect_local_speedup:
         print(f"Wrote {output_dir / 'moe_all_to_all_balance_speedup_by_step.csv'}")
         print(f"Wrote {figure_dir / 'moe_all_to_all_balance_speedup_trend.png'}")
 
