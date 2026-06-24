@@ -45,6 +45,20 @@ def parse_args() -> argparse.Namespace:
         help="Also plot rank received-token max/mean imbalance trends.",
     )
     parser.add_argument(
+        "--plot-balance-speedup",
+        action="store_true",
+        help="Also estimate ideal all-to-all balance speedup from communication imbalance.",
+    )
+    parser.add_argument(
+        "--all-to-all-fraction",
+        type=float,
+        default=None,
+        help=(
+            "Fraction of end-to-end training time spent in MoE all-to-all. "
+            "Defaults to reading MoE all-to-all from training_e2e_detailed_composition_summary.csv."
+        ),
+    )
+    parser.add_argument(
         "--comm-direction",
         choices=("dispatch", "dispatch_combine"),
         default="dispatch_combine",
@@ -339,6 +353,57 @@ def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
         writer.writerows(rows)
 
 
+def load_all_to_all_fraction(output_dir: Path, explicit_fraction: float | None) -> float:
+    if explicit_fraction is not None:
+        if explicit_fraction < 0.0 or explicit_fraction > 1.0:
+            raise ValueError(f"--all-to-all-fraction must be in [0, 1], got {explicit_fraction}")
+        return explicit_fraction
+
+    summary_path = output_dir / "training_e2e_detailed_composition_summary.csv"
+    if not summary_path.exists():
+        raise FileNotFoundError(
+            f"Cannot infer all-to-all fraction: {summary_path} does not exist. "
+            "Pass --all-to-all-fraction explicitly or run summarize_full_timing.py first."
+        )
+
+    with summary_path.open(newline="", encoding="utf-8") as reader_file:
+        for row in csv.DictReader(reader_file):
+            if row.get("component") != "MoE all-to-all":
+                continue
+            pct = as_float(row.get("pct_of_train_step_total_cuda"))
+            if pct > 0:
+                return pct / 100.0
+            value = as_float(row.get("cuda_ms_sum"))
+            total = as_float(row.get("train_step_total_cuda_ms_sum"))
+            if value > 0 and total > 0:
+                return value / total
+    raise ValueError(f"Cannot find MoE all-to-all row in {summary_path}")
+
+
+def build_balance_speedup_rows(step_rows: list[dict[str, Any]], all_to_all_fraction: float) -> list[dict[str, Any]]:
+    rows = []
+    for row in step_rows:
+        a2a_speedup = as_float(row.get("communication_imbalance_weighted"))
+        if a2a_speedup <= 0:
+            overall_speedup = 0.0
+            reduction_pct = 0.0
+        else:
+            denominator = (1.0 - all_to_all_fraction) + all_to_all_fraction / a2a_speedup
+            overall_speedup = 1.0 / denominator if denominator > 0 else 0.0
+            reduction_pct = (1.0 - 1.0 / overall_speedup) * 100.0 if overall_speedup > 0 else 0.0
+        rows.append(
+            {
+                "step": int(row["step"]),
+                "all_to_all_fraction": all_to_all_fraction,
+                "communication_imbalance_weighted": a2a_speedup,
+                "estimated_all_to_all_speedup": a2a_speedup,
+                "estimated_overall_training_speedup": overall_speedup,
+                "estimated_overall_time_reduction_pct": reduction_pct,
+            }
+        )
+    return rows
+
+
 def plot_line(path: Path, rows: list[dict[str, Any]], y_fields: list[tuple[str, str]], *, title: str, ylabel: str, dpi: int) -> None:
     import matplotlib
 
@@ -598,6 +663,21 @@ def main() -> None:
             ylabel="Rank received-token max/mean",
             dpi=args.dpi,
         )
+    if args.plot_balance_speedup:
+        all_to_all_fraction = load_all_to_all_fraction(output_dir, args.all_to_all_fraction)
+        speedup_rows = build_balance_speedup_rows(step_rows, all_to_all_fraction)
+        write_csv(output_dir / "moe_all_to_all_balance_speedup_by_step.csv", speedup_rows)
+        plot_line(
+            figure_dir / "moe_all_to_all_balance_speedup_trend.png",
+            speedup_rows,
+            [
+                ("estimated_all_to_all_speedup", "all-to-all speedup upper bound"),
+                ("estimated_overall_training_speedup", "overall training speedup estimate"),
+            ],
+            title="Estimated speedup from ideal all-to-all balance",
+            ylabel="Estimated speedup",
+            dpi=args.dpi,
+        )
 
     if args.layers:
         selected_layers = []
@@ -655,6 +735,9 @@ def main() -> None:
     print(f"Wrote {figure_dir / 'moe_native_expert_load_balance_trend.png'}")
     if args.plot_token_imbalance:
         print(f"Wrote {figure_dir / 'moe_token_receive_imbalance_trend.png'}")
+    if args.plot_balance_speedup:
+        print(f"Wrote {output_dir / 'moe_all_to_all_balance_speedup_by_step.csv'}")
+        print(f"Wrote {figure_dir / 'moe_all_to_all_balance_speedup_trend.png'}")
 
 
 if __name__ == "__main__":
