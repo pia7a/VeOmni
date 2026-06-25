@@ -38,6 +38,19 @@ train:
   global_batch_size: 32
   max_steps: 500
   init_device: meta
+  hiermoe:
+    enable: false
+    token_dedup: true
+    expert_swap: false
+    expert_swap_interval: 1
+    use_from_step: 0
+    topology: auto
+    hierarchy_group_sizes: []
+    fit_perf_model_on_startup: false
+    perf_model_path: null
+    smooth_max_gamma: 10
+    log_interval: 10
+    debug_validate: false
   profile:
     enable: true
     start_step: 20

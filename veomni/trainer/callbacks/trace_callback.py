@@ -364,6 +364,16 @@ class EnvironMeterCallback(Callback):
             step_train_metrics["training/lr"] = lr
 
         step_env_metrics.update(step_train_metrics)
+        hiermoe_config = self.trainer.args.train.hiermoe
+        step_env_metrics["hiermoe/enable"] = int(bool(hiermoe_config.enable))
+        step_env_metrics["hiermoe/expert_swap_interval"] = int(hiermoe_config.expert_swap_interval)
+        if hiermoe_config.enable and state.global_step % int(hiermoe_config.log_interval) == 0:
+            try:
+                from ...distributed.moe.hiermoe import flush_hiermoe_metrics
+
+                step_env_metrics.update(flush_hiermoe_metrics())
+            except Exception as exc:
+                logger.warning_rank0(f"Failed to flush HierMoE metrics: {exc}")
 
         self.trainer.step_train_metrics = step_train_metrics
         self.trainer.step_env_metrics = step_env_metrics

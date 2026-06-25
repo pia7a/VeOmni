@@ -20,6 +20,7 @@ from .arguments_types import (
     DataloaderConfig,
     FSDPConfig,
     GradientCheckpointingConfig,
+    HierMoEConfig,
     InferArguments,
     MixedPrecisionConfig,
     ModelArguments,

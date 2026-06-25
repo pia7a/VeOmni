@@ -55,6 +55,7 @@ from ..data.chat_template import ChatTemplate
 from ..data.data_collator import DataCollator, MainCollator
 from ..data.data_transform import build_data_transform
 from ..distributed.clip_grad_norm import veomni_clip_grad_norm
+from ..distributed.moe.hiermoe import configure_hiermoe, set_hiermoe_step
 from ..distributed.offloading import build_activation_offloading_context
 from ..distributed.parallel_state import get_parallel_state, init_parallel_state
 from ..distributed.torch_parallelize import build_parallelize_model
@@ -239,6 +240,11 @@ class BaseTrainer(Stateful, ABC):
             extra_parallel_names=self.args.train.accelerator.extra_parallel_names,
             dp_mode=self.args.train.accelerator.fsdp_config.fsdp_mode,
             async_enabled=self.args.train.accelerator.enable_async,
+        )
+        ps = get_parallel_state()
+        configure_hiermoe(
+            self.args.train.hiermoe,
+            ep_group=ps.ep_group if getattr(ps, "ep_enabled", False) else None,
         )
 
         # Set random seed
@@ -519,6 +525,7 @@ class BaseTrainer(Stateful, ABC):
         self.evaluate_callback.on_epoch_end(self.state)
 
     def on_step_begin(self, micro_batches=None):
+        set_hiermoe_step(max(0, self.state.global_step - 1))
         self.environ_meter_callback.on_step_begin(self.state, micro_batches=micro_batches)
         self.tqdm_callback.on_step_begin(self.state, micro_batches=micro_batches)
         self.wandb_callback.on_step_begin(self.state, micro_batches=micro_batches)

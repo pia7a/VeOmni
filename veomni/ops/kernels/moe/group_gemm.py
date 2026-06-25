@@ -13,12 +13,20 @@
 # limitations under the License.
 
 import os
+import time
 from collections import defaultdict
 from typing import Any
 
 import torch
 
 from ....distributed.moe import EPGroupGemm, EPMergedFc1GroupGemm, preprocess, token_pre_all2all, tokens_post_all2all
+from ....distributed.moe.hiermoe import (
+    get_hiermoe_state,
+    hiermoe_active,
+    rank_dedup_combine,
+    rank_dedup_dispatch,
+    record_hiermoe_metrics,
+)
 from ....distributed.moe.timing import (
     current_full_profile_phase,
     flush_moe_timing_spans,
@@ -657,6 +665,110 @@ def group_gemm_fused_moe_forward(
         else:
             if fc1_1_weight is None or fc1_2_weight is None:
                 raise ValueError("EP requires split fc1 weights (fc1_1_weight and fc1_2_weight).")
+        if hiermoe_active():
+            state = get_hiermoe_state()
+            baseline_original_all_to_all_ms = None
+            if state is not None and state.debug_validate:
+                baseline_start = time.perf_counter()
+                with torch.no_grad():
+                    debug_expert_mask = torch.nn.functional.one_hot(selected_experts, num_classes=num_experts).permute(
+                        2, 1, 0
+                    )
+                    (
+                        debug_input_splits,
+                        debug_output_splits,
+                        debug_tokens_per_local_expert,
+                        _debug_tokens_per_expert,
+                    ) = preprocess(
+                        expert_mask=debug_expert_mask,
+                        num_experts=num_experts,
+                        ep_group=get_parallel_state().ep_group,
+                    )
+                    token_pre_all2all(
+                        hidden_states=hidden_states.detach(),
+                        expert_mask=debug_expert_mask,
+                        num_experts=num_experts,
+                        input_splits=debug_input_splits,
+                        output_splits=debug_output_splits,
+                        num_global_tokens_per_local_expert=debug_tokens_per_local_expert,
+                        ep_group=get_parallel_state().ep_group,
+                    )
+                    synchronize_accelerator()
+                baseline_original_all_to_all_ms = (time.perf_counter() - baseline_start) * 1000.0
+
+            dispatch_start = time.perf_counter()
+            region_start = _moe_timing_event() if timing_record is not None else None
+            with moe_timing_context(timing_record, component="all_to_all", section="hiermoe_pre_all_to_all"):
+                permute_tokens, hiermoe_ctx, tokens_per_local_expert = rank_dedup_dispatch(
+                    hidden_states=hidden_states,
+                    selected_experts=selected_experts,
+                    routing_weights=routing_weights,
+                    num_experts=num_experts,
+                    ep_group=get_parallel_state().ep_group,
+                )
+            dispatch_ms = (time.perf_counter() - dispatch_start) * 1000.0
+            region_end = _moe_timing_event() if timing_record is not None else None
+            record_moe_timing_span(
+                timing_record,
+                direction="forward",
+                component="moe_comm_region",
+                section="hiermoe_pre_all_to_all_region",
+                start_event=region_start,
+                end_event=region_end,
+            )
+
+            cumsum = torch.cumsum(tokens_per_local_expert, dim=0).to(permute_tokens.device)
+            expert_start = time.perf_counter()
+            if fc1_1_2_weight is not None:
+                with moe_timing_context(timing_record, component="expert_compute", section="hiermoe_expert_compute"):
+                    final_permute_tokens = EPMergedFc1GroupGemm.apply(
+                        permute_tokens,
+                        cumsum,
+                        fc1_1_2_weight,
+                        fc2_weight,
+                    )
+            else:
+                with moe_timing_context(timing_record, component="expert_compute", section="hiermoe_expert_compute"):
+                    final_permute_tokens = EPGroupGemm.apply(
+                        permute_tokens,
+                        cumsum,
+                        fc1_1_weight,
+                        fc1_2_weight,
+                        fc2_weight,
+                    )
+            expert_ms = (time.perf_counter() - expert_start) * 1000.0
+
+            combine_start = time.perf_counter()
+            region_start = _moe_timing_event() if timing_record is not None else None
+            with moe_timing_context(timing_record, component="all_to_all", section="hiermoe_post_all_to_all"):
+                final_hidden_states = rank_dedup_combine(final_permute_tokens, hiermoe_ctx)
+            combine_ms = (time.perf_counter() - combine_start) * 1000.0
+            region_end = _moe_timing_event() if timing_record is not None else None
+            record_moe_timing_span(
+                timing_record,
+                direction="forward",
+                component="moe_comm_region",
+                section="hiermoe_post_all_to_all_region",
+                start_event=region_start,
+                end_event=region_end,
+            )
+            metrics = {
+                "enable": True,
+                "selected_dim": hiermoe_ctx.selected_dim,
+                "dedup_ratio_dispatch": hiermoe_ctx.dedup_ratio_dispatch,
+                "dedup_ratio_combine": hiermoe_ctx.dedup_ratio_combine,
+                "a2a_dispatch_ms": dispatch_ms,
+                "a2a_combine_ms": combine_ms,
+                "local_expert_compute_ms": expert_ms,
+                "expert_swap_pair": state.expert_swap_pair if state is not None else "not_implemented",
+                "expert_swap_interval": state.expert_swap_interval if state is not None else 0,
+                "perf_model_source": state.perf_model.source if state is not None else "unknown",
+            }
+            if state is not None and state.debug_validate:
+                metrics["baseline_original_all_to_all_ms"] = float(baseline_original_all_to_all_ms or 0.0)
+            record_hiermoe_metrics(metrics)
+            _finish_moe_timing(timing_record)
+            return final_hidden_states
         expert_mask = torch.nn.functional.one_hot(selected_experts, num_classes=num_experts).permute(2, 1, 0)
         # preprocess, permute token for ep
         input_splits, output_splits, num_global_tokens_per_local_expert, num_global_sum_tokens_per_local_expert = (

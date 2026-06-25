@@ -14,6 +14,7 @@
 
 
 import os
+import time
 from typing import List, Optional
 
 import torch
@@ -21,6 +22,13 @@ import torch.distributed as dist
 import torch_npu
 
 from ....distributed.moe.comm import all_to_all
+from ....distributed.moe.hiermoe import (
+    get_hiermoe_state,
+    hiermoe_active,
+    rank_dedup_combine,
+    rank_dedup_dispatch,
+    record_hiermoe_metrics,
+)
 from ....distributed.moe.timing import (
     current_full_profile_phase,
     enter_moe_profile_range,
@@ -132,6 +140,119 @@ def npu_ep_fused_moe_forward(
         num_experts=num_experts,
         ep_group=ep_group,
     )
+    if hiermoe_active():
+        state = get_hiermoe_state()
+        baseline_original_all_to_all_ms = None
+        if state is not None and state.debug_validate:
+            baseline_start = time.perf_counter()
+            with torch.no_grad():
+                (
+                    debug_input_splits,
+                    debug_output_splits,
+                    debug_tokens_per_local_expert,
+                    _debug_tokens_per_expert,
+                ) = dispatch_preprocess(selected_experts, num_experts, ep_group)
+                alltoall_dispatch(
+                    hidden_states.detach(),
+                    selected_experts,
+                    debug_input_splits,
+                    debug_output_splits,
+                    num_experts,
+                    debug_tokens_per_local_expert,
+                    ep_group,
+                )
+                stream_synchronize()
+            baseline_original_all_to_all_ms = (time.perf_counter() - baseline_start) * 1000.0
+
+        dispatch_start = time.perf_counter()
+        region_start = moe_timing_event() if timing_record is not None else None
+        with moe_timing_context(timing_record, component="all_to_all", section="hiermoe_pre_all_to_all"):
+            hidden_states, hiermoe_ctx, num_global_sum_tokens_per_local_expert = rank_dedup_dispatch(
+                hidden_states=hidden_states,
+                selected_experts=selected_experts,
+                routing_weights=routing_weights,
+                num_experts=num_experts,
+                ep_group=ep_group,
+            )
+        dispatch_ms = (time.perf_counter() - dispatch_start) * 1000.0
+        region_end = moe_timing_event() if timing_record is not None else None
+        record_moe_timing_span(
+            timing_record,
+            direction="forward",
+            component="moe_comm_region",
+            section="hiermoe_pre_all_to_all_region",
+            start_event=region_start,
+            end_event=region_end,
+        )
+
+        if fc1_1_2_weight is not None:
+            fc1_weight = fc1_1_2_weight
+        else:
+            fc1_weight = torch.cat([fc1_1_weight, fc1_2_weight], dim=1)
+        fc1_weight = fc1_weight.transpose(1, 2)
+        expert_start = time.perf_counter()
+        with moe_timing_context(timing_record, component="expert_compute", section="hiermoe_expert_compute"):
+            annotation = enter_moe_profile_range(
+                timing_record,
+                direction="forward",
+                component="expert_compute",
+                section="hiermoe_expert_compute",
+            )
+            timing_start = moe_timing_event() if timing_record is not None else None
+            try:
+                intermediate_hidden_states = npu_group_gemm(
+                    hidden_states,
+                    fc1_weight,
+                    num_global_sum_tokens_per_local_expert,
+                )
+                intermediate_activations = torch_npu.npu_swiglu(intermediate_hidden_states, dim=-1)
+                hidden_states = npu_group_gemm(
+                    intermediate_activations, fc2_weight.transpose(1, 2), num_global_sum_tokens_per_local_expert
+                )
+            finally:
+                timing_end = moe_timing_event() if timing_record is not None else None
+                exit_moe_profile_range(annotation)
+            record_moe_timing_span(
+                timing_record,
+                direction="forward",
+                component="expert_compute",
+                section="hiermoe_expert_compute",
+                start_event=timing_start,
+                end_event=timing_end,
+            )
+        expert_ms = (time.perf_counter() - expert_start) * 1000.0
+
+        combine_start = time.perf_counter()
+        region_start = moe_timing_event() if timing_record is not None else None
+        with moe_timing_context(timing_record, component="all_to_all", section="hiermoe_post_all_to_all"):
+            hidden_states = rank_dedup_combine(hidden_states, hiermoe_ctx)
+        combine_ms = (time.perf_counter() - combine_start) * 1000.0
+        region_end = moe_timing_event() if timing_record is not None else None
+        record_moe_timing_span(
+            timing_record,
+            direction="forward",
+            component="moe_comm_region",
+            section="hiermoe_post_all_to_all_region",
+            start_event=region_start,
+            end_event=region_end,
+        )
+        metrics = {
+            "enable": True,
+            "selected_dim": hiermoe_ctx.selected_dim,
+            "dedup_ratio_dispatch": hiermoe_ctx.dedup_ratio_dispatch,
+            "dedup_ratio_combine": hiermoe_ctx.dedup_ratio_combine,
+            "a2a_dispatch_ms": dispatch_ms,
+            "a2a_combine_ms": combine_ms,
+            "local_expert_compute_ms": expert_ms,
+            "expert_swap_pair": state.expert_swap_pair if state is not None else "not_implemented",
+            "expert_swap_interval": state.expert_swap_interval if state is not None else 0,
+            "perf_model_source": state.perf_model.source if state is not None else "unknown",
+        }
+        if state is not None and state.debug_validate:
+            metrics["baseline_original_all_to_all_ms"] = float(baseline_original_all_to_all_ms or 0.0)
+        record_hiermoe_metrics(metrics)
+        return hidden_states
+
     input_splits, output_splits, num_global_tokens_per_local_expert, num_global_sum_tokens_per_local_expert = (
         dispatch_preprocess(selected_experts, num_experts, ep_group)
     )
@@ -170,7 +291,11 @@ def npu_ep_fused_moe_forward(
         )
         timing_start = moe_timing_event() if timing_record is not None else None
         try:
-            intermediate_hidden_states = npu_group_gemm(hidden_states, fc1_weight, num_global_sum_tokens_per_local_expert)
+            intermediate_hidden_states = npu_group_gemm(
+                hidden_states,
+                fc1_weight,
+                num_global_sum_tokens_per_local_expert,
+            )
             intermediate_activations = torch_npu.npu_swiglu(intermediate_hidden_states, dim=-1)
             hidden_states = npu_group_gemm(
                 intermediate_activations, fc2_weight.transpose(1, 2), num_global_sum_tokens_per_local_expert

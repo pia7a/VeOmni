@@ -434,6 +434,72 @@ class CheckpointConfig:
 
 
 @dataclass
+class HierMoEConfig:
+    """train.hiermoe.* — Hierarchical MoE communication controls."""
+
+    enable: bool = field(
+        default=False,
+        metadata={"help": "Enable HierMoE dispatch/combine optimization for expert parallel MoE."},
+    )
+    token_dedup: bool = field(
+        default=True,
+        metadata={"help": "Deduplicate tokens across hierarchical communication groups."},
+    )
+    expert_swap: bool = field(
+        default=False,
+        metadata={"help": "Enable hierarchical expert swap. Requires a safe placement implementation."},
+    )
+    expert_swap_interval: int = field(
+        default=1,
+        metadata={"help": "Number of training steps between expert swap decisions."},
+    )
+    use_from_step: int = field(
+        default=0,
+        metadata={"help": "Must be 0. HierMoE starts from formal training step 0 when enabled."},
+    )
+    topology: Literal["auto"] = field(
+        default="auto",
+        metadata={"help": "Hierarchy topology source. Currently supports auto."},
+    )
+    hierarchy_group_sizes: List[int] = field(
+        default_factory=list,
+        metadata={"help": "Optional hierarchy group sizes. Empty means infer from the EP group topology."},
+    )
+    fit_perf_model_on_startup: bool = field(
+        default=False,
+        metadata={"help": "Fit alpha/beta performance model before training step 0."},
+    )
+    perf_model_path: Optional[str] = field(
+        default=None,
+        metadata={"help": "Path to a JSON alpha/beta performance model."},
+    )
+    smooth_max_gamma: float = field(
+        default=10,
+        metadata={"help": "Smooth-max gamma for Expert Swap cost estimation."},
+    )
+    log_interval: int = field(
+        default=10,
+        metadata={"help": "Number of steps between rank0 HierMoE metric logs."},
+    )
+    debug_validate: bool = field(
+        default=False,
+        metadata={"help": "Run additional baseline timing/validation for HierMoE debugging."},
+    )
+
+    def __post_init__(self):
+        if self.expert_swap_interval < 1:
+            raise ValueError("train.hiermoe.expert_swap_interval must be >= 1.")
+        if self.use_from_step != 0:
+            raise ValueError("train.hiermoe.use_from_step must be 0 for step-0 HierMoE activation.")
+        if self.smooth_max_gamma <= 0:
+            raise ValueError("train.hiermoe.smooth_max_gamma must be positive.")
+        if self.log_interval < 1:
+            raise ValueError("train.hiermoe.log_interval must be >= 1.")
+        if any(size <= 0 for size in self.hierarchy_group_sizes):
+            raise ValueError("train.hiermoe.hierarchy_group_sizes must contain only positive integers.")
+
+
+@dataclass
 class TrainingArguments:
     """train.* — Top-level training configuration."""
 
@@ -535,6 +601,7 @@ class TrainingArguments:
     gradient_checkpointing: GradientCheckpointingConfig = field(default_factory=GradientCheckpointingConfig)
     accelerator: AcceleratorConfig = field(default_factory=AcceleratorConfig)
     checkpoint: CheckpointConfig = field(default_factory=CheckpointConfig)
+    hiermoe: HierMoEConfig = field(default_factory=HierMoEConfig)
 
     def __post_init__(self):
         self._train_steps = -1
@@ -543,6 +610,7 @@ class TrainingArguments:
         self.world_size = int(os.getenv("WORLD_SIZE", 1))
 
         self._validate_accelerator()
+        self._validate_hiermoe()
         self._derive_batch_config()
         self._resolve_checkpoint_paths()
         self._resolve_profile()
@@ -603,6 +671,12 @@ class TrainingArguments:
                     "used with train.accelerator.fsdp_config.fsdp_mode='fsdp2'. "
                     f"Received fsdp_mode={acc.fsdp_config.fsdp_mode!r}. Disable this flag or switch to fsdp2.",
                 )
+
+    def _validate_hiermoe(self):
+        if self.hiermoe.enable and self.accelerator.ep_size <= 1:
+            logger.warning_rank0(
+                "train.hiermoe.enable=true but ep_size <= 1; HierMoE will no-op to the original MoE path."
+            )
 
     def _derive_batch_config(self):
         acc = self.accelerator
