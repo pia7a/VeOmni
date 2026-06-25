@@ -19,6 +19,11 @@ import torch
 import torch.distributed as dist
 
 from ...checkpoint import CheckpointerBase, build_checkpointer
+from ...distributed.moe.hiermoe import (
+    assert_hiermoe_trainable_only_checkpoint_safe,
+    hiermoe_state_dict,
+    load_hiermoe_state_dict,
+)
 from ...models import save_model_assets
 from ...utils import helper
 from ...utils.save_safetensor_utils import save_hf_safetensor, save_lora_adapter_with_dcp
@@ -75,17 +80,20 @@ class CheckpointerCallback(Callback):
         if getattr(self.trainer.checkpointer, "save_future", None) is not None:  # async save
             self.trainer.checkpointer.save_future.result()
 
+        trainable_only = bool(getattr(args.model, "lora_config", None))
         self.trainer.checkpointer.load(
             args.train.checkpoint.load_path,
             state,
-            trainable_only=bool(getattr(args.model, "lora_config", None)),
+            trainable_only=trainable_only,
         )
 
         self.trainer.state.global_step = state["extra_state"]["global_step"]
         self.trainer.start_epoch = self.trainer.state.global_step // args.train_steps
         self.trainer.start_step = self.trainer.state.global_step % args.train_steps
 
+        assert_hiermoe_trainable_only_checkpoint_safe(trainable_only, state["extra_state"].get("hiermoe"), "load")
         self.trainer.lr_scheduler.load_state_dict(state["extra_state"]["lr_scheduler"])
+        load_hiermoe_state_dict(state["extra_state"].get("hiermoe"))
 
         # dataloader may only init on sp_rank_0 to save memory
         if (
@@ -120,14 +128,17 @@ class CheckpointerCallback(Callback):
                 else {},
                 "environ_meter": self.trainer.environ_meter.state_dict(),
                 "torch_rng_state": torch.get_rng_state(),
+                "hiermoe": hiermoe_state_dict(),
             },
         }
 
+        trainable_only = bool(getattr(args.model, "lora_config", None))
+        assert_hiermoe_trainable_only_checkpoint_safe(trainable_only, ckpt_state["extra_state"]["hiermoe"], "save")
         self.trainer.checkpointer.save(
             save_checkpoint_path,
             ckpt_state,
             save_async=args.train.checkpoint.save_async,
-            trainable_only=bool(getattr(args.model, "lora_config", None)),
+            trainable_only=trainable_only,
         )
 
         # Empty cache and barrier
@@ -232,6 +243,7 @@ class HFLoraCkptCallback(HuggingfaceCkptCallback):
             self.trainer.lr_scheduler = None
 
         lora_save_path = os.path.join(args.train.checkpoint.output_dir, f"global_step_{state.global_step}")
+        assert_hiermoe_trainable_only_checkpoint_safe(True, hiermoe_state_dict(), "save LoRA adapter")
         save_lora_adapter_with_dcp(
             model=self.trainer.model,
             save_path=lora_save_path,

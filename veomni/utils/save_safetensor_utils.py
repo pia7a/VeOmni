@@ -23,6 +23,7 @@ import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 
 from veomni.checkpoint import ckpt_to_state_dict
+from veomni.distributed.moe.hiermoe import hiermoe_has_non_identity_placement
 from veomni.models import save_model_assets, save_model_weights
 from veomni.models.module_utils import _save_state_dict
 from veomni.utils import helper
@@ -217,6 +218,12 @@ def save_hf_safetensor(
         DistributedCheckpointer.save_future = None
         if dist.is_initialized():
             dist.barrier()
+
+    if hiermoe_has_non_identity_placement():
+        raise RuntimeError(
+            "Cannot export HuggingFace safetensors after HierMoE Expert Swap changes expert placement. "
+            "Use the DCP checkpoint, which stores HierMoE placement state, or disable HF weight export for this run."
+        )
 
     if use_distributed:
         _save_hf_safetensor_distributed(model, save_hf_safetensor_path, fqn_to_index_mapping, model_assets)

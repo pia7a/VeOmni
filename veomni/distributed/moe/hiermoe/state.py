@@ -18,6 +18,8 @@ from typing import Any
 import torch.distributed as dist
 
 from ....utils import logging
+from .expert_swap import ExpertSwapManager
+from .metrics import peek_hiermoe_metrics
 from .perf_model import HierMoEPerfModel
 from .topology import Hierarchy, infer_hierarchy
 
@@ -33,19 +35,26 @@ class HierMoEState:
     expert_swap_interval: int
     debug_validate: bool
     current_step: int
+    log_interval: int
     hierarchy: Hierarchy
     perf_model: HierMoEPerfModel
     active: bool
+    expert_swap_manager: ExpertSwapManager | None = None
     expert_swap_pair: str = "not_implemented"
 
 
 _STATE: HierMoEState | None = None
 
 
-def configure_hiermoe(config: Any, ep_group: dist.ProcessGroup | None) -> HierMoEState:
+def configure_hiermoe(
+    config: Any,
+    ep_group: dist.ProcessGroup | None,
+    ep_fsdp_size: int = 1,
+) -> HierMoEState:
     global _STATE
 
     ep_size = dist.get_world_size(ep_group) if ep_group is not None else 1
+    ep_rank = dist.get_rank(ep_group) if ep_group is not None else 0
     hierarchy = infer_hierarchy(
         ep_size=ep_size,
         topology=str(config.topology),
@@ -63,10 +72,23 @@ def configure_hiermoe(config: Any, ep_group: dist.ProcessGroup | None) -> HierMo
             "which is not implemented. Provide train.hiermoe.perf_model_path or use the default model."
         )
 
-    if active and config.expert_swap:
+    if active and config.expert_swap and int(ep_fsdp_size) != 1:
         raise NotImplementedError(
-            "train.hiermoe.expert_swap=true requires safe FSDP2/optimizer-state expert migration, "
-            "which is not implemented. Set --train.hiermoe.expert_swap false to run token dedup."
+            "train.hiermoe.expert_swap=true currently requires ep_fsdp_size=1 so each EP rank owns complete "
+            f"local experts; got ep_fsdp_size={ep_fsdp_size}. Set --train.hiermoe.expert_swap false or use "
+            "DP_SHARD_SIZE == EP_SIZE for the current implementation."
+        )
+
+    expert_swap_manager = None
+    if active and config.expert_swap:
+        expert_swap_manager = ExpertSwapManager(
+            ep_group=ep_group,
+            ep_size=ep_size,
+            ep_rank=ep_rank,
+            expert_swap_interval=int(config.expert_swap_interval),
+            smooth_max_gamma=float(config.smooth_max_gamma),
+            hierarchy=hierarchy,
+            perf_model=perf_model,
         )
 
     _STATE = HierMoEState(
@@ -76,9 +98,11 @@ def configure_hiermoe(config: Any, ep_group: dist.ProcessGroup | None) -> HierMo
         expert_swap_interval=int(config.expert_swap_interval),
         debug_validate=bool(config.debug_validate),
         current_step=0,
+        log_interval=max(1, int(config.log_interval)),
         hierarchy=hierarchy,
         perf_model=perf_model,
         active=active,
+        expert_swap_manager=expert_swap_manager,
     )
     if config.enable:
         logger.info_rank0(
@@ -104,3 +128,117 @@ def set_hiermoe_step(step: int) -> None:
 def hiermoe_active() -> bool:
     state = _STATE
     return bool(state is not None and state.active and state.current_step >= 0)
+
+
+def bind_hiermoe_model(model: Any) -> None:
+    state = _STATE
+    if state is not None and state.expert_swap_manager is not None:
+        state.expert_swap_manager.register_model(model)
+
+
+def bind_hiermoe_optimizer(optimizer: Any) -> None:
+    state = _STATE
+    if state is not None and state.expert_swap_manager is not None:
+        state.expert_swap_manager.bind_optimizer(optimizer)
+
+
+def get_hiermoe_expert_layer_key(module: Any) -> str | None:
+    state = _STATE
+    if state is None or state.expert_swap_manager is None:
+        return None
+    return state.expert_swap_manager.get_layer_key(module)
+
+
+def get_hiermoe_expert_layer_key_from_params(*params: Any) -> str | None:
+    state = _STATE
+    if state is None or state.expert_swap_manager is None:
+        return None
+    return state.expert_swap_manager.get_layer_key_from_params(*params)
+
+
+def maybe_run_hiermoe_expert_swap(step: int) -> str | None:
+    state = _STATE
+    if state is None or state.expert_swap_manager is None:
+        return None
+    state.expert_swap_pair = state.expert_swap_manager.maybe_swap(step)
+    return state.expert_swap_pair
+
+
+def maybe_log_hiermoe_metrics(step: int) -> None:
+    state = _STATE
+    if state is None or not state.active or int(step) % state.log_interval != 0:
+        return
+
+    metrics = peek_hiermoe_metrics()
+    if not metrics:
+        return
+    metrics["hiermoe/expert_swap_pair"] = state.expert_swap_pair
+
+    formatted = []
+    for key in sorted(metrics):
+        value = metrics[key]
+        if isinstance(value, float):
+            formatted.append(f"{key}={value:.6g}")
+        else:
+            formatted.append(f"{key}={value}")
+    logger.info_rank0("HierMoE metrics step=%s %s", step, " ".join(formatted))
+
+
+def hiermoe_state_dict() -> dict[str, Any]:
+    state = _STATE
+    if state is None or state.expert_swap_manager is None:
+        return {}
+    return state.expert_swap_manager.state_dict()
+
+
+def hiermoe_has_non_identity_placement() -> bool:
+    state = _STATE
+    if state is None or state.expert_swap_manager is None:
+        return False
+    return state.expert_swap_manager.has_non_identity_placement()
+
+
+def _state_dict_has_non_identity_placement(state_dict: dict[str, Any] | None) -> bool:
+    if not state_dict:
+        return False
+    for payload in state_dict.get("layers", {}).values():
+        mapping = payload.get("logical_to_physical", [])
+        if list(mapping) != list(range(len(mapping))):
+            return True
+    return False
+
+
+def assert_hiermoe_trainable_only_checkpoint_safe(
+    trainable_only: bool,
+    state_dict: dict[str, Any] | None = None,
+    action: str = "save",
+) -> None:
+    if not trainable_only:
+        return
+
+    has_non_identity = (
+        _state_dict_has_non_identity_placement(state_dict)
+        if state_dict is not None
+        else hiermoe_has_non_identity_placement()
+    )
+    if has_non_identity:
+        raise RuntimeError(
+            "HierMoE Expert Swap with trainable-only checkpoints is unsafe when expert placement is non-identity. "
+            f"Refusing to {action} this checkpoint because frozen base expert weights are not included, so restoring "
+            "only trainable parameters would mismatch logical expert placement and physical expert weights. Use a "
+            "full DCP checkpoint, disable train.hiermoe.expert_swap, or resume with code that replays placement onto "
+            "the base expert weights before loading the saved placement state."
+        )
+
+
+def load_hiermoe_state_dict(state_dict: dict[str, Any] | None) -> None:
+    state = _STATE
+    if state is None or state.expert_swap_manager is None:
+        if _state_dict_has_non_identity_placement(state_dict):
+            raise RuntimeError(
+                "Checkpoint contains non-identity HierMoE Expert Swap placement state, but "
+                "train.hiermoe.expert_swap is not active. Loading it with identity expert placement would change "
+                "logical expert semantics."
+            )
+        return
+    state.expert_swap_manager.load_state_dict(state_dict)

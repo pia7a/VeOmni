@@ -28,6 +28,7 @@ import torch
 from quack.gemm_interface import gemm
 
 from ....distributed.moe import preprocess, token_pre_all2all, tokens_post_all2all
+from ....distributed.moe.hiermoe import hiermoe_active
 from ....distributed.parallel_state import get_parallel_state
 from ._kernels.kernel.moe import expert_histogram, moe_gather, moe_scatter
 
@@ -582,6 +583,7 @@ def quack_gemm_fused_moe_forward(
     fc1_2_weight: torch.Tensor | None,
     fc2_weight: torch.Tensor,
     fc1_1_2_weight: torch.Tensor | None = None,
+    layer_key: str | None = None,
 ):
     """Quack GEMM fused MoE forward pass.
 
@@ -589,6 +591,11 @@ def quack_gemm_fused_moe_forward(
     and merged fc1 weight layouts, including EP (Expert Parallelism).
     """
     if get_parallel_state().ep_enabled:
+        if hiermoe_active():
+            raise NotImplementedError(
+                "HierMoE EP token deduplication and Expert Swap placement are not implemented for the quack MoE "
+                "backend. Use fused_triton/group_gemm or fused_npu when train.hiermoe.enable=true."
+            )
         if fc1_1_2_weight is not None:
             if fc1_1_weight is not None or fc1_2_weight is not None:
                 raise ValueError("Provide either split fc1 weights or merged fc1_1_2_weight, not both.")

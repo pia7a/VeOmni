@@ -41,7 +41,7 @@ class HierMoEPerfModel:
             a2a=LinkCost(alpha=1.0, beta=1.0),
             inter=(LinkCost(alpha=0.8, beta=0.75),),
             intra=LinkCost(alpha=0.2, beta=0.25),
-            source="default_2d",
+            source="default",
         )
 
     @classmethod

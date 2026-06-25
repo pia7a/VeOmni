@@ -36,6 +36,7 @@ def fused_moe_forward(
     fc1_2_weight: torch.Tensor | None,
     fc2_weight: torch.Tensor,
     fc1_1_2_weight: torch.Tensor | None = None,
+    layer_key: str | None = None,
 ):
     if _fused_moe_forward is None:
         raise NotImplementedError("No fused MoE kernel is available. Please check your environment.")
@@ -47,6 +48,10 @@ def fused_moe_forward(
         f"hidden_states dtype must be bfloat16 or float16 for fused MoE kernel, but got {hidden_states.dtype}"
     )
 
+    if layer_key is None:
+        layer_key = get_hiermoe_expert_layer_key_from_params(fc1_1_2_weight, fc2_weight, fc1_1_weight, fc1_2_weight)
+
+    kwargs = {"layer_key": layer_key} if layer_key is not None else {}
     return _fused_moe_forward(
         num_experts,
         routing_weights,
@@ -56,6 +61,7 @@ def fused_moe_forward(
         fc1_2_weight,
         fc2_weight,
         fc1_1_2_weight,
+        **kwargs,
     )
 
 
@@ -108,9 +114,10 @@ def apply_veomni_fused_moe_patch(fused_moe_kernel: str = "triton") -> None:
         raise ValueError(f"Invalid fused_moe_kernel: {fused_moe_kernel!r}. Expected one of: 'triton', 'quack', 'npu'.")
 
 
-# ── OpSlot kernel registrations ──────────────────────────────────────────────
+# OpSlot kernel registrations
 
 from ...kernel_registry import KERNEL_REGISTRY, HardwareRequirement, KernelSpec
+from ....distributed.moe.hiermoe import get_hiermoe_expert_layer_key, get_hiermoe_expert_layer_key_from_params
 
 
 def _make_moe_experts_adapter(raw_forward):
@@ -140,6 +147,7 @@ def _make_moe_experts_adapter(raw_forward):
             fc1_2_weight=None,
             fc2_weight=self.down_proj,
             fc1_1_2_weight=self.gate_up_proj,
+            layer_key=get_hiermoe_expert_layer_key(self),
         )
 
     return adapter

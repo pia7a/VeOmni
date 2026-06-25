@@ -446,8 +446,8 @@ class HierMoEConfig:
         metadata={"help": "Deduplicate tokens across hierarchical communication groups."},
     )
     expert_swap: bool = field(
-        default=False,
-        metadata={"help": "Enable hierarchical expert swap. Requires a safe placement implementation."},
+        default=True,
+        metadata={"help": "Enable hierarchical expert swap when HierMoE is active."},
     )
     expert_swap_interval: int = field(
         default=1,

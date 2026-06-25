@@ -55,7 +55,14 @@ from ..data.chat_template import ChatTemplate
 from ..data.data_collator import DataCollator, MainCollator
 from ..data.data_transform import build_data_transform
 from ..distributed.clip_grad_norm import veomni_clip_grad_norm
-from ..distributed.moe.hiermoe import configure_hiermoe, set_hiermoe_step
+from ..distributed.moe.hiermoe import (
+    bind_hiermoe_model,
+    bind_hiermoe_optimizer,
+    configure_hiermoe,
+    maybe_log_hiermoe_metrics,
+    maybe_run_hiermoe_expert_swap,
+    set_hiermoe_step,
+)
 from ..distributed.offloading import build_activation_offloading_context
 from ..distributed.parallel_state import get_parallel_state, init_parallel_state
 from ..distributed.torch_parallelize import build_parallelize_model
@@ -245,6 +252,7 @@ class BaseTrainer(Stateful, ABC):
         configure_hiermoe(
             self.args.train.hiermoe,
             ep_group=ps.ep_group if getattr(ps, "ep_enabled", False) else None,
+            ep_fsdp_size=ps.ep_fsdp_size if getattr(ps, "ep_enabled", False) else 1,
         )
 
         # Set random seed
@@ -417,6 +425,7 @@ class BaseTrainer(Stateful, ABC):
             **kwargs,
         )
         self.model.train()
+        bind_hiermoe_model(self.model)
 
     def _build_optimizer(self):
         args: VeOmniArguments = self.args
@@ -431,6 +440,7 @@ class BaseTrainer(Stateful, ABC):
             no_decay_params=args.train.optimizer.no_decay_params,
             muon_kwargs=_collect_muon_kwargs(args.train.optimizer),
         )
+        bind_hiermoe_optimizer(self.optimizer)
 
     def _build_lr_scheduler(self):
         args: VeOmniArguments = self.args
@@ -535,6 +545,8 @@ class BaseTrainer(Stateful, ABC):
         self.evaluate_callback.on_step_begin(self.state, micro_batches=micro_batches)
 
     def on_step_end(self, loss=None, loss_dict=None, grad_norm=None):
+        maybe_run_hiermoe_expert_swap(self.state.global_step)
+        maybe_log_hiermoe_metrics(self.state.global_step)
         self.environ_meter_callback.on_step_end(self.state, loss=loss, loss_dict=loss_dict, grad_norm=grad_norm)
         self.tqdm_callback.on_step_end(self.state, loss=loss, loss_dict=loss_dict, grad_norm=grad_norm)
         self.wandb_callback.on_step_end(self.state, loss=loss, loss_dict=loss_dict, grad_norm=grad_norm)

@@ -640,6 +640,7 @@ def group_gemm_fused_moe_forward(
     fc1_2_weight: torch.Tensor | None,
     fc2_weight: torch.Tensor,
     fc1_1_2_weight: torch.Tensor | None = None,
+    layer_key: str | None = None,
 ):
     """Triton grouped-gemm fused MoE forward pass.
 
@@ -705,6 +706,7 @@ def group_gemm_fused_moe_forward(
                     routing_weights=routing_weights,
                     num_experts=num_experts,
                     ep_group=get_parallel_state().ep_group,
+                    layer_key=layer_key,
                 )
             dispatch_ms = (time.perf_counter() - dispatch_start) * 1000.0
             region_end = _moe_timing_event() if timing_record is not None else None

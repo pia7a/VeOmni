@@ -61,7 +61,28 @@ def _call_all_to_all(
 ) -> torch.Tensor:
     if group is None or not dist.is_initialized() or dist.get_world_size(group) == 1:
         return tensor
+    input_total = sum(int(size) for size in input_splits)
+    output_total = sum(int(size) for size in output_splits)
+    if input_total != int(tensor.shape[0]):
+        rank = dist.get_rank(group)
+        raise RuntimeError(
+            "HierMoE all_to_all input split mismatch: "
+            f"rank={rank} tensor_rows={int(tensor.shape[0])} input_total={input_total} "
+            f"output_total={output_total} input_splits={input_splits} output_splits={output_splits}"
+        )
+    if output_total < 0:
+        rank = dist.get_rank(group)
+        raise RuntimeError(
+            "HierMoE all_to_all output split mismatch: "
+            f"rank={rank} output_total={output_total} output_splits={output_splits}"
+        )
     return all_to_all(group, tensor, output_splits, input_splits)
+
+
+def _split_tensor_to_list(split_sizes: torch.Tensor) -> list[int]:
+    # all_to_all_single consumes Python split sizes; the CPU copy must be complete before returning.
+    cpu_sizes = split_sizes.detach().to(torch.device("cpu"))
+    return [int(size) for size in cpu_sizes.tolist()]
 
 
 def _exchange_split_sizes(local_splits: list[int], group: dist.ProcessGroup | None, device: torch.device) -> list[int]:
@@ -74,7 +95,7 @@ def _exchange_split_sizes(local_splits: list[int], group: dist.ProcessGroup | No
     gathered = torch.empty((ep_size * local.numel(),), dtype=local.dtype, device=device)
     dist.all_gather_into_tensor(gathered, local, group=group)
     gathered = gathered.view(ep_size, local.numel())
-    return gathered[:, rank].to(torch.device("cpu"), non_blocking=True).tolist()
+    return _split_tensor_to_list(gathered[:, rank])
 
 
 def _repeat_ranks(split_sizes: list[int], device: torch.device) -> torch.Tensor:
@@ -88,21 +109,52 @@ def _repeat_ranks(split_sizes: list[int], device: torch.device) -> torch.Tensor:
     return torch.cat(pieces, dim=0)
 
 
+def _sort_assignments_by_local_expert(
+    assignment_tokens: torch.Tensor,
+    local_expert_ids: torch.Tensor,
+    num_local_experts: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    tokens_per_local_expert = torch.bincount(local_expert_ids, minlength=num_local_experts)
+    if local_expert_ids.numel() == 0:
+        return (
+            assignment_tokens,
+            torch.empty((0,), dtype=torch.long, device=assignment_tokens.device),
+            tokens_per_local_expert,
+        )
+
+    grouped_indices = [
+        torch.nonzero(local_expert_ids == expert_id, as_tuple=False).flatten()
+        for expert_id in range(num_local_experts)
+    ]
+    sort_indices = torch.cat(grouped_indices, dim=0)
+    unsort_indices = torch.empty_like(sort_indices)
+    unsort_indices.scatter_(
+        0,
+        sort_indices,
+        torch.arange(sort_indices.numel(), dtype=torch.long, device=sort_indices.device),
+    )
+    return assignment_tokens.index_select(0, sort_indices), unsort_indices, tokens_per_local_expert
+
+
 def _build_local_payload(
     hidden_states: torch.Tensor,
     selected_experts: torch.Tensor,
     routing_weights: torch.Tensor,
     num_experts: int,
     ep_size: int,
+    physical_experts: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[int], list[int], torch.Tensor]:
     device = hidden_states.device
     num_local_experts = num_experts // ep_size
     if selected_experts.ndim == 1:
         selected_experts = selected_experts.unsqueeze(-1)
         routing_weights = routing_weights.unsqueeze(-1)
+    routed_experts = selected_experts if physical_experts is None else physical_experts
+    if routed_experts.ndim == 1:
+        routed_experts = routed_experts.unsqueeze(-1)
 
-    num_tokens, top_k = selected_experts.shape
-    target_ranks = torch.div(selected_experts, num_local_experts, rounding_mode="floor")
+    num_tokens, top_k = routed_experts.shape
+    target_ranks = torch.div(routed_experts, num_local_experts, rounding_mode="floor")
     flat_ranks = target_ranks.reshape(-1).to(torch.long)
     flat_tokens = (
         torch.arange(num_tokens, device=device, dtype=torch.long)
@@ -110,53 +162,52 @@ def _build_local_payload(
         .expand(num_tokens, top_k)
         .reshape(-1)
     )
-    flat_experts = selected_experts.reshape(-1).to(torch.long)
+    flat_experts = routed_experts.reshape(-1).to(torch.long)
     flat_weights = routing_weights.reshape(-1)
 
-    if flat_ranks.numel() == 0:
-        send_hidden = _empty_2d(0, hidden_states.shape[-1], dtype=hidden_states.dtype, device=device)
-        send_meta = _empty_2d(0, 3, dtype=torch.int32, device=device)
-        send_weights = _empty_2d(0, 1, dtype=routing_weights.dtype, device=device)
-        local_unique_token_indices = torch.empty((0,), dtype=torch.long, device=device)
-        unique_send_splits = [0 for _ in range(ep_size)]
-        assignment_send_splits = [0 for _ in range(ep_size)]
-        return (
-            send_hidden,
-            send_meta,
-            send_weights,
-            local_unique_token_indices,
-            unique_send_splits,
-            assignment_send_splits,
-            target_ranks,
-        )
+    send_hidden_chunks: list[torch.Tensor] = []
+    send_meta_chunks: list[torch.Tensor] = []
+    send_weight_chunks: list[torch.Tensor] = []
+    unique_token_chunks: list[torch.Tensor] = []
+    unique_send_splits: list[int] = []
+    assignment_send_splits: list[int] = []
 
-    sort_key = flat_ranks * num_tokens + flat_tokens
-    order = torch.argsort(sort_key)
-    sorted_key = sort_key.index_select(0, order)
-    sorted_ranks = flat_ranks.index_select(0, order)
-    sorted_tokens = flat_tokens.index_select(0, order)
-    sorted_experts = flat_experts.index_select(0, order)
-    sorted_weights = flat_weights.index_select(0, order)
+    for rank in range(ep_size):
+        assignment_indices = torch.nonzero(flat_ranks == rank, as_tuple=False).flatten()
+        assignment_send_splits.append(int(assignment_indices.numel()))
+        if assignment_indices.numel() == 0:
+            unique_send_splits.append(0)
+            continue
 
-    unique_keys, inverse = torch.unique_consecutive(sorted_key, return_inverse=True)
-    unique_ranks = torch.div(unique_keys, num_tokens, rounding_mode="floor")
-    unique_tokens = unique_keys.remainder(num_tokens)
+        rank_tokens = flat_tokens.index_select(0, assignment_indices)
+        unique_tokens, unique_ordinal = torch.unique_consecutive(rank_tokens, return_inverse=True)
+        rank_experts = flat_experts.index_select(0, assignment_indices)
+        local_expert = rank_experts - rank * num_local_experts
 
-    unique_send_splits_tensor = torch.bincount(unique_ranks, minlength=ep_size)
-    assignment_send_splits_tensor = torch.bincount(sorted_ranks, minlength=ep_size)
-    unique_offsets = torch.cumsum(
-        torch.cat((torch.zeros(1, dtype=torch.long, device=device), unique_send_splits_tensor[:-1])),
-        dim=0,
+        unique_send_splits.append(int(unique_tokens.numel()))
+        unique_token_chunks.append(unique_tokens)
+        send_hidden_chunks.append(hidden_states.index_select(0, unique_tokens))
+        send_meta_chunks.append(torch.stack((unique_ordinal, local_expert, rank_tokens), dim=1).to(torch.int32))
+        send_weight_chunks.append(flat_weights.index_select(0, assignment_indices).unsqueeze(1))
+
+    send_hidden = (
+        torch.cat(send_hidden_chunks, dim=0)
+        if send_hidden_chunks
+        else _empty_2d(0, hidden_states.shape[-1], dtype=hidden_states.dtype, device=device)
     )
-    unique_ordinal = inverse.to(torch.long) - unique_offsets.index_select(0, sorted_ranks)
-    local_expert = sorted_experts - sorted_ranks * num_local_experts
-
-    send_hidden = hidden_states.index_select(0, unique_tokens)
-    send_meta = torch.stack((unique_ordinal, local_expert, sorted_tokens), dim=1).to(torch.int32)
-    send_weights = sorted_weights.unsqueeze(1)
-    local_unique_token_indices = unique_tokens
-    unique_send_splits = unique_send_splits_tensor.to(torch.device("cpu"), non_blocking=True).tolist()
-    assignment_send_splits = assignment_send_splits_tensor.to(torch.device("cpu"), non_blocking=True).tolist()
+    send_meta = (
+        torch.cat(send_meta_chunks, dim=0)
+        if send_meta_chunks
+        else _empty_2d(0, 3, dtype=torch.int32, device=device)
+    )
+    send_weights = (
+        torch.cat(send_weight_chunks, dim=0)
+        if send_weight_chunks
+        else _empty_2d(0, 1, dtype=routing_weights.dtype, device=device)
+    )
+    local_unique_token_indices = (
+        torch.cat(unique_token_chunks, dim=0) if unique_token_chunks else torch.empty((0,), dtype=torch.long, device=device)
+    )
     return (
         send_hidden,
         send_meta,
@@ -166,7 +217,6 @@ def _build_local_payload(
         assignment_send_splits,
         target_ranks,
     )
-
 
 def _split_offsets(split_sizes: list[int], device: torch.device) -> torch.Tensor:
     return torch.cumsum(
@@ -184,8 +234,6 @@ def _select_dimension(
     state = get_hiermoe_state()
     if state is None:
         return 1
-    if state.perf_model.source == "default_2d":
-        return min(2, state.hierarchy.selected_dim)
     return state.perf_model.select_dimension(
         selected_experts=selected_experts,
         num_experts=num_experts,
@@ -213,15 +261,19 @@ def _build_stage1_payload(
     ep_size: int,
     ep_rank: int,
     intra_size: int,
+    physical_experts: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[int], list[int]]:
     device = hidden_states.device
     num_local_experts = num_experts // ep_size
     if selected_experts.ndim == 1:
         selected_experts = selected_experts.unsqueeze(-1)
         routing_weights = routing_weights.unsqueeze(-1)
+    routed_experts = selected_experts if physical_experts is None else physical_experts
+    if routed_experts.ndim == 1:
+        routed_experts = routed_experts.unsqueeze(-1)
 
-    num_tokens, top_k = selected_experts.shape
-    target_ranks = torch.div(selected_experts, num_local_experts, rounding_mode="floor")
+    num_tokens, top_k = routed_experts.shape
+    target_ranks = torch.div(routed_experts, num_local_experts, rounding_mode="floor")
     target_nodes = torch.div(target_ranks, intra_size, rounding_mode="floor")
     relay_ranks = target_nodes * intra_size + (ep_rank % intra_size)
     flat_relays = relay_ranks.reshape(-1).to(torch.long)
@@ -232,50 +284,64 @@ def _build_stage1_payload(
         .expand(num_tokens, top_k)
         .reshape(-1)
     )
-    flat_experts = selected_experts.reshape(-1).to(torch.long)
+    flat_experts = routed_experts.reshape(-1).to(torch.long)
     flat_weights = routing_weights.reshape(-1)
 
-    if flat_relays.numel() == 0:
-        return (
-            _empty_2d(0, hidden_states.shape[-1], dtype=hidden_states.dtype, device=device),
-            _empty_2d(0, 4, dtype=torch.int32, device=device),
-            _empty_2d(0, 1, dtype=routing_weights.dtype, device=device),
-            torch.empty((0,), dtype=torch.long, device=device),
-            [0 for _ in range(ep_size)],
-            [0 for _ in range(ep_size)],
+    send_hidden_chunks: list[torch.Tensor] = []
+    send_meta_chunks: list[torch.Tensor] = []
+    send_weight_chunks: list[torch.Tensor] = []
+    unique_token_chunks: list[torch.Tensor] = []
+    unique_send_splits: list[int] = []
+    assignment_send_splits: list[int] = []
+
+    for relay_rank in range(ep_size):
+        assignment_indices = torch.nonzero(flat_relays == relay_rank, as_tuple=False).flatten()
+        assignment_send_splits.append(int(assignment_indices.numel()))
+        if assignment_indices.numel() == 0:
+            unique_send_splits.append(0)
+            continue
+
+        relay_tokens = flat_tokens.index_select(0, assignment_indices)
+        unique_tokens, node_unique_ordinal = torch.unique_consecutive(relay_tokens, return_inverse=True)
+        relay_experts = flat_experts.index_select(0, assignment_indices)
+        target_ranks_for_assignments = torch.div(relay_experts, num_local_experts, rounding_mode="floor")
+        local_experts = relay_experts - target_ranks_for_assignments * num_local_experts
+
+        unique_send_splits.append(int(unique_tokens.numel()))
+        unique_token_chunks.append(unique_tokens)
+        send_hidden_chunks.append(hidden_states.index_select(0, unique_tokens))
+        send_meta_chunks.append(
+            torch.stack(
+                (
+                    node_unique_ordinal,
+                    flat_target_local_ranks.index_select(0, assignment_indices),
+                    local_experts,
+                    relay_tokens,
+                ),
+                dim=1,
+            ).to(torch.int32)
         )
+        send_weight_chunks.append(flat_weights.index_select(0, assignment_indices).unsqueeze(1))
 
-    sort_key = flat_relays * num_tokens + flat_tokens
-    order = torch.argsort(sort_key)
-    sorted_key = sort_key.index_select(0, order)
-    sorted_relays = flat_relays.index_select(0, order)
-    sorted_target_local_ranks = flat_target_local_ranks.index_select(0, order)
-    sorted_tokens = flat_tokens.index_select(0, order)
-    sorted_experts = flat_experts.index_select(0, order)
-    sorted_weights = flat_weights.index_select(0, order)
-
-    unique_keys, inverse = torch.unique_consecutive(sorted_key, return_inverse=True)
-    unique_relays = torch.div(unique_keys, num_tokens, rounding_mode="floor")
-    unique_tokens = unique_keys.remainder(num_tokens)
-    unique_send_splits_tensor = torch.bincount(unique_relays, minlength=ep_size)
-    assignment_send_splits_tensor = torch.bincount(sorted_relays, minlength=ep_size)
-    unique_offsets = torch.cumsum(
-        torch.cat((torch.zeros(1, dtype=torch.long, device=device), unique_send_splits_tensor[:-1])),
-        dim=0,
+    send_hidden = (
+        torch.cat(send_hidden_chunks, dim=0)
+        if send_hidden_chunks
+        else _empty_2d(0, hidden_states.shape[-1], dtype=hidden_states.dtype, device=device)
     )
-    node_unique_ordinal = inverse.to(torch.long) - unique_offsets.index_select(0, sorted_relays)
-    target_ranks_sorted = torch.div(sorted_experts, num_local_experts, rounding_mode="floor")
-    local_experts = sorted_experts - target_ranks_sorted * num_local_experts
-
-    send_hidden = hidden_states.index_select(0, unique_tokens)
-    send_meta = torch.stack((node_unique_ordinal, sorted_target_local_ranks, local_experts, sorted_tokens), dim=1).to(
-        torch.int32
+    send_meta = (
+        torch.cat(send_meta_chunks, dim=0)
+        if send_meta_chunks
+        else _empty_2d(0, 4, dtype=torch.int32, device=device)
     )
-    send_weights = sorted_weights.unsqueeze(1)
-    unique_send_splits = unique_send_splits_tensor.to(torch.device("cpu"), non_blocking=True).tolist()
-    assignment_send_splits = assignment_send_splits_tensor.to(torch.device("cpu"), non_blocking=True).tolist()
+    send_weights = (
+        torch.cat(send_weight_chunks, dim=0)
+        if send_weight_chunks
+        else _empty_2d(0, 1, dtype=routing_weights.dtype, device=device)
+    )
+    unique_tokens = (
+        torch.cat(unique_token_chunks, dim=0) if unique_token_chunks else torch.empty((0,), dtype=torch.long, device=device)
+    )
     return send_hidden, send_meta, send_weights, unique_tokens, unique_send_splits, assignment_send_splits
-
 
 def _build_stage2_payload(
     stage1_hidden: torch.Tensor,
@@ -313,36 +379,68 @@ def _build_stage2_payload(
     stage1_unique_indices = stage1_offsets.index_select(0, source_ranks) + stage1_meta[:, 0].to(torch.long)
     current_node = ep_rank // intra_size
     target_ranks = current_node * intra_size + stage1_meta[:, 1].to(torch.long)
-    key_base = max(1, int(stage1_hidden.shape[0]))
-    sort_key = target_ranks * key_base + stage1_unique_indices
-    order = torch.argsort(sort_key)
-    sorted_key = sort_key.index_select(0, order)
-    sorted_target_ranks = target_ranks.index_select(0, order)
-    sorted_stage1_unique_indices = stage1_unique_indices.index_select(0, order)
-    sorted_local_experts = stage1_meta[:, 2].to(torch.long).index_select(0, order)
-    sorted_source_ranks = source_ranks.index_select(0, order)
-    sorted_source_tokens = stage1_meta[:, 3].to(torch.long).index_select(0, order)
-    sorted_weights = stage1_weights.reshape(-1).index_select(0, order)
 
-    unique_keys, inverse = torch.unique_consecutive(sorted_key, return_inverse=True)
-    unique_target_ranks = torch.div(unique_keys, key_base, rounding_mode="floor")
-    unique_stage1_indices = unique_keys.remainder(key_base)
-    unique_send_splits_tensor = torch.bincount(unique_target_ranks, minlength=ep_size)
-    assignment_send_splits_tensor = torch.bincount(sorted_target_ranks, minlength=ep_size)
-    unique_offsets = torch.cumsum(
-        torch.cat((torch.zeros(1, dtype=torch.long, device=device), unique_send_splits_tensor[:-1])),
-        dim=0,
+    send_hidden_chunks: list[torch.Tensor] = []
+    send_meta_chunks: list[torch.Tensor] = []
+    send_weight_chunks: list[torch.Tensor] = []
+    unique_stage1_chunks: list[torch.Tensor] = []
+    unique_target_rank_chunks: list[torch.Tensor] = []
+    unique_send_splits: list[int] = []
+    assignment_send_splits: list[int] = []
+
+    for target_rank in range(ep_size):
+        assignment_indices = torch.nonzero(target_ranks == target_rank, as_tuple=False).flatten()
+        assignment_send_splits.append(int(assignment_indices.numel()))
+        if assignment_indices.numel() == 0:
+            unique_send_splits.append(0)
+            continue
+
+        rank_stage1_indices = stage1_unique_indices.index_select(0, assignment_indices)
+        unique_stage1_indices, rank_unique_ordinal = torch.unique_consecutive(
+            rank_stage1_indices, return_inverse=True
+        )
+        unique_send_splits.append(int(unique_stage1_indices.numel()))
+        unique_stage1_chunks.append(unique_stage1_indices)
+        unique_target_rank_chunks.append(
+            torch.full((unique_stage1_indices.numel(),), target_rank, dtype=torch.long, device=device)
+        )
+        send_hidden_chunks.append(stage1_hidden.index_select(0, unique_stage1_indices))
+        send_meta_chunks.append(
+            torch.stack(
+                (
+                    rank_unique_ordinal,
+                    stage1_meta[:, 2].to(torch.long).index_select(0, assignment_indices),
+                    source_ranks.index_select(0, assignment_indices),
+                    stage1_meta[:, 3].to(torch.long).index_select(0, assignment_indices),
+                ),
+                dim=1,
+            ).to(torch.int32)
+        )
+        send_weight_chunks.append(stage1_weights.reshape(-1).index_select(0, assignment_indices).unsqueeze(1))
+
+    send_hidden = (
+        torch.cat(send_hidden_chunks, dim=0)
+        if send_hidden_chunks
+        else _empty_2d(0, hidden_size, dtype=stage1_hidden.dtype, device=device)
     )
-    rank_unique_ordinal = inverse.to(torch.long) - unique_offsets.index_select(0, sorted_target_ranks)
-
-    send_hidden = stage1_hidden.index_select(0, unique_stage1_indices)
-    send_meta = torch.stack(
-        (rank_unique_ordinal, sorted_local_experts, sorted_source_ranks, sorted_source_tokens),
-        dim=1,
-    ).to(torch.int32)
-    send_weights = sorted_weights.unsqueeze(1)
-    unique_send_splits = unique_send_splits_tensor.to(torch.device("cpu"), non_blocking=True).tolist()
-    assignment_send_splits = assignment_send_splits_tensor.to(torch.device("cpu"), non_blocking=True).tolist()
+    send_meta = (
+        torch.cat(send_meta_chunks, dim=0)
+        if send_meta_chunks
+        else _empty_2d(0, 4, dtype=torch.int32, device=device)
+    )
+    send_weights = (
+        torch.cat(send_weight_chunks, dim=0)
+        if send_weight_chunks
+        else _empty_2d(0, 1, dtype=stage1_weights.dtype, device=device)
+    )
+    unique_stage1_indices = (
+        torch.cat(unique_stage1_chunks, dim=0) if unique_stage1_chunks else torch.empty((0,), dtype=torch.long, device=device)
+    )
+    unique_target_ranks = (
+        torch.cat(unique_target_rank_chunks, dim=0)
+        if unique_target_rank_chunks
+        else torch.empty((0,), dtype=torch.long, device=device)
+    )
     return (
         send_hidden,
         send_meta,
@@ -352,7 +450,6 @@ def _build_stage2_payload(
         assignment_send_splits,
         unique_target_ranks,
     )
-
 
 def _hierarchical_dedup_dispatch(
     hidden_states: torch.Tensor,
@@ -365,6 +462,7 @@ def _hierarchical_dedup_dispatch(
     num_local_experts: int,
     selected_dim: int,
     intra_size: int,
+    physical_experts: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, RankDedupDispatchContext, torch.Tensor]:
     (
         stage1_send_hidden,
@@ -373,7 +471,16 @@ def _hierarchical_dedup_dispatch(
         local_unique_token_indices,
         stage1_unique_send_splits,
         stage1_assignment_send_splits,
-    ) = _build_stage1_payload(hidden_states, selected_experts, routing_weights, num_experts, ep_size, ep_rank, intra_size)
+    ) = _build_stage1_payload(
+        hidden_states,
+        selected_experts,
+        routing_weights,
+        num_experts,
+        ep_size,
+        ep_rank,
+        intra_size,
+        physical_experts=physical_experts,
+    )
     stage1_unique_recv_splits = _exchange_split_sizes(stage1_unique_send_splits, ep_group, hidden_states.device)
     stage1_assignment_recv_splits = _exchange_split_sizes(stage1_assignment_send_splits, ep_group, hidden_states.device)
     stage1_recv_hidden = _call_all_to_all(
@@ -407,7 +514,12 @@ def _hierarchical_dedup_dispatch(
     stage2_unique_recv_splits = _exchange_split_sizes(stage2_unique_send_splits, ep_group, hidden_states.device)
     stage2_assignment_recv_splits = _exchange_split_sizes(stage2_assignment_send_splits, ep_group, hidden_states.device)
     recv_hidden = _call_all_to_all(ep_group, stage2_send_hidden, stage2_unique_recv_splits, stage2_unique_send_splits)
-    recv_meta = _call_all_to_all(ep_group, stage2_send_meta, stage2_assignment_recv_splits, stage2_assignment_send_splits)
+    recv_meta = _call_all_to_all(
+        ep_group,
+        stage2_send_meta,
+        stage2_assignment_recv_splits,
+        stage2_assignment_send_splits,
+    )
     recv_weights = _call_all_to_all(
         ep_group, stage2_send_weights, stage2_assignment_recv_splits, stage2_assignment_send_splits
     )
@@ -415,7 +527,12 @@ def _hierarchical_dedup_dispatch(
     relay_ranks = _repeat_ranks(stage2_assignment_recv_splits, hidden_states.device)
     if recv_meta.numel() == 0:
         local_expert_ids = torch.empty((0,), dtype=torch.long, device=hidden_states.device)
-        assignment_tokens = _empty_2d(0, hidden_states.shape[-1], dtype=hidden_states.dtype, device=hidden_states.device)
+        assignment_tokens = _empty_2d(
+            0,
+            hidden_states.shape[-1],
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
+        )
         source_token_indices = torch.empty((0,), dtype=torch.long, device=hidden_states.device)
         recv_unique_indices = torch.empty((0,), dtype=torch.long, device=hidden_states.device)
     else:
@@ -425,16 +542,9 @@ def _hierarchical_dedup_dispatch(
         local_expert_ids = recv_meta[:, 1].to(torch.long)
         source_token_indices = recv_meta[:, 3].to(torch.long)
 
-    if local_expert_ids.numel() == 0:
-        unsort_indices = torch.empty((0,), dtype=torch.long, device=hidden_states.device)
-        permuted_tokens = assignment_tokens
-    else:
-        sort_indices = torch.argsort(local_expert_ids)
-        unsort_indices = torch.empty_like(sort_indices)
-        unsort_indices.scatter_(0, sort_indices, torch.arange(sort_indices.numel(), device=sort_indices.device))
-        permuted_tokens = assignment_tokens.index_select(0, sort_indices)
-
-    tokens_per_local_expert = torch.bincount(local_expert_ids, minlength=num_local_experts)
+    permuted_tokens, unsort_indices, tokens_per_local_expert = _sort_assignments_by_local_expert(
+        assignment_tokens, local_expert_ids, num_local_experts
+    )
     original_assignments = int(selected_experts.numel())
     dedup_tokens = int(sum(stage1_unique_send_splits))
     dedup_ratio = 1.0 - (dedup_tokens / max(1, original_assignments))
@@ -473,6 +583,7 @@ def rank_dedup_dispatch(
     routing_weights: torch.Tensor,
     num_experts: int,
     ep_group: dist.ProcessGroup | None,
+    layer_key: str | None = None,
 ) -> tuple[torch.Tensor, RankDedupDispatchContext, torch.Tensor]:
     hidden_states = hidden_states.reshape(-1, hidden_states.shape[-1])
     ep_size = dist.get_world_size(ep_group) if ep_group is not None else 1
@@ -480,8 +591,29 @@ def rank_dedup_dispatch(
     if num_experts % ep_size != 0:
         raise ValueError(f"Number of experts ({num_experts}) must be divisible by EP size ({ep_size}).")
     num_local_experts = num_experts // ep_size
+    state = get_hiermoe_state()
+    physical_experts = selected_experts
+    if state is not None and state.expert_swap and state.expert_swap_manager is not None:
+        if layer_key is None:
+            raise RuntimeError(
+                "train.hiermoe.expert_swap=true requires fused MoE dispatch to pass a registered layer_key. "
+                "Use the OpSlot MoE experts adapter or disable train.hiermoe.expert_swap for direct fused_moe_forward "
+                "callers that do not expose their expert module identity."
+            )
+        if not state.expert_swap_manager.has_layer(layer_key):
+            raise RuntimeError(
+                f"train.hiermoe.expert_swap=true received unregistered MoE layer_key={layer_key!r}. "
+                "Expert Swap cannot safely map logical experts to physical placement for this layer."
+            )
+        state.expert_swap_manager.record_routing(
+            layer_key=layer_key,
+            selected_experts=selected_experts,
+            hidden_size=hidden_states.shape[-1],
+            bytes_per_element=hidden_states.element_size(),
+        )
+        physical_experts = state.expert_swap_manager.map_logical_to_physical(layer_key, selected_experts)
     selected_dim = _select_dimension(
-        selected_experts=selected_experts,
+        selected_experts=physical_experts,
         num_experts=num_experts,
         hidden_size=hidden_states.shape[-1],
         bytes_per_element=hidden_states.element_size(),
@@ -499,6 +631,7 @@ def rank_dedup_dispatch(
             num_local_experts=num_local_experts,
             selected_dim=selected_dim,
             intra_size=intra_size,
+            physical_experts=physical_experts,
         )
 
     (
@@ -509,7 +642,14 @@ def rank_dedup_dispatch(
         unique_send_splits,
         assignment_send_splits,
         _target_ranks,
-    ) = _build_local_payload(hidden_states, selected_experts, routing_weights, num_experts, ep_size)
+    ) = _build_local_payload(
+        hidden_states,
+        selected_experts,
+        routing_weights,
+        num_experts,
+        ep_size,
+        physical_experts=physical_experts,
+    )
 
     unique_recv_splits = _exchange_split_sizes(unique_send_splits, ep_group, hidden_states.device)
     assignment_recv_splits = _exchange_split_sizes(assignment_send_splits, ep_group, hidden_states.device)
@@ -539,17 +679,9 @@ def rank_dedup_dispatch(
         local_expert_ids = recv_meta[:, 1].to(torch.long)
         source_token_indices = recv_meta[:, 2].to(torch.long)
 
-    if local_expert_ids.numel() == 0:
-        sort_indices = torch.empty((0,), dtype=torch.long, device=hidden_states.device)
-        unsort_indices = torch.empty((0,), dtype=torch.long, device=hidden_states.device)
-        permuted_tokens = assignment_tokens
-    else:
-        sort_indices = torch.argsort(local_expert_ids)
-        unsort_indices = torch.empty_like(sort_indices)
-        unsort_indices.scatter_(0, sort_indices, torch.arange(sort_indices.numel(), device=sort_indices.device))
-        permuted_tokens = assignment_tokens.index_select(0, sort_indices)
-
-    tokens_per_local_expert = torch.bincount(local_expert_ids, minlength=num_local_experts)
+    permuted_tokens, unsort_indices, tokens_per_local_expert = _sort_assignments_by_local_expert(
+        assignment_tokens, local_expert_ids, num_local_experts
+    )
     original_assignments = int(selected_experts.numel())
     dedup_tokens = int(sum(unique_send_splits))
     dedup_ratio = 1.0 - (dedup_tokens / max(1, original_assignments))

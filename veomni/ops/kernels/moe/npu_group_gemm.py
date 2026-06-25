@@ -126,6 +126,7 @@ def npu_ep_fused_moe_forward(
     fc2_weight: torch.Tensor,
     fc1_1_2_weight: torch.Tensor | None = None,
     ep_group: Optional[dist.ProcessGroup] = None,
+    layer_key: str | None = None,
 ) -> torch.Tensor:
     """NPU expert-parallel fused MoE forward pass.
 
@@ -173,6 +174,7 @@ def npu_ep_fused_moe_forward(
                 routing_weights=routing_weights,
                 num_experts=num_experts,
                 ep_group=ep_group,
+                layer_key=layer_key,
             )
         dispatch_ms = (time.perf_counter() - dispatch_start) * 1000.0
         region_end = moe_timing_event() if timing_record is not None else None
@@ -438,6 +440,7 @@ def npu_fused_moe_forward(
     fc1_2_weight: torch.Tensor | None,
     fc2_weight: torch.Tensor,
     fc1_1_2_weight: torch.Tensor | None = None,
+    layer_key: str | None = None,
 ):
     if get_parallel_state().ep_enabled:
         final_hidden_states = npu_ep_fused_moe_forward(
@@ -450,6 +453,7 @@ def npu_fused_moe_forward(
             fc2_weight,
             fc1_1_2_weight,
             ep_group=get_parallel_state().ep_group,
+            layer_key=layer_key,
         )
     else:
         final_hidden_states = _npu_fused_moe_forward(

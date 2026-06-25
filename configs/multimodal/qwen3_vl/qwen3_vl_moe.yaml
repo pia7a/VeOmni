@@ -41,7 +41,7 @@ train:
   hiermoe:
     enable: false
     token_dedup: true
-    expert_swap: false
+    expert_swap: true
     expert_swap_interval: 1
     use_from_step: 0
     topology: auto

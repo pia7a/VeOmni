@@ -20,15 +20,21 @@ import torch.distributed as dist
 
 from tests.tools.launch_utils import torchrun
 from veomni.arguments import HierMoEConfig, TrainingArguments, VeOmniArguments, parse_args
+from veomni.distributed.moe.hiermoe import (
+    assert_hiermoe_trainable_only_checkpoint_safe,
+    hiermoe_has_non_identity_placement,
+    hiermoe_state_dict,
+    load_hiermoe_state_dict,
+)
 from veomni.distributed.moe.hiermoe.all_to_all import rank_dedup_combine, rank_dedup_dispatch
 from veomni.distributed.moe.hiermoe.perf_model import HierMoEPerfModel, LinkCost
-from veomni.distributed.moe.hiermoe.state import configure_hiermoe
+from veomni.distributed.moe.hiermoe.state import configure_hiermoe, get_hiermoe_state
 from veomni.distributed.moe.hiermoe.topology import Hierarchy
 
 
 def test_hiermoe_config_defaults_and_cli_override(tmp_path, monkeypatch):
     assert TrainingArguments().hiermoe.enable is False
-    assert TrainingArguments().hiermoe.expert_swap is False
+    assert TrainingArguments().hiermoe.expert_swap is True
 
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
@@ -180,10 +186,210 @@ def test_dimension_selection_prefers_expected_dimension():
     assert fast_a2a.select_dimension(selected_experts, 4, 8, 2, hierarchy) == 1
 
 
+class _FakeExperts(torch.nn.Module):
+    def __init__(self, num_experts, local_start, local_experts, hidden_size):
+        super().__init__()
+        self.num_experts = num_experts
+        self.gate_up_proj = torch.nn.Parameter(torch.empty(local_experts, hidden_size, hidden_size))
+        self.down_proj = torch.nn.Parameter(torch.empty(local_experts, hidden_size, hidden_size))
+        self.reset_values(local_start)
+
+    @torch.no_grad()
+    def reset_values(self, local_start):
+        for local_idx in range(self.gate_up_proj.shape[0]):
+            expert_id = local_start + local_idx
+            self.gate_up_proj[local_idx].fill_(float(expert_id + 1))
+            self.down_proj[local_idx].fill_(float(expert_id + 101))
+
+
+def _expert_swap_worker():
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    configure_hiermoe(
+        HierMoEConfig(
+            enable=True,
+            token_dedup=True,
+            expert_swap=True,
+            expert_swap_interval=1,
+            hierarchy_group_sizes=[2, world_size],
+        ),
+        dist.group.WORLD,
+        ep_fsdp_size=1,
+    )
+    state = get_hiermoe_state()
+    assert state is not None and state.expert_swap_manager is not None
+
+    num_experts = 4
+    hidden_size = 3
+    local_experts = num_experts // world_size
+    local_start = rank * local_experts
+    module = _FakeExperts(num_experts, local_start, local_experts, hidden_size)
+    state.expert_swap_manager.register_layer("layers.0.mlp.experts", module)
+    assert state.expert_swap_manager.get_layer_key_from_params(module.gate_up_proj) == "layers.0.mlp.experts"
+    assert state.expert_swap_manager.get_layer_key_from_params(module.down_proj) == "layers.0.mlp.experts"
+    optimizer = torch.optim.AdamW([module.gate_up_proj, module.down_proj], lr=0.01)
+    state.expert_swap_manager.bind_optimizer(optimizer)
+
+    for param in (module.gate_up_proj, module.down_proj):
+        param.grad = torch.ones_like(param)
+    optimizer.step()
+    optimizer.zero_grad()
+    module.reset_values(local_start)
+    for param in (module.gate_up_proj, module.down_proj):
+        opt_state = optimizer.state[param]
+        opt_state["exp_avg"].copy_(param.detach() + 1000)
+        opt_state["exp_avg_sq"].copy_(param.detach() + 2000)
+
+    hidden = torch.randn(4, hidden_size, dtype=torch.double)
+    selected_experts = torch.tensor([[0, 3], [3, 0], [1, 2], [2, 1]], dtype=torch.long)
+    routing_weights = torch.full((4, 2), 0.5, dtype=torch.double)
+    with pytest.raises(RuntimeError, match="registered layer_key"):
+        rank_dedup_dispatch(
+            hidden,
+            selected_experts,
+            routing_weights,
+            num_experts,
+            dist.group.WORLD,
+        )
+
+    full_weight = torch.stack(
+        [torch.full((hidden_size, hidden_size), float(expert + 1), dtype=torch.double) for expert in range(num_experts)]
+    )
+    before_tokens, before_ctx, before_counts = rank_dedup_dispatch(
+        hidden,
+        selected_experts,
+        routing_weights,
+        num_experts,
+        dist.group.WORLD,
+        layer_key="layers.0.mlp.experts",
+    )
+    before_expert_outputs = _apply_local_linear_experts(
+        before_tokens,
+        before_counts,
+        module.gate_up_proj.detach().to(torch.double),
+    )
+    before_output = rank_dedup_combine(before_expert_outputs, before_ctx)
+    baseline_output = _eager_linear_moe(hidden, selected_experts, routing_weights, full_weight)
+    torch.testing.assert_close(before_output, baseline_output)
+
+    state.expert_swap_manager.swap_layer_pair("layers.0.mlp.experts", (0, 3))
+    layer = state.expert_swap_manager.layers["layers.0.mlp.experts"]
+    assert layer.logical_to_physical.tolist() == [3, 1, 2, 0]
+    assert hiermoe_has_non_identity_placement()
+
+    expected_gate_values = {0: [4.0, 2.0], 1: [3.0, 1.0]}[rank]
+    expected_down_values = {0: [104.0, 102.0], 1: [103.0, 101.0]}[rank]
+    torch.testing.assert_close(module.gate_up_proj[:, 0, 0], torch.tensor(expected_gate_values))
+    torch.testing.assert_close(module.down_proj[:, 0, 0], torch.tensor(expected_down_values))
+    torch.testing.assert_close(
+        optimizer.state[module.gate_up_proj]["exp_avg"][:, 0, 0],
+        torch.tensor([value + 1000 for value in expected_gate_values]),
+    )
+    torch.testing.assert_close(
+        optimizer.state[module.down_proj]["exp_avg_sq"][:, 0, 0],
+        torch.tensor([value + 2000 for value in expected_down_values]),
+    )
+
+    after_tokens, after_ctx, after_counts = rank_dedup_dispatch(
+        hidden,
+        selected_experts,
+        routing_weights,
+        num_experts,
+        dist.group.WORLD,
+        layer_key="layers.0.mlp.experts",
+    )
+    after_expert_outputs = _apply_local_linear_experts(
+        after_tokens,
+        after_counts,
+        module.gate_up_proj.detach().to(torch.double),
+    )
+    after_output = rank_dedup_combine(after_expert_outputs, after_ctx)
+    torch.testing.assert_close(after_output, before_output)
+
+    saved = hiermoe_state_dict()
+    layer.logical_to_physical = torch.arange(num_experts, dtype=torch.long)
+    layer.invalidate_cache()
+    load_hiermoe_state_dict(saved)
+    assert layer.logical_to_physical.tolist() == [3, 1, 2, 0]
+    with pytest.raises(RuntimeError, match="unknown layer"):
+        state.expert_swap_manager.load_state_dict(
+            {
+                "version": 1,
+                "ep_size": world_size,
+                "layers": {
+                    "layers.9.mlp.experts": {
+                        "num_experts": num_experts,
+                        "logical_to_physical": list(range(num_experts)),
+                    }
+                },
+            }
+        )
+
+
+def test_expert_swap_preserves_semantics_and_optimizer_state():
+    torchrun(_expert_swap_worker, world_size=2)
+
+
+def test_expert_swap_checkpoint_state_requires_active_manager_for_non_identity():
+    configure_hiermoe(HierMoEConfig(enable=False), None)
+    load_hiermoe_state_dict(
+        {
+            "version": 1,
+            "ep_size": 2,
+            "layers": {
+                "layers.0.mlp.experts": {
+                    "num_experts": 4,
+                    "logical_to_physical": [0, 1, 2, 3],
+                }
+            },
+        }
+    )
+    with pytest.raises(RuntimeError):
+        load_hiermoe_state_dict(
+            {
+                "version": 1,
+                "ep_size": 2,
+                "layers": {
+                    "layers.0.mlp.experts": {
+                        "num_experts": 4,
+                        "logical_to_physical": [3, 1, 2, 0],
+                    }
+                },
+            }
+        )
+
+
+def test_expert_swap_trainable_only_checkpoint_rejects_non_identity_placement():
+    identity_state = {
+        "version": 1,
+        "ep_size": 2,
+        "layers": {
+            "layers.0.mlp.experts": {
+                "num_experts": 4,
+                "logical_to_physical": [0, 1, 2, 3],
+            }
+        },
+    }
+    assert_hiermoe_trainable_only_checkpoint_safe(True, identity_state, "load")
+
+    non_identity_state = {
+        "version": 1,
+        "ep_size": 2,
+        "layers": {
+            "layers.0.mlp.experts": {
+                "num_experts": 4,
+                "logical_to_physical": [3, 1, 2, 0],
+            }
+        },
+    }
+    with pytest.raises(RuntimeError, match="trainable-only"):
+        assert_hiermoe_trainable_only_checkpoint_safe(True, non_identity_state, "load")
+
+
 def _expert_swap_failfast_worker():
     with pytest.raises(NotImplementedError):
-        configure_hiermoe(HierMoEConfig(enable=True, expert_swap=True), dist.group.WORLD)
+        configure_hiermoe(HierMoEConfig(enable=True, expert_swap=True), dist.group.WORLD, ep_fsdp_size=2)
 
 
-def test_expert_swap_failfast_when_enabled():
+def test_expert_swap_failfast_when_ep_fsdp_sharded():
     torchrun(_expert_swap_failfast_worker, world_size=2)

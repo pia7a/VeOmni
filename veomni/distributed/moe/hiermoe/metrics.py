@@ -23,10 +23,7 @@ def record_hiermoe_metrics(record: dict[str, Any]) -> None:
     _HIERMOE_METRIC_RECORDS.append(record)
 
 
-def flush_hiermoe_metrics() -> dict[str, float | int | str]:
-    global _HIERMOE_METRIC_RECORDS
-    records = _HIERMOE_METRIC_RECORDS
-    _HIERMOE_METRIC_RECORDS = []
+def _aggregate_hiermoe_metrics(records: list[dict[str, Any]]) -> dict[str, float | int | str]:
     if not records:
         return {}
 
@@ -68,3 +65,14 @@ def flush_hiermoe_metrics() -> dict[str, float | int | str]:
             averages["dedup_ratio_combine"]
         )
     return payload
+
+
+def peek_hiermoe_metrics() -> dict[str, float | int | str]:
+    return _aggregate_hiermoe_metrics(_HIERMOE_METRIC_RECORDS)
+
+
+def flush_hiermoe_metrics() -> dict[str, float | int | str]:
+    global _HIERMOE_METRIC_RECORDS
+    records = _HIERMOE_METRIC_RECORDS
+    _HIERMOE_METRIC_RECORDS = []
+    return _aggregate_hiermoe_metrics(records)
