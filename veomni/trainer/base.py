@@ -76,9 +76,9 @@ from ..utils.device import (
     get_torch_device,
     synchronize,
 )
+from ..utils.full_timing_profiler import get_full_timing_profiler
 from ..utils.loss_utils import count_loss_token, mean_global_loss
 from ..utils.model_utils import pretty_print_trainable_parameters
-from ..utils.full_timing_profiler import get_full_timing_profiler
 from .callbacks import (
     CheckpointerCallback,
     EnvironMeterCallback,

@@ -116,8 +116,8 @@ def apply_veomni_fused_moe_patch(fused_moe_kernel: str = "triton") -> None:
 
 # OpSlot kernel registrations
 
-from ...kernel_registry import KERNEL_REGISTRY, HardwareRequirement, KernelSpec
 from ....distributed.moe.hiermoe import get_hiermoe_expert_layer_key, get_hiermoe_expert_layer_key_from_params
+from ...kernel_registry import KERNEL_REGISTRY, HardwareRequirement, KernelSpec
 
 
 def _make_moe_experts_adapter(raw_forward):

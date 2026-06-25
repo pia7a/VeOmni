@@ -29,6 +29,7 @@ from ....distributed.moe.hiermoe import (
     rank_dedup_dispatch,
     record_hiermoe_metrics,
 )
+from ....distributed.moe.moe_utils import sort_chunks_by_idxs
 from ....distributed.moe.timing import (
     current_full_profile_phase,
     enter_moe_profile_range,
@@ -39,7 +40,6 @@ from ....distributed.moe.timing import (
     record_moe_timing_span,
 )
 from ....distributed.moe.validation import moe_validation_enabled, record_moe_validation_routing
-from ....distributed.moe.moe_utils import sort_chunks_by_idxs
 from ....distributed.parallel_state import get_parallel_state
 from ....utils.device import stream_synchronize
 from ._kernels.kernel.npu_group_gemm import npu_group_gemm
@@ -336,6 +336,7 @@ def npu_ep_fused_moe_forward(
         end_event=region_end,
     )
     return hidden_states
+
 
 def dispatch_preprocess(
     selected_experts: torch.Tensor,

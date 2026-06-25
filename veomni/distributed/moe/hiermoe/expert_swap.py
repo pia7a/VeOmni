@@ -21,6 +21,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
+
 try:
     from torch.distributed._tensor import DTensor
 except ImportError:  # pragma: no cover - older torch fallback
@@ -398,17 +399,17 @@ class ExpertSwapManager:
             hasattr(module, "num_experts")
             and hasattr(module, "gate_up_proj")
             and hasattr(module, "down_proj")
-            and isinstance(getattr(module, "gate_up_proj"), torch.Tensor)
-            and isinstance(getattr(module, "down_proj"), torch.Tensor)
+            and isinstance(module.gate_up_proj, torch.Tensor)
+            and isinstance(module.down_proj, torch.Tensor)
         )
 
     def register_layer(self, key: str, module: nn.Module) -> None:
-        gate_up_proj = getattr(module, "gate_up_proj")
-        down_proj = getattr(module, "down_proj")
+        gate_up_proj = module.gate_up_proj
+        down_proj = module.down_proj
         local_gate_up_proj = _local_tensor_view(gate_up_proj)
         _local_tensor_view(down_proj)
 
-        num_experts = int(getattr(module, "num_experts"))
+        num_experts = int(module.num_experts)
         num_local_experts = int(local_gate_up_proj.shape[0])
         if num_local_experts * self.ep_size != num_experts:
             raise ValueError(

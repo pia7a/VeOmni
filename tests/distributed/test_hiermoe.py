@@ -163,7 +163,7 @@ def _rank_dedup_worker():
 
 
 def test_rank_dedup_dispatch_combine_forward_backward():
-    torchrun(_rank_dedup_worker, world_size=4)
+    torchrun(_rank_dedup_worker, world_size=4, backend="gloo")
 
 
 def test_dimension_selection_prefers_expected_dimension():
@@ -253,7 +253,10 @@ def _expert_swap_worker():
         )
 
     full_weight = torch.stack(
-        [torch.full((hidden_size, hidden_size), float(expert + 1), dtype=torch.double) for expert in range(num_experts)]
+        [
+            torch.full((hidden_size, hidden_size), float(expert + 1), dtype=torch.double)
+            for expert in range(num_experts)
+        ]
     )
     before_tokens, before_ctx, before_counts = rank_dedup_dispatch(
         hidden,
@@ -327,7 +330,7 @@ def _expert_swap_worker():
 
 
 def test_expert_swap_preserves_semantics_and_optimizer_state():
-    torchrun(_expert_swap_worker, world_size=2)
+    torchrun(_expert_swap_worker, world_size=2, backend="gloo")
 
 
 def test_expert_swap_checkpoint_state_requires_active_manager_for_non_identity():
@@ -392,4 +395,4 @@ def _expert_swap_failfast_worker():
 
 
 def test_expert_swap_failfast_when_ep_fsdp_sharded():
-    torchrun(_expert_swap_failfast_worker, world_size=2)
+    torchrun(_expert_swap_failfast_worker, world_size=2, backend="gloo")

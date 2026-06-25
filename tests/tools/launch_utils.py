@@ -16,13 +16,15 @@ def find_free_port():
         return s.getsockname()[1]
 
 
-def _dist_worker_entry(rank, world_size, port, func, args, kwargs):
+def _dist_worker_entry(rank, world_size, port, backend_override, func, args, kwargs):
     os.environ["MASTER_ADDR"] = "localhost"
     os.environ["MASTER_PORT"] = str(port)
     os.environ["RANK"] = str(rank)
     os.environ["WORLD_SIZE"] = str(world_size)
 
-    if get_torch_device().is_available() and get_torch_device().device_count() >= world_size:
+    if backend_override is not None:
+        backend = backend_override
+    elif get_torch_device().is_available() and get_torch_device().device_count() >= world_size:
         backend = get_dist_comm_backend()
         get_torch_device().set_device(rank)
     else:
@@ -38,10 +40,10 @@ def _dist_worker_entry(rank, world_size, port, func, args, kwargs):
             dist.destroy_process_group()
 
 
-def torchrun(func, world_size: int = 4, *args, **kwargs):
-    if get_torch_device().is_available() and get_torch_device().device_count() < world_size:
+def torchrun(func, world_size: int = 4, *args, backend: str | None = None, **kwargs):
+    if backend is None and get_torch_device().is_available() and get_torch_device().device_count() < world_size:
         pytest.skip(f"Requires {world_size} {get_device_type()} devices")
 
     port = find_free_port()
 
-    mp.spawn(_dist_worker_entry, args=(world_size, port, func, args, kwargs), nprocs=world_size, join=True)
+    mp.spawn(_dist_worker_entry, args=(world_size, port, backend, func, args, kwargs), nprocs=world_size, join=True)

@@ -52,7 +52,6 @@ class RankDedupDispatchContext:
     stage2_send_stage1_unique_indices: torch.Tensor | None = None
 
 
-
 @dataclass(frozen=True)
 class HierarchicalProcessGroups:
     stage1_group: dist.ProcessGroup | None
@@ -93,9 +92,7 @@ def _create_hierarchical_process_groups_for_ep(
     current_ep_rank: int | None = None,
 ) -> None:
     if len(ep_global_ranks) != ep_size:
-        raise RuntimeError(
-            f"HierMoE EP group rank mismatch: expected {ep_size} ranks, got {len(ep_global_ranks)}."
-        )
+        raise RuntimeError(f"HierMoE EP group rank mismatch: expected {ep_size} ranks, got {len(ep_global_ranks)}.")
 
     num_nodes = ep_size // intra_size
     rank_is_member = current_global_rank in ep_global_ranks
@@ -290,7 +287,6 @@ def _sort_assignments_by_local_expert(
     return assignment_tokens.index_select(0, sort_indices), unsort_indices, tokens_per_local_expert
 
 
-
 def _sort_key_indices(reference_tensor: torch.Tensor, sort_keys: torch.Tensor) -> torch.Tensor:
     if reference_tensor.device.type == "npu" and is_torch_npu_available():
         import torch_npu
@@ -315,6 +311,7 @@ def _sort_flat_assignments_by_rank_token(
     del target_ranks
     return _sort_key_indices(hidden_states, flat_ranks * key_stride + flat_tokens)
 
+
 def _build_local_payload(
     hidden_states: torch.Tensor,
     selected_experts: torch.Tensor,
@@ -336,10 +333,7 @@ def _build_local_payload(
     target_ranks = torch.div(routed_experts, num_local_experts, rounding_mode="floor")
     flat_ranks = target_ranks.reshape(-1).to(torch.long)
     flat_tokens = (
-        torch.arange(num_tokens, device=device, dtype=torch.long)
-        .unsqueeze(1)
-        .expand(num_tokens, top_k)
-        .reshape(-1)
+        torch.arange(num_tokens, device=device, dtype=torch.long).unsqueeze(1).expand(num_tokens, top_k).reshape(-1)
     )
     flat_experts = routed_experts.reshape(-1).to(torch.long)
     flat_weights = routing_weights.reshape(-1)
@@ -395,6 +389,7 @@ def _build_local_payload(
         assignment_send_splits,
         target_ranks,
     )
+
 
 def _split_offsets(split_sizes: list[int], device: torch.device) -> torch.Tensor:
     return torch.cumsum(
@@ -469,10 +464,7 @@ def _build_stage1_payload(
     flat_relays = relay_ranks.reshape(-1).to(torch.long)
     flat_target_local_ranks = target_ranks.remainder(intra_size).reshape(-1).to(torch.long)
     flat_tokens = (
-        torch.arange(num_tokens, device=device, dtype=torch.long)
-        .unsqueeze(1)
-        .expand(num_tokens, top_k)
-        .reshape(-1)
+        torch.arange(num_tokens, device=device, dtype=torch.long).unsqueeze(1).expand(num_tokens, top_k).reshape(-1)
     )
     flat_experts = routed_experts.reshape(-1).to(torch.long)
     flat_weights = routing_weights.reshape(-1)
@@ -498,7 +490,6 @@ def _build_stage1_payload(
         key_stride,
     )
     sorted_keys = (flat_relays * key_stride + flat_tokens).index_select(0, sort_indices)
-    sorted_relays = flat_relays.index_select(0, sort_indices)
     sorted_tokens = flat_tokens.index_select(0, sort_indices)
     sorted_experts = flat_experts.index_select(0, sort_indices)
     sorted_target_local_ranks = flat_target_local_ranks.index_select(0, sort_indices)
@@ -518,11 +509,12 @@ def _build_stage1_payload(
     local_experts = sorted_experts - target_ranks_for_assignments * num_local_experts
 
     send_hidden = hidden_states.index_select(0, unique_tokens)
-    send_meta = torch.stack(
-        (node_unique_ordinal, sorted_target_local_ranks, local_experts, sorted_tokens), dim=1
-    ).to(torch.int32)
+    send_meta = torch.stack((node_unique_ordinal, sorted_target_local_ranks, local_experts, sorted_tokens), dim=1).to(
+        torch.int32
+    )
     send_weights = sorted_weights.unsqueeze(1)
     return send_hidden, send_meta, send_weights, unique_tokens, unique_send_splits, assignment_send_splits
+
 
 def _build_stage2_payload(
     stage1_hidden: torch.Tensor,
@@ -569,7 +561,6 @@ def _build_stage2_payload(
     sort_keys = target_ranks * key_stride + stage1_unique_indices
     sort_indices = _sort_key_indices(stage1_hidden, sort_keys)
     sorted_keys = sort_keys.index_select(0, sort_indices)
-    sorted_target_ranks = target_ranks.index_select(0, sort_indices)
     sorted_stage1_meta = stage1_meta.index_select(0, sort_indices)
     sorted_source_ranks = source_ep_ranks.index_select(0, sort_indices)
     sorted_weights = stage1_weights.reshape(-1).index_select(0, sort_indices)
@@ -605,6 +596,7 @@ def _build_stage2_payload(
         assignment_send_splits,
         unique_target_ranks,
     )
+
 
 def _hierarchical_dedup_dispatch(
     hidden_states: torch.Tensor,
