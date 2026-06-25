@@ -104,6 +104,13 @@ def configure_hiermoe(
         active=active,
         expert_swap_manager=expert_swap_manager,
     )
+    if active and len(hierarchy.group_sizes) >= 2:
+        intra_size = int(hierarchy.group_sizes[0])
+        if 1 < intra_size < ep_size and ep_size % intra_size == 0:
+            from .all_to_all import warmup_hierarchical_process_groups
+
+            warmup_hierarchical_process_groups(ep_group, ep_size, intra_size)
+
     if config.enable:
         logger.info_rank0(
             "HierMoE configured: active=%s ep_size=%s hierarchy=%s perf_model_source=%s expert_swap=%s",
