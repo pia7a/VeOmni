@@ -87,27 +87,37 @@ HierMoE appends:
 --train.hiermoe.expert_swap true
 ```
 
-
-
 ## Current 4-node NPU smoke results
 
-The following runs used the same hyperparameters as the successful 100-step
-profile run, with `MAX_STEPS=6`, `MICRO_BATCH_SIZE=4`, `GLOBAL_BATCH_SIZE=128`,
-`EP_SIZE=32`, and `MOE_IMPL=fused_npu`. Approximate token throughput is computed
-as `GLOBAL_BATCH_SIZE * MAX_SEQ_LEN / step_time` with `MAX_SEQ_LEN=4096`.
+These runs use the same hyperparameters as the successful 100-step profile run,
+except `MAX_STEPS=6`. Approximate throughput uses
+`GLOBAL_BATCH_SIZE * MAX_SEQ_LEN / train_step_total` with
+`GLOBAL_BATCH_SIZE=128` and `MAX_SEQ_LEN=4096`.
 
-| run | HierMoE options | 6-step avg step time | approx tokens/s | note |
-| --- | --- | ---: | ---: | --- |
-| `qwen3vl_hiermoe_baseline_6step_20260625_1150` | `enable=false` | 35.60 s | 14.7k | original fused_npu path |
-| `qwen3vl_hiermoe_nosort_6step_20260625_1235` | `enable=true`, auto 2D | 58.52 s | 9.0k | no ArgSort fallback, but local payload overhead dominates |
-| `qwen3vl_hiermoe_1d_6step_20260625_1300` | `enable=true`, `hierarchy_group_sizes 32` | 51.37 s | 10.2k | rank-level dedup improves over 2D but remains slower than baseline |
+| run | HierMoE options | rank0 profiled step | train step | approx tokens/s | speedup |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `qwen3vl_hiermoe_baseline_6step_20260625_1150` | `enable=false` | 3 | 31.76 s | 16.5k | 1.00x |
+| `qwen3vl_hiermoe_currentlog_6step_20260626_033702` | `enable=true`, `token_dedup=true`, `expert_swap=true` | 3 | 19.66 s | 26.7k | 1.62x |
 
-The current functional implementation is correct, but the NPU path still needs a
-fused payload construction / metadata compaction path to realize the paper's
-expected speedup. The main measured gap is not raw `all_to_all_single` latency;
-it is the local NPU tensor work around dedup payload construction and combine
-metadata. Future optimization should reuse `torch_npu.npu_moe_distribute_*` or a
-custom NPU/Triton kernel for duplicate-free grouping.
+The current HierMoE run completed successfully on 4 nodes with status 0 on all
+node wrappers. Rank0 logged `selected_dim=2`, `perf_model_source=default`, and
+an average dedup ratio of `0.541` for steps 3-6.
+
+Rank0 MoE timing, summed over steps 3-6:
+
+| metric | baseline | HierMoE | ratio |
+| --- | ---: | ---: | ---: |
+| forward all-to-all cuda time | 63.57 s | 18.50 s | 3.44x lower |
+| backward all-to-all cuda time | 33.57 s | 10.32 s | 3.25x lower |
+| forward MoE comm region cuda time | 44.96 s | 30.45 s | 1.48x lower |
+| forward expert compute cuda time | 1.72 s | 1.68 s | 1.02x lower |
+| backward expert compute cuda time | 2.06 s | 2.04 s | 1.01x lower |
+
+The remaining gap between raw all-to-all improvement and end-to-end step speedup
+is mostly outside expert compute, in the forward MoE communication region and
+surrounding distributed training work. Continue using the same profile breakdown
+when evaluating further topology/performance-model or payload-construction
+changes.
 
 ## Metrics
 
