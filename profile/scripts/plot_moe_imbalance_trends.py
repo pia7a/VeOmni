@@ -127,17 +127,23 @@ def linear_interpolate(x: float, x0: float, y0: float, x1: float, y1: float) -> 
     return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
 
 
-def interpolate(points: list[tuple[float, float]], x: float) -> float:
+def interpolate(points: list[tuple[float, float]], x: float, *, clamp: bool = False) -> float:
     if not points or x <= 0:
         return 0.0
     if len(points) == 1:
         x0, y0 = points[0]
+        if clamp:
+            return y0
         return y0 * x / x0 if x0 > 0 else y0
     if x <= points[0][0]:
+        if clamp:
+            return points[0][1]
         x0, y0 = points[0]
         x1, y1 = points[1]
         return linear_interpolate(x, x0, y0, x1, y1)
     if x >= points[-1][0]:
+        if clamp:
+            return points[-1][1]
         x0, y0 = points[-2]
         x1, y1 = points[-1]
         return linear_interpolate(x, x0, y0, x1, y1)
@@ -250,7 +256,10 @@ def pair_bandwidth_gbps(
                 continue
             if math.isfinite(bandwidth) and bandwidth > 0:
                 points.append((x, bandwidth))
-        value = interpolate(sorted(points), bytes_value)
+        # Pair-bandwidth benchmarks only cover a finite message-size range.
+        # Clamp outside the measured range instead of linearly extrapolating,
+        # otherwise large training messages can produce unrealistic bandwidth.
+        value = interpolate(sorted(points), bytes_value, clamp=True)
         if value > 0:
             return value
 

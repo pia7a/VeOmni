@@ -367,6 +367,9 @@ class EnvironMeterCallback(Callback):
         hiermoe_config = self.trainer.args.train.hiermoe
         step_env_metrics["hiermoe/enable"] = int(bool(hiermoe_config.enable))
         step_env_metrics["hiermoe/expert_swap_interval"] = int(hiermoe_config.expert_swap_interval)
+        step_env_metrics["hiermoe/expert_swap_max_pairs_per_layer"] = int(
+            hiermoe_config.expert_swap_max_pairs_per_layer
+        )
         if hiermoe_config.enable and state.global_step % int(hiermoe_config.log_interval) == 0:
             try:
                 from ...distributed.moe.hiermoe import flush_hiermoe_metrics

@@ -28,11 +28,14 @@ def duplicate_free_counts_by_expert_group(
         selected_experts = selected_experts.unsqueeze(-1)
 
     num_groups = num_experts // group_size
-    target_groups = torch.div(selected_experts, group_size, rounding_mode="floor")
-    counts = []
-    for group_idx in range(num_groups):
-        counts.append((target_groups == group_idx).any(dim=-1).sum())
-    return torch.stack(counts)
+    target_groups = torch.div(selected_experts.to(torch.long), group_size, rounding_mode="floor")
+    token_group_hits = torch.zeros(
+        (*target_groups.shape[:-1], num_groups),
+        dtype=torch.int32,
+        device=selected_experts.device,
+    )
+    token_group_hits.scatter_(dim=-1, index=target_groups, value=1)
+    return token_group_hits.sum(dim=-2)
 
 
 def expert_assignment_counts(selected_experts: torch.Tensor, num_experts: int) -> torch.Tensor:

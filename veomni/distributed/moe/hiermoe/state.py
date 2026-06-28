@@ -33,6 +33,7 @@ class HierMoEState:
     token_dedup: bool
     expert_swap: bool
     expert_swap_interval: int
+    expert_swap_max_pairs_per_layer: int
     debug_validate: bool
     current_step: int
     log_interval: int
@@ -86,6 +87,7 @@ def configure_hiermoe(
             ep_size=ep_size,
             ep_rank=ep_rank,
             expert_swap_interval=int(config.expert_swap_interval),
+            expert_swap_max_pairs_per_layer=int(config.expert_swap_max_pairs_per_layer),
             smooth_max_gamma=float(config.smooth_max_gamma),
             hierarchy=hierarchy,
             perf_model=perf_model,
@@ -96,6 +98,7 @@ def configure_hiermoe(
         token_dedup=bool(config.token_dedup),
         expert_swap=bool(config.expert_swap),
         expert_swap_interval=int(config.expert_swap_interval),
+        expert_swap_max_pairs_per_layer=int(config.expert_swap_max_pairs_per_layer),
         debug_validate=bool(config.debug_validate),
         current_step=0,
         log_interval=max(1, int(config.log_interval)),
@@ -104,21 +107,16 @@ def configure_hiermoe(
         active=active,
         expert_swap_manager=expert_swap_manager,
     )
-    if active and len(hierarchy.group_sizes) >= 2:
-        intra_size = int(hierarchy.group_sizes[0])
-        if 1 < intra_size < ep_size and ep_size % intra_size == 0:
-            from .all_to_all import warmup_hierarchical_process_groups
-
-            warmup_hierarchical_process_groups(ep_group, ep_size, intra_size)
-
     if config.enable:
         logger.info_rank0(
-            "HierMoE configured: active=%s ep_size=%s hierarchy=%s perf_model_source=%s expert_swap=%s",
+            "HierMoE configured: active=%s ep_size=%s hierarchy=%s perf_model_source=%s expert_swap=%s "
+            "expert_swap_max_pairs_per_layer=%s",
             active,
             ep_size,
             hierarchy.group_sizes,
             perf_model.source,
             config.expert_swap,
+            config.expert_swap_max_pairs_per_layer,
         )
     return _STATE
 

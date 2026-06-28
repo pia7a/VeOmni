@@ -45,6 +45,22 @@ MOE_SPAN_MS_KEYS = ["cuda_ms_sum", "cuda_ms_max"]
 MOE_SPAN_COUNT_KEYS = ["calls", "tokens", "token_expert_assignments"]
 
 
+def normalize_moe_section(section: Any) -> tuple[str, str] | None:
+    raw = str(section or "")
+    if raw.endswith("_backward"):
+        raw = raw[: -len("_backward")]
+    mapping = {
+        "pre_all_to_all": ("baseline", "dispatch"),
+        "post_all_to_all": ("baseline", "combine"),
+        "expert_compute": ("baseline", "expert_compute"),
+        "hiermoe_pre_all_to_all": ("hiermoe", "dispatch"),
+        "hiermoe_post_all_to_all": ("hiermoe", "combine"),
+        "hiermoe_expert_compute": ("hiermoe", "expert_compute"),
+        "hiermoe_expert_swap": ("hiermoe", "expert_swap"),
+    }
+    return mapping.get(raw)
+
+
 def infer_relative_output(run_dir: Path, output_root: str) -> Path:
     parts = run_dir.parts
     if "runs" not in parts:
@@ -84,7 +100,7 @@ def summarize(rows: list[dict[str, Any]], keys: list[str]) -> list[dict[str, Any
         groups[tuple(row.get(key) for key in keys)].append(row)
     out = []
     for group_key, vals in sorted(groups.items(), key=lambda item: tuple(_sort_key(v) for v in item[0])):
-        item = {key: value for key, value in zip(keys, group_key, strict=True)}
+        item = dict(zip(keys, group_key, strict=True))
         item["count"] = len(vals)
         for metric in ("cuda_ms", "wall_ms", "tokens", "token_expert_assignments"):
             nums = [float(row[metric]) for row in vals if row.get(metric) is not None]
@@ -197,7 +213,7 @@ def summarize_moe_rows(rows: list[dict[str, Any]], keys: list[str]) -> list[dict
 
     out = []
     for group_key, vals in sorted(groups.items(), key=lambda item: tuple(_sort_key(v) for v in item[0])):
-        item = {key: value for key, value in zip(keys, group_key, strict=True)}
+        item = dict(zip(keys, group_key, strict=True))
         item["count"] = len(vals)
         for key in MOE_TIMING_MS_KEYS + MOE_TIMING_COUNT_KEYS:
             nums = [float(row.get(key, 0.0) or 0.0) for row in vals]
@@ -223,7 +239,7 @@ def summarize_moe_span_rows(rows: list[dict[str, Any]], keys: list[str]) -> list
 
     out = []
     for group_key, vals in sorted(groups.items(), key=lambda item: tuple(_sort_key(v) for v in item[0])):
-        item = {key: value for key, value in zip(keys, group_key, strict=True)}
+        item = dict(zip(keys, group_key, strict=True))
         item["count"] = len(vals)
         for key in MOE_SPAN_MS_KEYS + MOE_SPAN_COUNT_KEYS:
             nums = [float(row.get(key, 0.0) or 0.0) for row in vals]
@@ -234,6 +250,47 @@ def summarize_moe_span_rows(rows: list[dict[str, Any]], keys: list[str]) -> list
         item["cuda_ms_avg_per_call"] = float(item.get("cuda_ms_sum", 0.0) or 0.0) / calls
         out.append(item)
     return out
+
+
+def build_moe_logical_rows(
+    step_records: list[dict[str, Any]], moe_span_rows: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for row in step_records:
+        normalized = normalize_moe_section(row.get("section"))
+        if normalized is None:
+            continue
+        backend_path, logical_section = normalized
+        rows.append(
+            {
+                "step": row.get("step"),
+                "backend_path": backend_path,
+                "logical_section": logical_section,
+                "cuda_ms_sum": float(row.get("cuda_ms") or 0.0),
+                "cuda_ms_max": float(row.get("cuda_ms") or 0.0),
+                "calls": 1.0,
+                "tokens": 0.0,
+                "token_expert_assignments": 0.0,
+            }
+        )
+    for row in moe_span_rows:
+        normalized = normalize_moe_section(row.get("section"))
+        if normalized is None:
+            continue
+        backend_path, logical_section = normalized
+        rows.append(
+            {
+                "step": row.get("step"),
+                "backend_path": backend_path,
+                "logical_section": logical_section,
+                "cuda_ms_sum": float(row.get("cuda_ms_sum") or 0.0),
+                "cuda_ms_max": float(row.get("cuda_ms_max") or 0.0),
+                "calls": float(row.get("calls") or 0.0),
+                "tokens": float(row.get("tokens") or 0.0),
+                "token_expert_assignments": float(row.get("token_expert_assignments") or 0.0),
+            }
+        )
+    return rows
 
 
 def summarize_training_moe_composition(
@@ -249,8 +306,14 @@ def summarize_training_moe_composition(
     training_total_cuda = sum(float(row.get("cuda_ms") or 0.0) for row in train_step_records)
     training_total_wall = sum(float(row.get("wall_ms") or 0.0) for row in train_step_records)
     if moe_span_rows:
-        all_to_all = sum(float(row.get("cuda_ms_sum", 0.0) or 0.0) for row in moe_span_rows if row.get("component") == "all_to_all")
-        expert = sum(float(row.get("cuda_ms_sum", 0.0) or 0.0) for row in moe_span_rows if row.get("component") == "expert_compute")
+        all_to_all = sum(
+            float(row.get("cuda_ms_sum", 0.0) or 0.0) for row in moe_span_rows if row.get("component") == "all_to_all"
+        )
+        expert = sum(
+            float(row.get("cuda_ms_sum", 0.0) or 0.0)
+            for row in moe_span_rows
+            if row.get("component") == "expert_compute"
+        )
         forward_all_to_all = sum(
             float(row.get("cuda_ms_sum", 0.0) or 0.0)
             for row in moe_span_rows
@@ -267,7 +330,11 @@ def summarize_training_moe_composition(
             if row.get("direction") == "forward" and row.get("component") == "moe_total"
         )
         legacy_forward_other = sum(float(row.get("other_ms_sum", 0.0) or 0.0) for row in moe_rows)
-        moe_internal_other = max(0.0, moe_forward_total - forward_all_to_all - forward_expert) if moe_forward_total else legacy_forward_other
+        moe_internal_other = (
+            max(0.0, moe_forward_total - forward_all_to_all - forward_expert)
+            if moe_forward_total
+            else legacy_forward_other
+        )
         moe_total = all_to_all + expert
         timing_source = "moe_span_forward_backward"
         note = (
@@ -284,7 +351,9 @@ def summarize_training_moe_composition(
         forward_expert = expert
         moe_forward_total = moe_total
         timing_source = "legacy_moe_forward_only"
-        note = "others_ms_sum is full sampled training CUDA time minus legacy MoE forward all-to-all and expert compute."
+        note = (
+            "others_ms_sum is full sampled training CUDA time minus legacy MoE forward all-to-all and expert compute."
+        )
     training_other_raw = training_total_cuda - all_to_all - expert
 
     item: dict[str, Any] = {
@@ -460,9 +529,13 @@ def summarize_training_others_breakdown(
             "note": "",
         }
         if name.endswith("_observed"):
-            row["note"] = "Derived from coarse phase CUDA events minus measured MoE all-to-all/expert spans; includes dense compute, unhooked kernels, FSDP/NCCL, and launch/scheduling effects."
+            row["note"] = (
+                "Derived from coarse phase CUDA events minus measured MoE all-to-all/expert spans; includes dense compute, unhooked kernels, FSDP/NCCL, and launch/scheduling effects."
+            )
         elif name == "training_others_total":
-            row["note"] = "This matches the stacked plot Others: train_step_total - measured MoE all-to-all - measured MoE expert compute."
+            row["note"] = (
+                "This matches the stacked plot Others: train_step_total - measured MoE all-to-all - measured MoE expert compute."
+            )
         rows.append(row)
 
     additive_sum = sum(float(row.get("cuda_ms_sum", 0.0) or 0.0) for row in rows if row.get("is_additive_component"))
@@ -534,9 +607,13 @@ def summarize_training_e2e_detailed_composition(
         module_backward, module_scope="text", section="attention"
     )
     text_norm_router = (
-        _sum_cuda(module_forward, module_scope="text", section=("router_gate", "input_layernorm", "post_attention_layernorm"))
+        _sum_cuda(
+            module_forward, module_scope="text", section=("router_gate", "input_layernorm", "post_attention_layernorm")
+        )
         + _sum_cuda(
-            module_backward, module_scope="text", section=("router_gate", "input_layernorm", "post_attention_layernorm")
+            module_backward,
+            module_scope="text",
+            section=("router_gate", "input_layernorm", "post_attention_layernorm"),
         )
         + _sum_layer_other(layer_other_rows, module_scope="text")
     )
@@ -627,20 +704,24 @@ def average_e2e_rows_over_sampled_steps(
     step_records: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     steps = sorted(
-        {int(row["step"]) for row in step_records if row.get("section") == "train_step_total" and row.get("step") is not None}
+        {
+            int(row["step"])
+            for row in step_records
+            if row.get("section") == "train_step_total" and row.get("step") is not None
+        }
     )
     if not rows or not steps:
         return rows
     step_count = len(steps)
-    step_label = f"avg step {steps[0]}-{steps[-1]}" if steps == list(range(steps[0], steps[-1] + 1)) else "avg sampled steps"
+    step_label = (
+        f"avg step {steps[0]}-{steps[-1]}" if steps == list(range(steps[0], steps[-1] + 1)) else "avg sampled steps"
+    )
     out = []
     for row in rows:
         item = dict(row)
         item["label"] = step_label
         item["cuda_ms_sum"] = float(item.get("cuda_ms_sum", 0.0) or 0.0) / step_count
-        item["train_step_total_cuda_ms_sum"] = (
-            float(item.get("train_step_total_cuda_ms_sum", 0.0) or 0.0) / step_count
-        )
+        item["train_step_total_cuda_ms_sum"] = float(item.get("train_step_total_cuda_ms_sum", 0.0) or 0.0) / step_count
         item["sampled_steps"] = ",".join(str(step) for step in steps)
         item["sampled_step_count"] = step_count
         item["value_basis"] = "average_rank_sum_per_sampled_step"
@@ -665,14 +746,10 @@ def derive_step_unattributed(step_records: list[dict[str, Any]]) -> list[dict[st
         total_cuda = sum(float(row.get("cuda_ms") or 0.0) for row in total_rows)
         total_wall = sum(float(row.get("wall_ms") or 0.0) for row in total_rows)
         known_cuda = sum(
-            float(row.get("cuda_ms") or 0.0)
-            for section in STEP_LEAF_SECTIONS
-            for row in sections.get(section, [])
+            float(row.get("cuda_ms") or 0.0) for section in STEP_LEAF_SECTIONS for row in sections.get(section, [])
         )
         known_wall = sum(
-            float(row.get("wall_ms") or 0.0)
-            for section in STEP_LEAF_SECTIONS
-            for row in sections.get(section, [])
+            float(row.get("wall_ms") or 0.0) for section in STEP_LEAF_SECTIONS for row in sections.get(section, [])
         )
         cuda_raw = total_cuda - known_cuda
         wall_raw = total_wall - known_wall
@@ -707,7 +784,8 @@ def derive_layer_other(module_rows: list[dict[str, Any]], direction: str) -> lis
 
     out = []
     for (step, rank, scope, layer_idx), vals in sorted(
-        groups.items(), key=lambda item: (_sort_key(item[0][0]), _sort_key(item[0][1]), item[0][2], _sort_key(item[0][3]))
+        groups.items(),
+        key=lambda item: (_sort_key(item[0][0]), _sort_key(item[0][1]), item[0][2], _sort_key(item[0][3])),
     ):
         parent_section, child_sections = LAYER_SCOPE_CONFIG[scope]
         parent_rows = [row for row in vals if row.get("section") == parent_section]
@@ -754,7 +832,7 @@ def summarize_derived(rows: list[dict[str, Any]], keys: list[str]) -> list[dict[
         if isinstance(value, (int, float)) and key not in {"step", "rank", "layer_idx"}
     )
     for group_key, vals in sorted(groups.items(), key=lambda item: tuple(_sort_key(v) for v in item[0])):
-        item = {key: value for key, value in zip(keys, group_key, strict=True)}
+        item = dict(zip(keys, group_key, strict=True))
         item["count"] = len(vals)
         for metric in metric_keys:
             nums = [float(row[metric]) for row in vals if row.get(metric) is not None]
@@ -1020,7 +1098,9 @@ def maybe_plot(fig_dir: Path, summaries: dict[str, list[dict[str, Any]]]) -> Non
     _plot_step_phases(plt, fig_dir, summaries.get("step_timing_summary", []))
     _plot_training_moe_composition(plt, fig_dir, summaries.get("training_moe_composition_summary", []))
     _plot_training_breakdown_additive(plt, fig_dir, summaries.get("training_others_breakdown_summary", []))
-    _plot_training_e2e_detailed_composition(plt, fig_dir, summaries.get("training_e2e_detailed_composition_summary", []))
+    _plot_training_e2e_detailed_composition(
+        plt, fig_dir, summaries.get("training_e2e_detailed_composition_summary", [])
+    )
 
     for key, direction, legacy_filename in (
         ("layer_forward_summary", "forward", "layer_forward_cuda_time.png"),
@@ -1130,6 +1210,7 @@ def main() -> None:
 
     moe_rows = read_moe_internal_rows(run_dir)
     moe_rows = filter_rows_to_sampled_steps(moe_rows, step_records)
+    moe_logical_rows = build_moe_logical_rows(step_records, moe_span_rows)
     step_unattributed_rows = derive_step_unattributed(step_records)
 
     summaries = {
@@ -1152,11 +1233,17 @@ def main() -> None:
             moe_span_rows, ["phase", "layer_idx", "direction", "component", "section"]
         ),
         "moe_span_component_summary": summarize_moe_span_rows(moe_span_rows, ["direction", "component"]),
-        "moe_span_phase_component_summary": summarize_moe_span_rows(moe_span_rows, ["phase", "direction", "component"]),
-        "moe_span_by_step_summary": summarize_moe_span_rows(moe_span_rows, ["step", "phase", "direction", "component"]),
-        "training_moe_composition_summary": summarize_training_moe_composition(
-            step_records, moe_rows, moe_span_rows
+        "moe_span_phase_component_summary": summarize_moe_span_rows(
+            moe_span_rows, ["phase", "direction", "component"]
         ),
+        "moe_span_by_step_summary": summarize_moe_span_rows(
+            moe_span_rows, ["step", "phase", "direction", "component"]
+        ),
+        "moe_logical_section_summary": summarize_moe_span_rows(moe_logical_rows, ["backend_path", "logical_section"]),
+        "moe_logical_section_by_step_summary": summarize_moe_span_rows(
+            moe_logical_rows, ["step", "backend_path", "logical_section"]
+        ),
+        "training_moe_composition_summary": summarize_training_moe_composition(step_records, moe_rows, moe_span_rows),
         "training_others_breakdown_summary": summarize_training_others_breakdown(step_records, moe_span_rows),
         "training_e2e_detailed_composition_summary": summarize_training_e2e_detailed_composition(
             step_records, module_forward, module_backward, layer_other_rows, moe_span_rows

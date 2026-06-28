@@ -43,6 +43,7 @@ VERL_MOE_MONITOR_DIR=${VERL_MOE_MONITOR_DIR:-"${VERL_MOE_PROFILE_DIR}/moe_monito
 VERL_MOE_TIMING_DIR=${VERL_MOE_TIMING_DIR:-"${VERL_MOE_PROFILE_DIR}/moe_timing"}
 VERL_MOE_TIMING_NUM_LAYERS=${VERL_MOE_TIMING_NUM_LAYERS:-${NUM_MOE_LAYERS}}
 VEOMNI_MOE_TIMING_SYNC_EVENTS=${VEOMNI_MOE_TIMING_SYNC_EVENTS:-0}
+HIERMOE_DEDUP_ONLY=${HIERMOE_DEDUP_ONLY:-0}
 
 # Light full-timing defaults: warm up steps 1-2, then sample one step every 10.
 # MoE monitor remains every step via --train.moe_load_balance_monitor_interval.
@@ -68,6 +69,30 @@ VEOMNI_TORCH_PROFILE_WITH_MODULES=${VEOMNI_TORCH_PROFILE_WITH_MODULES:-false}
 VEOMNI_TORCH_PROFILE_ACTIVITIES=${VEOMNI_TORCH_PROFILE_ACTIVITIES:-cpu,npu}
 VEOMNI_MOE_VALIDATOR_ENABLE=${VEOMNI_MOE_VALIDATOR_ENABLE:-0}
 VEOMNI_MOE_VALIDATOR_DIR=${VEOMNI_MOE_VALIDATOR_DIR:-"${VERL_MOE_PROFILE_DIR}/moe_validator"}
+
+HIERMOE_ARGS=()
+HIERMOE_ENABLE=${HIERMOE_ENABLE:-}
+HIERMOE_TOKEN_DEDUP=${HIERMOE_TOKEN_DEDUP:-true}
+HIERMOE_EXPERT_SWAP=${HIERMOE_EXPERT_SWAP:-true}
+HIERMOE_EXPERT_SWAP_INTERVAL=${HIERMOE_EXPERT_SWAP_INTERVAL:-1}
+HIERMOE_EXPERT_SWAP_MAX_PAIRS_PER_LAYER=${HIERMOE_EXPERT_SWAP_MAX_PAIRS_PER_LAYER:-1}
+if [[ "${HIERMOE_DEDUP_ONLY}" == "1" || "${HIERMOE_DEDUP_ONLY}" == "true" ]]; then
+    HIERMOE_ARGS+=(
+        --train.hiermoe.enable true
+        --train.hiermoe.token_dedup true
+        --train.hiermoe.expert_swap false
+        --train.hiermoe.use_from_step 0
+    )
+elif [[ -n "${HIERMOE_ENABLE}" ]]; then
+    HIERMOE_ARGS+=(
+        --train.hiermoe.enable "${HIERMOE_ENABLE}"
+        --train.hiermoe.token_dedup "${HIERMOE_TOKEN_DEDUP}"
+        --train.hiermoe.expert_swap "${HIERMOE_EXPERT_SWAP}"
+        --train.hiermoe.expert_swap_interval "${HIERMOE_EXPERT_SWAP_INTERVAL}"
+        --train.hiermoe.expert_swap_max_pairs_per_layer "${HIERMOE_EXPERT_SWAP_MAX_PAIRS_PER_LAYER}"
+        --train.hiermoe.use_from_step 0
+    )
+fi
 
 mkdir -p "${RUN_ROOT}" "${VERL_MOE_MONITOR_DIR}" "${VERL_MOE_TIMING_DIR}" "${VEOMNI_FULL_PROFILE_DIR}"
 if [[ "${VEOMNI_TORCH_PROFILE_ENABLE}" == "1" || "${VEOMNI_TORCH_PROFILE_ENABLE}" == "true" ]]; then
@@ -106,6 +131,12 @@ VEOMNI_FULL_PROFILE_RANKS=${VEOMNI_FULL_PROFILE_RANKS}
 VEOMNI_TORCH_PROFILE_ENABLE=${VEOMNI_TORCH_PROFILE_ENABLE}
 VEOMNI_MOE_VALIDATOR_ENABLE=${VEOMNI_MOE_VALIDATOR_ENABLE}
 VEOMNI_MOE_TIMING_SYNC_EVENTS=${VEOMNI_MOE_TIMING_SYNC_EVENTS}
+HIERMOE_DEDUP_ONLY=${HIERMOE_DEDUP_ONLY}
+HIERMOE_ENABLE=${HIERMOE_ENABLE}
+HIERMOE_TOKEN_DEDUP=${HIERMOE_TOKEN_DEDUP}
+HIERMOE_EXPERT_SWAP=${HIERMOE_EXPERT_SWAP}
+HIERMOE_EXPERT_SWAP_INTERVAL=${HIERMOE_EXPERT_SWAP_INTERVAL}
+HIERMOE_EXPERT_SWAP_MAX_PAIRS_PER_LAYER=${HIERMOE_EXPERT_SWAP_MAX_PAIRS_PER_LAYER}
 EOF
 
 export NPROC_PER_NODE
@@ -128,6 +159,10 @@ echo "Full timing dir: ${VEOMNI_FULL_PROFILE_DIR} (enabled=${VEOMNI_FULL_PROFILE
 echo "Torch profiler dir: ${VEOMNI_TORCH_PROFILE_DIR} (enabled=${VEOMNI_TORCH_PROFILE_ENABLE})"
 echo "MoE monitor interval: ${MOE_MONITOR_INTERVAL}"
 echo "MoE timing sync events: ${VEOMNI_MOE_TIMING_SYNC_EVENTS}"
+echo "HierMoE dedup-only: ${HIERMOE_DEDUP_ONLY}"
+echo "HierMoE enable override: ${HIERMOE_ENABLE:-<yaml default>}"
+echo "HierMoE expert swap interval: ${HIERMOE_EXPERT_SWAP_INTERVAL}"
+echo "HierMoE expert swap max pairs per layer: ${HIERMOE_EXPERT_SWAP_MAX_PAIRS_PER_LAYER}"
 echo "torchrun: nnodes=${NNODES} node_rank=${NODE_RANK} nproc_per_node=${NPROC_PER_NODE} master=${MASTER_ADDR}:${MASTER_PORT}"
 
 torchrun \
@@ -176,4 +211,5 @@ torchrun \
     --train.checkpoint.hf_save_steps 0 \
     --train.checkpoint.hf_save_epochs 0 \
     --train.checkpoint.save_hf_weights false \
+    "${HIERMOE_ARGS[@]}" \
     "$@"

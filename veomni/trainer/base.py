@@ -545,7 +545,6 @@ class BaseTrainer(Stateful, ABC):
         self.evaluate_callback.on_step_begin(self.state, micro_batches=micro_batches)
 
     def on_step_end(self, loss=None, loss_dict=None, grad_norm=None):
-        maybe_run_hiermoe_expert_swap(self.state.global_step)
         maybe_log_hiermoe_metrics(self.state.global_step)
         self.environ_meter_callback.on_step_end(self.state, loss=loss, loss_dict=loss_dict, grad_norm=grad_norm)
         self.tqdm_callback.on_step_end(self.state, loss=loss, loss_dict=loss_dict, grad_norm=grad_norm)
@@ -555,6 +554,12 @@ class BaseTrainer(Stateful, ABC):
         self.hf_ckpt_callback.on_step_end(self.state, loss=loss, loss_dict=loss_dict, grad_norm=grad_norm)
         self.evaluate_callback.on_step_end(self.state, loss=loss, loss_dict=loss_dict, grad_norm=grad_norm)
         self.moe_monitor_callback.on_step_end(self.state, loss=loss, loss_dict=loss_dict, grad_norm=grad_norm)
+
+    def run_hiermoe_expert_swap(self) -> None:
+        with self._full_profile_range("hiermoe_expert_swap"):
+            hiermoe_config = self.args.train.hiermoe
+            if hiermoe_config.enable and hiermoe_config.expert_swap:
+                maybe_run_hiermoe_expert_swap(self.state.global_step)
 
     def preforward(self, micro_batch: List[Dict[str, Any]]) -> Dict[str, Any]:
         """Preprocess micro batches before forward pass.
@@ -688,6 +693,7 @@ class BaseTrainer(Stateful, ABC):
         with self._full_profile_range("zero_grad"):
             self.optimizer.zero_grad()
 
+        self.run_hiermoe_expert_swap()
         self.full_timing_profiler.end_step(metadata={"loss": float(total_loss), "grad_norm": _scalar_float(grad_norm)})
         self.on_step_end(loss=total_loss, loss_dict=total_loss_dict, grad_norm=grad_norm)
 

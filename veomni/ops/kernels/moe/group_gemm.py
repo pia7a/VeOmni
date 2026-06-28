@@ -129,7 +129,7 @@ def flush_moe_timing_payload(current_step: int, num_layers: int | None = None) -
                 "num_layers_config": int(num_layers or _moe_timing_num_layers()),
                 "num_records": 0,
                 **span_payload,
-            "note": "Accelerator-event span timings cover trainer-side EP MoE forward/backward components.",
+                "note": "Accelerator-event span timings cover trainer-side EP MoE forward/backward components.",
             }
         return {}
 
@@ -668,6 +668,8 @@ def group_gemm_fused_moe_forward(
                 raise ValueError("EP requires split fc1 weights (fc1_1_weight and fc1_2_weight).")
         if hiermoe_active():
             state = get_hiermoe_state()
+            record_metrics = state is not None and state.current_step % state.log_interval == 0
+            record_wall_metrics = record_metrics and state.debug_validate
             baseline_original_all_to_all_ms = None
             if state is not None and state.debug_validate:
                 baseline_start = time.perf_counter()
@@ -697,7 +699,7 @@ def group_gemm_fused_moe_forward(
                     synchronize_accelerator()
                 baseline_original_all_to_all_ms = (time.perf_counter() - baseline_start) * 1000.0
 
-            dispatch_start = time.perf_counter()
+            dispatch_start = time.perf_counter() if record_wall_metrics else None
             region_start = _moe_timing_event() if timing_record is not None else None
             with moe_timing_context(timing_record, component="all_to_all", section="hiermoe_pre_all_to_all"):
                 permute_tokens, hiermoe_ctx, tokens_per_local_expert = rank_dedup_dispatch(
@@ -708,7 +710,7 @@ def group_gemm_fused_moe_forward(
                     ep_group=get_parallel_state().ep_group,
                     layer_key=layer_key,
                 )
-            dispatch_ms = (time.perf_counter() - dispatch_start) * 1000.0
+            dispatch_ms = (time.perf_counter() - dispatch_start) * 1000.0 if dispatch_start is not None else None
             region_end = _moe_timing_event() if timing_record is not None else None
             record_moe_timing_span(
                 timing_record,
@@ -720,7 +722,7 @@ def group_gemm_fused_moe_forward(
             )
 
             cumsum = torch.cumsum(tokens_per_local_expert, dim=0).to(permute_tokens.device)
-            expert_start = time.perf_counter()
+            expert_start = time.perf_counter() if record_wall_metrics else None
             if fc1_1_2_weight is not None:
                 with moe_timing_context(timing_record, component="expert_compute", section="hiermoe_expert_compute"):
                     final_permute_tokens = EPMergedFc1GroupGemm.apply(
@@ -738,13 +740,13 @@ def group_gemm_fused_moe_forward(
                         fc1_2_weight,
                         fc2_weight,
                     )
-            expert_ms = (time.perf_counter() - expert_start) * 1000.0
+            expert_ms = (time.perf_counter() - expert_start) * 1000.0 if expert_start is not None else None
 
-            combine_start = time.perf_counter()
+            combine_start = time.perf_counter() if record_wall_metrics else None
             region_start = _moe_timing_event() if timing_record is not None else None
             with moe_timing_context(timing_record, component="all_to_all", section="hiermoe_post_all_to_all"):
                 final_hidden_states = rank_dedup_combine(final_permute_tokens, hiermoe_ctx)
-            combine_ms = (time.perf_counter() - combine_start) * 1000.0
+            combine_ms = (time.perf_counter() - combine_start) * 1000.0 if combine_start is not None else None
             region_end = _moe_timing_event() if timing_record is not None else None
             record_moe_timing_span(
                 timing_record,
@@ -754,21 +756,23 @@ def group_gemm_fused_moe_forward(
                 start_event=region_start,
                 end_event=region_end,
             )
-            metrics = {
-                "enable": True,
-                "selected_dim": hiermoe_ctx.selected_dim,
-                "dedup_ratio_dispatch": hiermoe_ctx.dedup_ratio_dispatch,
-                "dedup_ratio_combine": hiermoe_ctx.dedup_ratio_combine,
-                "a2a_dispatch_ms": dispatch_ms,
-                "a2a_combine_ms": combine_ms,
-                "local_expert_compute_ms": expert_ms,
-                "expert_swap_pair": state.expert_swap_pair if state is not None else "not_implemented",
-                "expert_swap_interval": state.expert_swap_interval if state is not None else 0,
-                "perf_model_source": state.perf_model.source if state is not None else "unknown",
-            }
-            if state is not None and state.debug_validate:
-                metrics["baseline_original_all_to_all_ms"] = float(baseline_original_all_to_all_ms or 0.0)
-            record_hiermoe_metrics(metrics)
+            if record_metrics:
+                metrics = {
+                    "enable": True,
+                    "selected_dim": hiermoe_ctx.selected_dim,
+                    "dedup_ratio_dispatch": hiermoe_ctx.dedup_ratio_dispatch,
+                    "dedup_ratio_combine": hiermoe_ctx.dedup_ratio_combine,
+                    "expert_swap_pair": state.expert_swap_pair,
+                    "expert_swap_interval": state.expert_swap_interval,
+                    "expert_swap_max_pairs_per_layer": state.expert_swap_max_pairs_per_layer,
+                    "perf_model_source": state.perf_model.source,
+                }
+                if record_wall_metrics:
+                    metrics["dispatch_wall_ms"] = float(dispatch_ms or 0.0)
+                    metrics["combine_wall_ms"] = float(combine_ms or 0.0)
+                    metrics["local_expert_compute_wall_ms"] = float(expert_ms or 0.0)
+                    metrics["baseline_original_all_to_all_ms"] = float(baseline_original_all_to_all_ms or 0.0)
+                record_hiermoe_metrics(metrics)
             _finish_moe_timing(timing_record)
             return final_hidden_states
         expert_mask = torch.nn.functional.one_hot(selected_experts, num_classes=num_experts).permute(2, 1, 0)

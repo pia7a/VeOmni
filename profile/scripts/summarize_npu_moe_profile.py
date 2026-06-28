@@ -18,7 +18,29 @@ from pathlib import Path
 from typing import Any, Iterable
 
 
-MOE_COMPONENTS = {"all_to_all", "moe_comm_region", "expert_compute", "moe_total"}
+MOE_COMPONENTS = {"all_to_all", "moe_comm_region", "expert_compute", "moe_total", "hiermoe_internal"}
+LOGICAL_SECTION_COLORS = {
+    "dispatch": "#3498db",
+    "combine": "#22a6b3",
+    "expert_compute": "#e74c3c",
+    "expert_swap": "#8e44ad",
+}
+
+
+def normalize_moe_section(section: Any) -> tuple[str, str] | None:
+    raw = str(section or "")
+    if raw.endswith("_backward"):
+        raw = raw[: -len("_backward")]
+    mapping = {
+        "pre_all_to_all": ("baseline", "dispatch"),
+        "post_all_to_all": ("baseline", "combine"),
+        "expert_compute": ("baseline", "expert_compute"),
+        "hiermoe_pre_all_to_all": ("hiermoe", "dispatch"),
+        "hiermoe_post_all_to_all": ("hiermoe", "combine"),
+        "hiermoe_expert_compute": ("hiermoe", "expert_compute"),
+        "hiermoe_expert_swap": ("hiermoe", "expert_swap"),
+    }
+    return mapping.get(raw)
 
 
 def sort_key(value: Any) -> tuple[int, int | str]:
@@ -38,10 +60,12 @@ def iter_jsonl(files: Iterable[Path]) -> Iterable[dict[str, Any]]:
                     yield json.loads(line)
 
 
-def ensure_row(table: dict[tuple[Any, ...], dict[str, Any]], key: tuple[Any, ...], names: tuple[str, ...]) -> dict[str, Any]:
+def ensure_row(
+    table: dict[tuple[Any, ...], dict[str, Any]], key: tuple[Any, ...], names: tuple[str, ...]
+) -> dict[str, Any]:
     row = table.get(key)
     if row is None:
-        row = {name: value for name, value in zip(names, key, strict=True)}
+        row = dict(zip(names, key, strict=True))
         row.update(
             {
                 "records": 0,
@@ -82,7 +106,7 @@ def add_stat(
 
 def finalize_rows(table: dict[tuple[Any, ...], dict[str, Any]]) -> list[dict[str, Any]]:
     rows = []
-    for key, row in sorted(table.items(), key=lambda item: tuple(sort_key(value) for value in item[0])):
+    for _key, row in sorted(table.items(), key=lambda item: tuple(sort_key(value) for value in item[0])):
         item = dict(row)
         records = max(1.0, float(item.get("records", 0.0) or 0.0))
         calls = max(1.0, float(item.get("calls", 0.0) or 0.0))
@@ -106,6 +130,8 @@ def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
 
 
 def component_color(component: str) -> str:
+    if component in LOGICAL_SECTION_COLORS:
+        return LOGICAL_SECTION_COLORS[component]
     return {
         "all_to_all": "#3498db",
         "moe_comm_region": "#22a6b3",
@@ -122,6 +148,8 @@ def load_profile(run_dir: Path) -> dict[str, Any]:
     step_summary: dict[tuple[Any, ...], dict[str, Any]] = {}
     step_by_rank: dict[tuple[Any, Any, Any], float] = defaultdict(float)
     sampled_pairs: set[tuple[str, str]] = set()
+    logical_section: dict[tuple[Any, ...], dict[str, Any]] = {}
+    logical_section_by_step: dict[tuple[Any, ...], dict[str, Any]] = {}
 
     for row in iter_jsonl(full_dir.glob("step_timing_rank*.jsonl")):
         if row.get("record_type") != "step":
@@ -133,6 +161,23 @@ def load_profile(run_dir: Path) -> dict[str, Any]:
         wall_ms = float(row.get("wall_ms") or 0.0)
         add_stat(step_summary, (section,), ("section",), cuda_ms=cuda_ms, wall_ms=wall_ms)
         step_by_rank[(step, rank, section)] += cuda_ms
+        normalized = normalize_moe_section(section)
+        if normalized is not None:
+            backend_path, logical_name = normalized
+            add_stat(
+                logical_section,
+                (backend_path, logical_name),
+                ("backend_path", "logical_section"),
+                cuda_ms=cuda_ms,
+                calls=1.0,
+            )
+            add_stat(
+                logical_section_by_step,
+                (step, backend_path, logical_name),
+                ("step", "backend_path", "logical_section"),
+                cuda_ms=cuda_ms,
+                calls=1.0,
+            )
         if section == "train_step_total":
             sampled_pairs.add((str(step), str(rank)))
 
@@ -182,6 +227,21 @@ def load_profile(run_dir: Path) -> dict[str, Any]:
                 **kwargs,
             )
             add_stat(layer_component, (layer, component), ("layer_idx", "component"), **kwargs)
+            normalized = normalize_moe_section(section)
+            if normalized is not None:
+                backend_path, logical_name = normalized
+                add_stat(
+                    logical_section,
+                    (backend_path, logical_name),
+                    ("backend_path", "logical_section"),
+                    **kwargs,
+                )
+                add_stat(
+                    logical_section_by_step,
+                    (step, backend_path, logical_name),
+                    ("step", "backend_path", "logical_section"),
+                    **kwargs,
+                )
             rank_step_component[(step, rank, component)] += cuda_ms
             rank_step_phase_component[(step, rank, phase, direction, component)] += cuda_ms
             if not sampled_pairs or (str(step), str(rank)) in sampled_pairs:
@@ -194,10 +254,14 @@ def load_profile(run_dir: Path) -> dict[str, Any]:
         "span_by_step": finalize_rows(span_by_step),
         "span_by_step_phase": finalize_rows(span_by_step_phase),
         "layer_component": finalize_rows(layer_component),
+        "logical_section": finalize_rows(logical_section),
+        "logical_section_by_step": finalize_rows(logical_section_by_step),
         "rank_step_component": rank_step_component,
         "rank_step_phase_component": rank_step_phase_component,
         "sampled_component_totals": sampled_component_totals,
-        "train_step_total_ms": sum(value for (step, rank, section), value in step_by_rank.items() if section == "train_step_total"),
+        "train_step_total_ms": sum(
+            value for (step, rank, section), value in step_by_rank.items() if section == "train_step_total"
+        ),
         "sampled_pairs": sampled_pairs,
     }
 
@@ -215,7 +279,7 @@ def imbalance_rows(rank_values: dict[tuple[Any, ...], float], key_names: tuple[s
             continue
         mean_value = sum(values) / len(values)
         variance = sum((value - mean_value) ** 2 for value in values) / len(values)
-        row = {name: value for name, value in zip(group_names, group_key, strict=True)}
+        row = dict(zip(group_names, group_key, strict=True))
         row.update(
             {
                 "rank_count": len(values),
@@ -291,7 +355,9 @@ def plot_outputs(fig_dir: Path, outputs: dict[str, list[dict[str, Any]]]) -> Non
             ax.barh([0], [value], left=[left], label=label, color=component_color(label))
             pct = value / total * 100.0
             if pct >= 4.0:
-                ax.text(left + value / 2.0, 0, f"{pct:.1f}%", ha="center", va="center", color="white", fontweight="bold")
+                ax.text(
+                    left + value / 2.0, 0, f"{pct:.1f}%", ha="center", va="center", color="white", fontweight="bold"
+                )
             left += value
         ax.set_yticks([0])
         ax.set_yticklabels(["sampled train steps"])
@@ -325,6 +391,36 @@ def plot_outputs(fig_dir: Path, outputs: dict[str, list[dict[str, Any]]]) -> Non
         ax.grid(alpha=0.2)
         fig.tight_layout()
         fig.savefig(fig_dir / "moe_component_by_step.png", dpi=180)
+        plt.close(fig)
+
+    logical_rows = outputs.get("moe_logical_section_by_step_summary", [])
+    logical_values: dict[tuple[Any, str], dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    for row in logical_rows:
+        logical_section = str(row.get("logical_section"))
+        if logical_section not in LOGICAL_SECTION_COLORS:
+            continue
+        key = (row.get("step"), str(row.get("backend_path")))
+        logical_values[key][logical_section] += float(row.get("cuda_ms_sum", 0.0) or 0.0)
+    if logical_values:
+        ordered_keys = sorted(logical_values, key=lambda item: (sort_key(item[0]), sort_key(item[1])))
+        labels = [f"{step}:{backend}" for step, backend in ordered_keys]
+        x = list(range(len(ordered_keys)))
+        fig, ax = plt.subplots(figsize=(max(8, len(labels) * 0.55), 4))
+        bottom = [0.0 for _ in x]
+        for logical_section in ("dispatch", "combine", "expert_compute", "expert_swap"):
+            values = [logical_values[key].get(logical_section, 0.0) for key in ordered_keys]
+            if not any(values):
+                continue
+            ax.bar(x, values, bottom=bottom, label=logical_section, color=component_color(logical_section))
+            bottom = [prev + value for prev, value in zip(bottom, values, strict=True)]
+        ax.set_xticks(x)
+        ax.set_xticklabels(labels, rotation=35, ha="right")
+        ax.set_ylabel("accelerator-event ms sum")
+        ax.set_title("MoE logical section time by step")
+        ax.legend(frameon=False, ncol=4)
+        ax.grid(axis="y", alpha=0.2)
+        fig.tight_layout()
+        fig.savefig(fig_dir / "moe_logical_section_by_step.png", dpi=180)
         plt.close(fig)
 
     imbalance = outputs.get("moe_rank_imbalance_by_step.csv", [])
@@ -361,7 +457,13 @@ def plot_outputs(fig_dir: Path, outputs: dict[str, list[dict[str, Any]]]) -> Non
         x = list(range(len(layers)))
         fig, ax = plt.subplots(figsize=(max(9, len(layers) * 0.28), 4))
         for component in ("all_to_all", "expert_compute"):
-            ax.plot(x, [layer_values[layer].get(component, 0.0) for layer in layers], marker=".", label=component, color=component_color(component))
+            ax.plot(
+                x,
+                [layer_values[layer].get(component, 0.0) for layer in layers],
+                marker=".",
+                label=component,
+                color=component_color(component),
+            )
         ax.set_xticks(x[:: max(1, len(x) // 16)])
         ax.set_xticklabels([str(layers[index]) for index in x[:: max(1, len(x) // 16)]])
         ax.set_xlabel("MoE layer")
@@ -408,6 +510,8 @@ def main() -> None:
         "moe_span_by_step_summary": profile["span_by_step"],
         "moe_span_by_step_phase_summary": profile["span_by_step_phase"],
         "moe_layer_component_summary": profile["layer_component"],
+        "moe_logical_section_summary": profile["logical_section"],
+        "moe_logical_section_by_step_summary": profile["logical_section_by_step"],
         "moe_rank_imbalance_by_step.csv": imbalance_rows(
             profile["rank_step_component"], ("step", "rank", "component")
         ),

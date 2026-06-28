@@ -141,6 +141,7 @@ class TextTrainer:
         self.base.lr_scheduler.step()
         self.base.optimizer.zero_grad()
 
+        self.base.run_hiermoe_expert_swap()
         self.on_step_end(loss=total_loss, loss_dict=total_loss_dict, grad_norm=grad_norm)
 
     def train(self):

@@ -32,23 +32,30 @@ def _aggregate_hiermoe_metrics(records: list[dict[str, Any]]) -> dict[str, float
     latest: dict[str, Any] = {}
 
     for record in records:
-        for key in ("a2a_dispatch_ms", "a2a_combine_ms", "local_expert_compute_ms"):
+        for key in ("dispatch_wall_ms", "combine_wall_ms", "local_expert_compute_wall_ms"):
             totals[key] += float(record.get(key, 0.0))
         if "baseline_original_all_to_all_ms" in record:
             totals["baseline_original_all_to_all_ms"] += float(record["baseline_original_all_to_all_ms"])
         for key in ("dedup_ratio_dispatch", "dedup_ratio_combine", "selected_dim"):
             if key in record:
                 averages[key].append(float(record[key]))
-        for key in ("enable", "expert_swap_pair", "expert_swap_interval", "perf_model_source"):
+        for key in (
+            "enable",
+            "expert_swap_pair",
+            "expert_swap_interval",
+            "expert_swap_max_pairs_per_layer",
+            "perf_model_source",
+        ):
             if key in record:
                 latest[key] = record[key]
 
     payload: dict[str, float | int | str] = {
         "hiermoe/enable": int(bool(latest.get("enable", True))),
-        "hiermoe/a2a_dispatch_ms": totals["a2a_dispatch_ms"],
-        "hiermoe/a2a_combine_ms": totals["a2a_combine_ms"],
-        "hiermoe/local_expert_compute_ms": totals["local_expert_compute_ms"],
+        "hiermoe/dispatch_wall_ms": totals["dispatch_wall_ms"],
+        "hiermoe/combine_wall_ms": totals["combine_wall_ms"],
+        "hiermoe/local_expert_compute_wall_ms": totals["local_expert_compute_wall_ms"],
         "hiermoe/expert_swap_interval": int(latest.get("expert_swap_interval", 0)),
+        "hiermoe/expert_swap_max_pairs_per_layer": int(latest.get("expert_swap_max_pairs_per_layer", 1)),
         "hiermoe/expert_swap_pair": str(latest.get("expert_swap_pair", "not_implemented")),
         "hiermoe/perf_model_source": str(latest.get("perf_model_source", "unknown")),
     }

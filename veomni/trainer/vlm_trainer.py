@@ -323,7 +323,10 @@ class VLMTrainer:
         with self.base._full_profile_range("zero_grad"):
             self.base.optimizer.zero_grad()
 
-        self.base.full_timing_profiler.end_step(metadata={"loss": float(total_loss), "grad_norm": _scalar_float(grad_norm)})
+        self.base.run_hiermoe_expert_swap()
+        self.base.full_timing_profiler.end_step(
+            metadata={"loss": float(total_loss), "grad_norm": _scalar_float(grad_norm)}
+        )
         self.on_step_end(loss=total_loss, loss_dict=total_loss_dict, grad_norm=grad_norm)
 
     def train(self):

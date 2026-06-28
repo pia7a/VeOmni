@@ -453,6 +453,10 @@ class HierMoEConfig:
         default=1,
         metadata={"help": "Number of training steps between expert swap decisions."},
     )
+    expert_swap_max_pairs_per_layer: int = field(
+        default=1,
+        metadata={"help": "Maximum disjoint expert pairs to swap per MoE layer at one swap boundary."},
+    )
     use_from_step: int = field(
         default=0,
         metadata={"help": "Must be 0. HierMoE starts from formal training step 0 when enabled."},
@@ -489,6 +493,8 @@ class HierMoEConfig:
     def __post_init__(self):
         if self.expert_swap_interval < 1:
             raise ValueError("train.hiermoe.expert_swap_interval must be >= 1.")
+        if self.expert_swap_max_pairs_per_layer < 1:
+            raise ValueError("train.hiermoe.expert_swap_max_pairs_per_layer must be >= 1.")
         if self.use_from_step != 0:
             raise ValueError("train.hiermoe.use_from_step must be 0 for step-0 HierMoE activation.")
         if self.smooth_max_gamma <= 0:

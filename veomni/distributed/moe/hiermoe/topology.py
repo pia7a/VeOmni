@@ -30,7 +30,11 @@ class Hierarchy:
         return max(1, len(self.group_sizes))
 
 
-def infer_hierarchy(ep_size: int, topology: str = "auto", hierarchy_group_sizes: Sequence[int] | None = None) -> Hierarchy:
+def infer_hierarchy(
+    ep_size: int,
+    topology: str = "auto",
+    hierarchy_group_sizes: Sequence[int] | None = None,
+) -> Hierarchy:
     if ep_size < 1:
         raise ValueError(f"ep_size must be positive, got {ep_size}.")
 
@@ -55,5 +59,9 @@ def infer_hierarchy(ep_size: int, topology: str = "auto", hierarchy_group_sizes:
     intra_size = min(local_world_size, ep_size)
     if ep_size % intra_size != 0:
         return Hierarchy(ep_size=ep_size, group_sizes=(ep_size,), source="auto-flat")
+
+    num_nodes = ep_size // intra_size
+    if num_nodes >= 8 and ep_size % (2 * intra_size) == 0:
+        return Hierarchy(ep_size=ep_size, group_sizes=(intra_size, 2 * intra_size, ep_size), source="auto-3d")
 
     return Hierarchy(ep_size=ep_size, group_sizes=(intra_size, ep_size), source="auto-2d")

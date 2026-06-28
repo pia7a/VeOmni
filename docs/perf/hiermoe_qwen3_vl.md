@@ -87,6 +87,55 @@ HierMoE appends:
 --train.hiermoe.expert_swap true
 ```
 
+Expert Swap candidate search is sharded across EP ranks by default when a
+layer has more than 64 experts. Set `VEOMNI_HIERMOE_SWAP_CANDIDATE_SHARDS=1`
+to force the unsharded selector, or set a positive value such as `16`/`32`
+to pin the number of candidate shards. Candidate pool size can be swept with
+`VEOMNI_HIERMOE_SWAP_MAX_CANDIDATES`, `VEOMNI_HIERMOE_SWAP_HOT_CANDIDATES`,
+and `VEOMNI_HIERMOE_SWAP_COLD_CANDIDATES`.
+
+Selector experiments:
+
+- `VEOMNI_HIERMOE_SWAP_FAST_2D=1` enables the exact 2D selector estimator.
+  It reduces rank-local selector compute on the Qwen3-VL EP32 profile, but is
+  still an opt-in tuning knob until it shows consistent end-to-end wins across
+  ranks.
+- `VEOMNI_HIERMOE_SWAP_LOCAL_CANDIDATES=1` builds the hot/cold candidate pool
+  from rank-local counts instead of all-reduced EP counts. It removes one small
+  selector synchronization but can choose less stable swap pairs, so the default
+  remains global candidate counts.
+- `train.hiermoe.expert_swap_max_pairs_per_layer` controls how many disjoint
+  expert pairs a layer may migrate at one swap boundary. The default is `1`,
+  which preserves the original single-pair behavior. Larger values reuse the
+  same grouped P2P exchange path and batch selected parameter and optimizer
+  state slots by peer.
+- `train.hiermoe.expert_swap_interval` controls the step interval between
+  Expert Swap boundaries. The default is `1`, preserving the paper-style
+  every-step behavior. The NPU launcher also exposes this as
+  `HIERMOE_EXPERT_SWAP_INTERVAL`.
+
+Pair-count sweep:
+
+```bash
+export HIERMOE_SWAP_PAIR_COUNTS="1 2 4 16 32"
+export MAX_STEPS=6
+export MICRO_BATCH_SIZE=4
+export GLOBAL_BATCH_SIZE=128
+export EP_SIZE=32
+export MOE_IMPL=fused_npu
+export HIERMOE_EXPERT_SWAP_INTERVAL=1
+bash scripts/profile/sweep_hiermoe_expert_swap_pairs_4node_npu.sh
+```
+
+After generating the standard profile tables for every run, plot overhead and
+communication load balance with:
+
+```bash
+python profile/scripts/plot_hiermoe_expert_swap_pair_sweep.py \
+  --baseline-run <baseline_run_name> \
+  --runs <pairs1_run> <pairs2_run> <pairs4_run> <pairs16_run> <pairs32_run>
+```
+
 ## Current 4-node NPU smoke results
 
 These runs use the same hyperparameters as the successful 100-step profile run,
@@ -119,15 +168,23 @@ surrounding distributed training work. Continue using the same profile breakdown
 when evaluating further topology/performance-model or payload-construction
 changes.
 
+With the conservative default performance model, HierMoE caps automatic
+dimension selection at 2D even when `topology=auto` infers a deeper hierarchy
+such as `(8, 16, 64)`. Use `train.hiermoe.perf_model_path` after fitting
+alpha/beta if a 3D hierarchy should be selected for 64-card runs.
+
 ## Metrics
 
 Collect at least these fields from the training logs or wandb:
 
 - `tokens_per_second(M)`
 - step time from the existing environment meter
-- `hiermoe/a2a_dispatch_ms`
-- `hiermoe/a2a_combine_ms`
-- `hiermoe/local_expert_compute_ms`
+- Event-based comparison fields from `moe_logical_section_summary.csv` and
+  `moe_logical_section_by_step_summary.csv`: `backend_path`,
+  `logical_section`, `cuda_ms_sum`, `cuda_ms_avg_per_call`, `calls`,
+  `tokens`, `token_expert_assignments`.
+- Debug wall-clock fields in training logs: `hiermoe/dispatch_wall_ms`,
+  `hiermoe/combine_wall_ms`, `hiermoe/local_expert_compute_wall_ms`.
 - `hiermoe/dedup_ratio_dispatch`
 - `hiermoe/dedup_ratio_combine`
 - `hiermoe/selected_dim`
