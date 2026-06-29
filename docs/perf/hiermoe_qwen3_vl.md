@@ -173,6 +173,67 @@ dimension selection at 2D even when `topology=auto` infers a deeper hierarchy
 such as `(8, 16, 64)`. Use `train.hiermoe.perf_model_path` after fitting
 alpha/beta if a 3D hierarchy should be selected for 64-card runs.
 
+## Startup alpha/beta fitting
+
+`profile/scripts/bench_hiermoe_perf_model.py` runs before the training
+`torchrun` and fits `time_ms = alpha + bytes * beta` for the current rank
+layout. It measures global A2A plus the staged HierD groups used by the active
+hierarchy, writes a JSON readable by `train.hiermoe.perf_model_path`, and
+broadcasts that JSON so every node-local container can read it before step 0.
+The benchmark is a separate launch and is not counted in training speedup.
+
+The NPU profile launcher exposes the common controls:
+
+```bash
+HIERMOE_FIT_PERF_MODEL_ON_STARTUP=1
+HIERMOE_PERF_MODEL_MESSAGE_BYTES_CSV=67108864,134217728,268435456,536870912
+HIERMOE_PERF_MODEL_WARMUP=2
+HIERMOE_PERF_MODEL_ITERS=5
+HIERMOE_PERF_MODEL_MEASURE_LAST_N=3
+HIERMOE_PERF_MODEL_MASTER_PORT=$((MASTER_PORT + 37))
+```
+
+Use `HIERMOE_HIERARCHY_GROUP_SIZES=8,64` when the fitted benchmark and the
+training run should both stay on the current 2D hierarchy. This is useful on
+64-card runs while the 3D microbenchmark path is being validated. The launcher
+passes the same value to `--hierarchy-group-sizes-csv` for fitting and to
+`--train.hiermoe.hierarchy_group_sizes` for training.
+
+For the 64-card all8 short test, keep the existing successful Qwen3-VL
+hyperparameters and add:
+
+```bash
+export NNODES=8
+export NPROC_PER_NODE=8
+export MAX_STEPS=6
+export MICRO_BATCH_SIZE=4
+export GLOBAL_BATCH_SIZE=256
+export DP_REPLICATE_SIZE=1
+export DP_SHARD_SIZE=64
+export EP_SIZE=64
+export MOE_IMPL=fused_npu
+export HIERMOE_ENABLE=true
+export HIERMOE_TOKEN_DEDUP=true
+export HIERMOE_EXPERT_SWAP=true
+export HIERMOE_EXPERT_SWAP_MAX_PAIRS_PER_LAYER=4
+export HIERMOE_HIERARCHY_GROUP_SIZES=8,64
+export HIERMOE_FIT_PERF_MODEL_ON_STARTUP=1
+```
+
+The launcher then appends `--train.hiermoe.perf_model_path` automatically. To
+reuse a previous calibration without rerunning the benchmark, set
+`HIERMOE_PERF_MODEL_PATH=/path/to/hiermoe_perf_model.json` and leave
+`HIERMOE_FIT_PERF_MODEL_ON_STARTUP=0`.
+
+Recorded validation run:
+
+- `qwen3vl_hiermoe_fitperf2d_ep64_mb4_gbs256_6step_all8_20260629_204044`
+- Startup fit message sizes: 64/128/256/512 MB, hierarchy `[8,64]`
+- Sampled step 3-6 train step total: 121.882 s, 1.438x vs current 64-card baseline
+- Sampled MoE all-to-all: 75.186 s, 1.931x vs current 64-card baseline
+- Expert Swap: 1.257 s total across 4 profiled steps, 314 ms/profiled step
+- Loss over 6 steps: 1.43 -> 0.86
+
 ## Metrics
 
 Collect at least these fields from the training logs or wandb:
