@@ -1163,9 +1163,7 @@ def _build_stage3_3d_payload(
         )
 
     stage2_offsets = _split_offsets(stage2_unique_recv_splits, device)
-    stage2_unique_ordinal, local_code = _unpack_nonnegative_pair(
-        stage2_meta[:, 0], intra_size * num_local_experts
-    )
+    stage2_unique_ordinal, local_code = _unpack_nonnegative_pair(stage2_meta[:, 0], intra_size * num_local_experts)
     stage2_unique_indices = stage2_offsets.index_select(0, source_node_ranks) + stage2_unique_ordinal
     target_local_ranks, local_experts = _unpack_nonnegative_pair(local_code, num_local_experts)
 
@@ -1645,12 +1643,21 @@ def rank_dedup_dispatch(
                 f"train.hiermoe.expert_swap=true received unregistered MoE layer_key={layer_key!r}. "
                 "Expert Swap cannot safely map logical experts to physical placement for this layer."
             )
-        state.expert_swap_manager.record_routing(
-            layer_key=layer_key,
-            selected_experts=selected_experts,
-            hidden_size=hidden_states.shape[-1],
-            bytes_per_element=hidden_states.element_size(),
-        )
+        if state.expert_swap_mode == "layer" and state.layer_swap_forward_enabled:
+            state.expert_swap_pair = state.expert_swap_manager.maybe_swap_layer_on_routing(
+                layer_key=layer_key,
+                selected_experts=selected_experts,
+                hidden_size=hidden_states.shape[-1],
+                bytes_per_element=hidden_states.element_size(),
+                step=state.current_step,
+            )
+        else:
+            state.expert_swap_manager.record_routing(
+                layer_key=layer_key,
+                selected_experts=selected_experts,
+                hidden_size=hidden_states.shape[-1],
+                bytes_per_element=hidden_states.element_size(),
+            )
         physical_experts = state.expert_swap_manager.map_logical_to_physical(layer_key, selected_experts)
     selected_dim = _select_dimension(
         selected_experts=physical_experts,

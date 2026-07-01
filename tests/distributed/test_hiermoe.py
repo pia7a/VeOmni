@@ -20,13 +20,13 @@ import torch.distributed as dist
 
 from tests.tools.launch_utils import torchrun
 from veomni.arguments import HierMoEConfig, TrainingArguments, VeOmniArguments, parse_args
+from veomni.distributed.moe.hiermoe import all_to_all as hiermoe_all_to_all
 from veomni.distributed.moe.hiermoe import (
     assert_hiermoe_trainable_only_checkpoint_safe,
     hiermoe_has_non_identity_placement,
     hiermoe_state_dict,
     load_hiermoe_state_dict,
 )
-from veomni.distributed.moe.hiermoe import all_to_all as hiermoe_all_to_all
 from veomni.distributed.moe.hiermoe import expert_swap as expert_swap_module
 from veomni.distributed.moe.hiermoe import state as hiermoe_state_module
 from veomni.distributed.moe.hiermoe.all_to_all import rank_dedup_combine, rank_dedup_dispatch
@@ -40,6 +40,7 @@ def test_hiermoe_config_defaults_and_cli_override(tmp_path, monkeypatch):
     assert TrainingArguments().hiermoe.enable is False
     assert TrainingArguments().hiermoe.expert_swap is True
     assert TrainingArguments().hiermoe.expert_swap_max_pairs_per_layer == 1
+    assert TrainingArguments().hiermoe.expert_swap_mode == "step"
 
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
@@ -74,12 +75,15 @@ data:
             "false",
             "--train.hiermoe.expert_swap_max_pairs_per_layer",
             "2",
+            "--train.hiermoe.expert_swap_mode",
+            "layer",
         ],
     )
     args = parse_args(VeOmniArguments)
     assert args.train.hiermoe.enable is True
     assert args.train.hiermoe.expert_swap is False
     assert args.train.hiermoe.expert_swap_max_pairs_per_layer == 2
+    assert args.train.hiermoe.expert_swap_mode == "layer"
 
 
 def _eager_linear_moe(hidden_states, selected_experts, routing_weights, expert_weight):
@@ -312,6 +316,7 @@ def test_default_perf_model_caps_auto_hierarchy_to_2d(monkeypatch):
             expert_swap=False,
             expert_swap_interval=1,
             expert_swap_max_pairs_per_layer=1,
+            expert_swap_mode="step",
             debug_validate=False,
             current_step=0,
             log_interval=1,
@@ -899,6 +904,8 @@ def _expert_swap_worker():
         opt_state = optimizer.state[param]
         opt_state["exp_avg"].copy_(param.detach() + 1000)
         opt_state["exp_avg_sq"].copy_(param.detach() + 2000)
+    module.gate_up_proj.grad = module.gate_up_proj.detach().clone() + 3000
+    module.down_proj.grad = module.down_proj.detach().clone() + 4000
 
     hidden = torch.randn(4, hidden_size, dtype=torch.double)
     selected_experts = torch.tensor([[0, 3], [3, 0], [1, 2], [2, 1]], dtype=torch.long)
@@ -955,6 +962,14 @@ def _expert_swap_worker():
         optimizer.state[module.down_proj]["exp_avg_sq"][:, 0, 0],
         torch.tensor([value + 2000 for value in expected_down_values]),
     )
+    torch.testing.assert_close(
+        module.gate_up_proj.grad[:, 0, 0],
+        torch.tensor([value + 3000 for value in expected_gate_values]),
+    )
+    torch.testing.assert_close(
+        module.down_proj.grad[:, 0, 0],
+        torch.tensor([value + 4000 for value in expected_down_values]),
+    )
 
     after_tokens, after_ctx, after_counts = rank_dedup_dispatch(
         hidden,
@@ -994,6 +1009,97 @@ def _expert_swap_worker():
 
 def test_expert_swap_preserves_semantics_and_optimizer_state():
     torchrun(_expert_swap_worker, world_size=2, backend="gloo")
+
+
+def _expert_swap_layer_immediate_worker():
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    configure_hiermoe(
+        HierMoEConfig(
+            enable=True,
+            token_dedup=True,
+            expert_swap=True,
+            expert_swap_interval=1,
+            expert_swap_mode="layer",
+            hierarchy_group_sizes=[2, world_size],
+        ),
+        dist.group.WORLD,
+        ep_fsdp_size=1,
+    )
+    state = get_hiermoe_state()
+    assert state is not None and state.expert_swap_manager is not None
+    hiermoe_state_module.set_hiermoe_step(0)
+
+    num_experts = 4
+    hidden_size = 3
+    local_experts = num_experts // world_size
+    local_start = rank * local_experts
+    module = _FakeExperts(num_experts, local_start, local_experts, hidden_size)
+    manager = state.expert_swap_manager
+    manager.register_layer("layers.0.mlp.experts", module)
+    manager._select_layer_pair_list = lambda _layer: [(0, 3)]
+    original_batch_isend_irecv = dist.batch_isend_irecv
+    p2p_call_count = 0
+
+    def _count_batch_isend_irecv(ops):
+        nonlocal p2p_call_count
+        p2p_call_count += 1
+        return original_batch_isend_irecv(ops)
+
+    hidden = torch.randn(4, hidden_size, dtype=torch.double)
+    selected_experts = torch.tensor([[0, 3], [3, 0], [1, 2], [2, 1]], dtype=torch.long)
+    routing_weights = torch.full((4, 2), 0.5, dtype=torch.double)
+    full_weight = torch.stack(
+        [
+            torch.full((hidden_size, hidden_size), float(expert + 1), dtype=torch.double)
+            for expert in range(num_experts)
+        ]
+    )
+
+    hiermoe_state_module.set_hiermoe_layer_swap_forward_enabled(False)
+    rank_dedup_dispatch(
+        hidden,
+        selected_experts,
+        routing_weights,
+        num_experts,
+        dist.group.WORLD,
+        layer_key="layers.0.mlp.experts",
+    )
+    layer = manager.layers["layers.0.mlp.experts"]
+    assert layer.logical_to_physical.tolist() == [0, 1, 2, 3]
+
+    hiermoe_state_module.set_hiermoe_layer_swap_forward_enabled(True)
+    dist.batch_isend_irecv = _count_batch_isend_irecv
+    try:
+        permuted_tokens, ctx, tokens_per_local_expert = rank_dedup_dispatch(
+            hidden,
+            selected_experts,
+            routing_weights,
+            num_experts,
+            dist.group.WORLD,
+            layer_key="layers.0.mlp.experts",
+        )
+    finally:
+        dist.batch_isend_irecv = original_batch_isend_irecv
+        hiermoe_state_module.set_hiermoe_layer_swap_forward_enabled(False)
+
+    assert layer.logical_to_physical.tolist() == [3, 1, 2, 0]
+    assert state.expert_swap_pair == "layers.0.mlp.experts:0<->3"
+    gathered_counts = [None for _ in range(world_size)]
+    dist.all_gather_object(gathered_counts, p2p_call_count)
+    assert gathered_counts == [0, 0, 0, 0]
+    expert_outputs = _apply_local_linear_experts(
+        permuted_tokens,
+        tokens_per_local_expert,
+        module.gate_up_proj.detach().to(torch.double),
+    )
+    output = rank_dedup_combine(expert_outputs, ctx)
+    baseline_output = _eager_linear_moe(hidden, selected_experts, routing_weights, full_weight)
+    torch.testing.assert_close(output, baseline_output)
+
+
+def test_expert_swap_layer_mode_swaps_current_routing_before_dispatch():
+    torchrun(_expert_swap_layer_immediate_worker, world_size=4, backend="gloo")
 
 
 def _expert_swap_p2p_worker():

@@ -61,6 +61,7 @@ from ..distributed.moe.hiermoe import (
     configure_hiermoe,
     maybe_log_hiermoe_metrics,
     maybe_run_hiermoe_expert_swap,
+    set_hiermoe_layer_swap_forward_enabled,
     set_hiermoe_step,
 )
 from ..distributed.offloading import build_activation_offloading_context
@@ -556,8 +557,10 @@ class BaseTrainer(Stateful, ABC):
         self.moe_monitor_callback.on_step_end(self.state, loss=loss, loss_dict=loss_dict, grad_norm=grad_norm)
 
     def run_hiermoe_expert_swap(self) -> None:
+        hiermoe_config = self.args.train.hiermoe
+        if hiermoe_config.expert_swap_mode != "step":
+            return
         with self._full_profile_range("hiermoe_expert_swap"):
-            hiermoe_config = self.args.train.hiermoe
             if hiermoe_config.enable and hiermoe_config.expert_swap:
                 maybe_run_hiermoe_expert_swap(self.state.global_step)
 
@@ -601,7 +604,11 @@ class BaseTrainer(Stateful, ABC):
 
         with self._full_profile_range("forward"):
             with self.model_fwd_context, set_batch_invariant_mode(self.args.train.enable_batch_invariant_mode):
-                outputs: ModelOutput = self.model(**micro_batch, use_cache=False)
+                set_hiermoe_layer_swap_forward_enabled(True)
+                try:
+                    outputs: ModelOutput = self.model(**micro_batch, use_cache=False)
+                finally:
+                    set_hiermoe_layer_swap_forward_enabled(False)
 
         loss: torch.Tensor
         loss_dict: Dict[str, torch.Tensor]

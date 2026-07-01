@@ -24,6 +24,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
+
 try:
     from torch.distributed._tensor import DTensor
 except ImportError:  # pragma: no cover - older torch fallback
@@ -35,6 +36,7 @@ from .topology import Hierarchy
 
 
 logger = logging.get_logger(__name__)
+
 
 def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
     raw = os.environ.get(name)
@@ -363,6 +365,101 @@ def _exchange_or_swap_grouped_slot_entries(
 
 
 @torch.no_grad()
+def _exchange_or_swap_grouped_slot_entries_collective(
+    grouped_entries: dict[tuple[int, int], list[_SwapTensorEntry]],
+    ep_rank: int,
+    ep_size: int,
+    ep_group: dist.ProcessGroup | None,
+) -> None:
+    remote_buckets: dict[tuple[torch.device, torch.dtype], dict[int, list[_SwapBucketItem]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    active_bucket_keys: set[tuple[torch.device, torch.dtype]] = set()
+
+    for (lhs_rank, rhs_rank), entry_list in sorted(grouped_entries.items()):
+        if lhs_rank == rhs_rank:
+            if ep_rank == lhs_rank:
+                for entry in entry_list:
+                    _swap_local_slot(entry.tensor, entry.lhs_slot, entry.rhs_slot)
+            continue
+
+        for entry in entry_list:
+            local_tensor = _local_tensor_view(entry.tensor)
+            active_bucket_keys.add((local_tensor.device, local_tensor.dtype))
+
+        if ep_group is None or ep_size <= 1 or ep_rank not in (lhs_rank, rhs_rank):
+            continue
+
+        peer_rank = rhs_rank if ep_rank == lhs_rank else lhs_rank
+        for entry in entry_list:
+            local_slot = entry.lhs_slot if ep_rank == lhs_rank else entry.rhs_slot
+            local_tensor = _local_tensor_view(entry.tensor)
+            slot_view = local_tensor.detach()[local_slot]
+            send_view = slot_view.contiguous().view(-1)
+            numel = int(send_view.numel())
+            nbytes = numel * int(send_view.element_size())
+            remote_buckets[(send_view.device, send_view.dtype)][peer_rank].append(
+                (local_tensor, int(local_slot), send_view, numel, nbytes)
+            )
+
+    if ep_group is None or ep_size <= 1:
+        return
+
+    def _bucket_sort_key(key: tuple[torch.device, torch.dtype]) -> tuple[str, int, str]:
+        device, dtype = key
+        return (device.type, -1 if device.index is None else int(device.index), str(dtype))
+
+    for device, dtype in sorted(active_bucket_keys, key=_bucket_sort_key):
+        peer_buckets = remote_buckets.get((device, dtype), {})
+        send_split_tensor = torch.zeros((ep_size,), dtype=torch.long, device=device)
+        for peer_rank, bucket in peer_buckets.items():
+            send_split_tensor[int(peer_rank)] = sum(item[3] for item in bucket)
+
+        recv_split_tensor = torch.empty_like(send_split_tensor)
+        dist.all_to_all_single(recv_split_tensor, send_split_tensor, group=ep_group)
+        input_splits = [int(value) for value in send_split_tensor.detach().cpu().tolist()]
+        output_splits = [int(value) for value in recv_split_tensor.detach().cpu().tolist()]
+
+        send_buffer = torch.empty((sum(input_splits),), dtype=dtype, device=device)
+        offset = 0
+        for peer_rank in range(ep_size):
+            bucket = peer_buckets.get(peer_rank, ())
+            if not bucket:
+                continue
+            packed = _pack_swap_chunk(bucket)
+            send_buffer[offset : offset + packed.numel()].copy_(packed)
+            offset += packed.numel()
+
+        recv_buffer = torch.empty((sum(output_splits),), dtype=dtype, device=device)
+        dist.all_to_all_single(
+            recv_buffer,
+            send_buffer,
+            output_split_sizes=output_splits,
+            input_split_sizes=input_splits,
+            group=ep_group,
+        )
+
+        offset = 0
+        for peer_rank, split_size in enumerate(output_splits):
+            if split_size <= 0:
+                continue
+            bucket = peer_buckets.get(peer_rank)
+            if not bucket:
+                raise RuntimeError(
+                    f"Expert Swap collective exchange received {split_size} values from rank {peer_rank} "
+                    "without a matching local swap plan."
+                )
+            expected = sum(item[3] for item in bucket)
+            if split_size != expected:
+                raise RuntimeError(
+                    f"Expert Swap collective exchange split mismatch from rank {peer_rank}: "
+                    f"expected {expected}, got {split_size}."
+                )
+            _unpack_swap_chunk(recv_buffer[offset : offset + split_size], bucket)
+            offset += split_size
+
+
+@torch.no_grad()
 def _exchange_or_swap_slots(
     tensors: Iterable[torch.Tensor],
     lhs_rank: int,
@@ -651,9 +748,7 @@ def _estimate_swap_pair_costs_fast_2d(
     base_rank_counts.scatter_add_(0, rank_by_logical, logical_counts)
     current_dim_costs: list[torch.Tensor] = [
         perf_model.a2a.alpha
-        + float(hierarchy.ep_size * hidden_size * bytes_per_element)
-        * base_rank_counts.max()
-        * perf_model.a2a.beta
+        + float(hierarchy.ep_size * hidden_size * bytes_per_element) * base_rank_counts.max() * perf_model.a2a.beta
     ]
 
     candidate_dim_costs: list[torch.Tensor] = []
@@ -731,12 +826,8 @@ def _estimate_swap_pair_costs_fast_2d(
 
             after_lhs_group = (hit_lhs_group & ~has_lhs) | has_rhs
             after_rhs_group = (hit_rhs_group & ~has_rhs) | has_lhs
-            delta_lhs_group = after_lhs_group.sum(dim=1).to(torch.float32) - hit_lhs_group.sum(dim=1).to(
-                torch.float32
-            )
-            delta_rhs_group = after_rhs_group.sum(dim=1).to(torch.float32) - hit_rhs_group.sum(dim=1).to(
-                torch.float32
-            )
+            delta_lhs_group = after_lhs_group.sum(dim=1).to(torch.float32) - hit_lhs_group.sum(dim=1).to(torch.float32)
+            delta_rhs_group = after_rhs_group.sum(dim=1).to(torch.float32) - hit_rhs_group.sum(dim=1).to(torch.float32)
             delta_lhs_group = torch.where(same_group, torch.zeros_like(delta_lhs_group), delta_lhs_group)
             delta_rhs_group = torch.where(same_group, torch.zeros_like(delta_rhs_group), delta_rhs_group)
 
@@ -949,9 +1040,7 @@ def _costs_from_global_hierarchy_stats(
     base_rank_counts.scatter_add_(0, rank_by_logical, expert_counts)
     current_dim_costs: list[torch.Tensor] = [
         perf_model.a2a.alpha
-        + float(hierarchy.ep_size * hidden_size * bytes_per_element)
-        * base_rank_counts.max()
-        * perf_model.a2a.beta
+        + float(hierarchy.ep_size * hidden_size * bytes_per_element) * base_rank_counts.max() * perf_model.a2a.beta
     ]
 
     candidate_dim_costs: list[torch.Tensor] = []
@@ -1012,7 +1101,9 @@ def _costs_from_global_hierarchy_stats(
         intra_idx = dim - 2
         base_group_counts = level_base_group_counts[intra_idx]
         scale = float((hierarchy.ep_size / previous_u) * hidden_size * bytes_per_element)
-        current_total = current_total + perf_model.intra.alpha + scale * base_group_counts.max() * perf_model.intra.beta
+        current_total = (
+            current_total + perf_model.intra.alpha + scale * base_group_counts.max() * perf_model.intra.beta
+        )
         current_dim_costs.append(current_total)
         if candidate_total is not None:
             candidate_max = _candidate_group_max_from_global_stats(
@@ -1057,6 +1148,28 @@ def _candidate_pair_token_counts(
     return (has_lhs & has_rhs).sum(dim=1).to(torch.float32)
 
 
+def _all_candidate_pair_token_counts(
+    selected_experts: torch.Tensor,
+    pairs: torch.Tensor,
+    num_experts: int,
+) -> torch.Tensor:
+    if pairs.numel() == 0:
+        return torch.zeros((0,), dtype=torch.float32, device=pairs.device)
+    if selected_experts.ndim == 1:
+        selected_experts = selected_experts.unsqueeze(-1)
+    if selected_experts.numel() == 0:
+        return torch.zeros((pairs.shape[0],), dtype=torch.float32, device=pairs.device)
+
+    hits = torch.zeros(
+        (selected_experts.shape[0], num_experts),
+        dtype=torch.float32,
+        device=selected_experts.device,
+    )
+    hits.scatter_(dim=1, index=selected_experts.to(torch.long), value=1.0)
+    pair_matrix = hits.transpose(0, 1).matmul(hits)
+    return pair_matrix[pairs[:, 0], pairs[:, 1]].to(torch.float32)
+
+
 def _costs_from_global_2d_stats(
     *,
     expert_counts: torch.Tensor,
@@ -1078,9 +1191,7 @@ def _costs_from_global_2d_stats(
     base_rank_counts.scatter_add_(0, rank_by_logical, expert_counts)
     current_dim_costs: list[torch.Tensor] = [
         perf_model.a2a.alpha
-        + float(hierarchy.ep_size * hidden_size * bytes_per_element)
-        * base_rank_counts.max()
-        * perf_model.a2a.beta
+        + float(hierarchy.ep_size * hidden_size * bytes_per_element) * base_rank_counts.max() * perf_model.a2a.beta
     ]
 
     candidate_dim_costs: list[torch.Tensor] = []
@@ -1719,7 +1830,7 @@ class ExpertSwapManager:
 
         with _full_timing_range("hiermoe_expert_swap_select_candidates"):
             global_stats: list[torch.Tensor] = [stats[0] for stats in layer_stats]
-            for (num_experts, num_groups, _device), indices in stat_groups.items():
+            for (_num_experts, _num_groups, _device), indices in stat_groups.items():
                 stacked = torch.stack([layer_stats[idx][0] for idx in indices], dim=0)
                 if self.ep_group is not None and self.ep_size > 1:
                     dist.all_reduce(stacked, op=dist.ReduceOp.SUM, group=self.ep_group)
@@ -1807,6 +1918,86 @@ class ExpertSwapManager:
             pair_tensor[idx, :num_candidates] = pairs.to(device=device, dtype=torch.long, non_blocking=True)
 
         return self._select_pair_lists_from_cost_tensors(layers, cost_tensor, current_costs, pair_tensor)
+
+    def _select_single_layer_pair_list_fast_2d(self, layer: ExpertLayerState) -> list[tuple[int, int]] | None:
+        if not _USE_GLOBAL_2D_SELECTOR or max(1, int(self.hierarchy.selected_dim)) > 2:
+            return None
+        if layer.num_experts > 64:
+            return None
+        if not self.hierarchy.group_sizes or not self.perf_model.inter:
+            return None
+
+        selected = layer.latest_selected_experts
+        layer_device = (
+            selected.device
+            if selected is not None and selected.numel() > 0
+            else _local_tensor_view(layer.gate_up_proj).device
+        )
+        if selected is None or selected.numel() == 0:
+            selected = torch.empty((0, 1), dtype=torch.long, device=layer_device)
+        selected = selected.to(device=layer_device, dtype=torch.long, non_blocking=True)
+        logical_to_physical = layer.mapping_for_device(layer_device)
+
+        u_i = int(self.hierarchy.group_sizes[0])
+        expert_group_size = max(1, layer.num_experts // max(1, self.hierarchy.ep_size // u_i))
+        if layer.num_experts % expert_group_size != 0:
+            return None
+        group_by_logical = torch.div(logical_to_physical, expert_group_size, rounding_mode="floor")
+        num_groups = layer.num_experts // expert_group_size
+        expert_counts, base_group_counts, expert_group_counts = _selector_stats_2d(
+            selected,
+            layer.num_experts,
+            group_by_logical,
+            num_groups,
+        )
+        pairs = _all_candidate_pairs(layer.num_experts, layer_device)
+        if pairs.numel() == 0:
+            return []
+
+        # For <=64 experts, candidates are all logical pairs and do not depend on
+        # global hot/cold counts. Fuse selector stats and pair co-occurrence into
+        # one small all-reduce to keep per-layer immediate swap latency bounded.
+        pair_counts = _all_candidate_pair_token_counts(selected, pairs, layer.num_experts)
+        flat_stats = torch.cat(
+            (
+                expert_counts.reshape(-1),
+                base_group_counts.reshape(-1),
+                expert_group_counts.reshape(-1),
+                pair_counts.reshape(-1),
+            ),
+            dim=0,
+        )
+        if self.ep_group is not None and self.ep_size > 1:
+            dist.all_reduce(flat_stats, op=dist.ReduceOp.SUM, group=self.ep_group)
+
+        base_offset = layer.num_experts
+        expert_group_offset = base_offset + num_groups
+        pair_offset = expert_group_offset + layer.num_experts * num_groups
+        global_expert_counts = flat_stats[: layer.num_experts]
+        global_base_group_counts = flat_stats[base_offset:expert_group_offset]
+        global_expert_group_counts = flat_stats[expert_group_offset:pair_offset].view(layer.num_experts, num_groups)
+        global_pair_counts = flat_stats[pair_offset:]
+        current_cost, costs = _costs_from_global_2d_stats(
+            expert_counts=global_expert_counts,
+            base_group_counts=global_base_group_counts,
+            expert_group_counts=global_expert_group_counts,
+            pair_counts=global_pair_counts,
+            pairs=pairs,
+            num_experts=layer.num_experts,
+            hidden_size=layer.latest_hidden_size,
+            bytes_per_element=layer.latest_bytes_per_element,
+            hierarchy=self.hierarchy,
+            perf_model=self.perf_model,
+            gamma=self.smooth_max_gamma,
+            logical_to_physical=logical_to_physical,
+        )
+        pair_lists = self._select_pair_lists_from_cost_tensors(
+            [layer],
+            costs.unsqueeze(0),
+            current_cost.reshape(1),
+            pairs.unsqueeze(0),
+        )
+        return pair_lists.get(layer.key, [])
 
     def _select_global_pairs_fast_2d(self, layers: list[ExpertLayerState]) -> dict[str, tuple[int, int]] | None:
         return self._first_pair_by_layer(self._select_global_pair_lists_fast_2d(layers))
@@ -2016,6 +2207,63 @@ class ExpertSwapManager:
     def _select_global_pair(self, layer: ExpertLayerState) -> tuple[int, int] | None:
         return self._select_global_pairs([layer]).get(layer.key)
 
+    def _select_layer_pair_list(self, layer: ExpertLayerState) -> list[tuple[int, int]]:
+        fast_pairs = self._select_single_layer_pair_list_fast_2d(layer)
+        if fast_pairs is not None:
+            return fast_pairs
+        pair_lists = self._select_global_pair_lists([layer])
+        return pair_lists.get(layer.key, [])
+
+    @torch.no_grad()
+    def maybe_swap_layer_on_routing(
+        self,
+        *,
+        layer_key: str,
+        selected_experts: torch.Tensor,
+        hidden_size: int,
+        bytes_per_element: int,
+        step: int,
+    ) -> str:
+        self.record_routing(
+            layer_key=layer_key,
+            selected_experts=selected_experts,
+            hidden_size=hidden_size,
+            bytes_per_element=bytes_per_element,
+        )
+        if self.expert_swap_interval <= 0 or int(step) % self.expert_swap_interval != 0:
+            return self.latest_pair
+
+        layer = self.layers.get(layer_key)
+        if layer is None:
+            return self.latest_pair
+
+        with _full_timing_range("hiermoe_layer_expert_swap_select"):
+            pair_list = self._select_layer_pair_list(layer)
+        plans: list[_LayerSwapPlan] = []
+        with _full_timing_range("hiermoe_layer_expert_swap_plan"):
+            for pair in pair_list:
+                plan = self._build_layer_swap_plan(layer_key, pair)
+                if plan is not None:
+                    plans.append(plan)
+
+        with _full_timing_range("hiermoe_layer_expert_swap_exchange"):
+            self._execute_swap_plans(plans, force_collective=True)
+
+        pairs = []
+        with _full_timing_range("hiermoe_layer_expert_swap_apply"):
+            for plan in plans:
+                layer = self.layers[plan.layer_key]
+                lhs, rhs = plan.logical_lhs, plan.logical_rhs
+                layer.logical_to_physical[lhs], layer.logical_to_physical[rhs] = (
+                    layer.logical_to_physical[rhs].clone(),
+                    layer.logical_to_physical[lhs].clone(),
+                )
+                layer.refresh_identity()
+                layer.invalidate_cache()
+                pairs.append(f"{plan.layer_key}:{lhs}<->{rhs}")
+        self.latest_pair = ",".join(pairs) if pairs else "none"
+        return self.latest_pair
+
     def _build_layer_swap_plan(self, layer_key: str, pair: tuple[int, int]) -> _LayerSwapPlan | None:
         layer = self.layers[layer_key]
         lhs, rhs = pair
@@ -2029,14 +2277,18 @@ class ExpertSwapManager:
         entries: list[_SwapTensorEntry] = []
         for param in (layer.gate_up_proj, layer.down_proj):
             entries.append(_SwapTensorEntry(param, lhs_slot=lhs_slot, rhs_slot=rhs_slot))
+            grad = getattr(param, "grad", None)
+            if torch.is_tensor(grad) and tuple(_local_tensor_view(grad).shape) == tuple(
+                _local_tensor_view(param).shape
+            ):
+                entries.append(_SwapTensorEntry(grad, lhs_slot=lhs_slot, rhs_slot=rhs_slot))
             optimizer_state_tensors = _optimizer_state_slot_tensors_from_bindings(
                 self._optimizer_param_bindings.get(id(param), ()), param
             )
             if not optimizer_state_tensors:
                 optimizer_state_tensors = _optimizer_state_slot_tensors(self.optimizer, param)
             entries.extend(
-                _SwapTensorEntry(tensor, lhs_slot=lhs_slot, rhs_slot=rhs_slot)
-                for tensor in optimizer_state_tensors
+                _SwapTensorEntry(tensor, lhs_slot=lhs_slot, rhs_slot=rhs_slot) for tensor in optimizer_state_tensors
             )
         return _LayerSwapPlan(
             layer_key=layer_key,
@@ -2048,7 +2300,7 @@ class ExpertSwapManager:
         )
 
     @torch.no_grad()
-    def _execute_swap_plans(self, plans: Iterable[_LayerSwapPlan]) -> None:
+    def _execute_swap_plans(self, plans: Iterable[_LayerSwapPlan], *, force_collective: bool = False) -> None:
         grouped: dict[tuple[int, int], list[_SwapTensorEntry]] = defaultdict(list)
         for plan in plans:
             lhs_rank = min(plan.lhs_rank, plan.rhs_rank)
@@ -2061,7 +2313,10 @@ class ExpertSwapManager:
                     for entry in plan.entries
                 )
 
-        _exchange_or_swap_grouped_slot_entries(grouped, self.ep_rank, self.ep_size, self.ep_group)
+        if force_collective:
+            _exchange_or_swap_grouped_slot_entries_collective(grouped, self.ep_rank, self.ep_size, self.ep_group)
+        else:
+            _exchange_or_swap_grouped_slot_entries(grouped, self.ep_rank, self.ep_size, self.ep_group)
 
     @torch.no_grad()
     def swap_layer_pair(self, layer_key: str, pair: tuple[int, int]) -> None:

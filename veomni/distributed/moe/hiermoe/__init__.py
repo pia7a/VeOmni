@@ -28,6 +28,7 @@ from .state import (
     load_hiermoe_state_dict,
     maybe_log_hiermoe_metrics,
     maybe_run_hiermoe_expert_swap,
+    set_hiermoe_layer_swap_forward_enabled,
     set_hiermoe_step,
 )
 
@@ -52,5 +53,6 @@ __all__ = [
     "rank_dedup_dispatch",
     "peek_hiermoe_metrics",
     "record_hiermoe_metrics",
+    "set_hiermoe_layer_swap_forward_enabled",
     "set_hiermoe_step",
 ]

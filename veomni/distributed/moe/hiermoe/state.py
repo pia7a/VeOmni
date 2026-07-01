@@ -34,6 +34,7 @@ class HierMoEState:
     expert_swap: bool
     expert_swap_interval: int
     expert_swap_max_pairs_per_layer: int
+    expert_swap_mode: str
     debug_validate: bool
     current_step: int
     log_interval: int
@@ -42,6 +43,7 @@ class HierMoEState:
     active: bool
     expert_swap_manager: ExpertSwapManager | None = None
     expert_swap_pair: str = "not_implemented"
+    layer_swap_forward_enabled: bool = False
 
 
 _STATE: HierMoEState | None = None
@@ -99,6 +101,7 @@ def configure_hiermoe(
         expert_swap=bool(config.expert_swap),
         expert_swap_interval=int(config.expert_swap_interval),
         expert_swap_max_pairs_per_layer=int(config.expert_swap_max_pairs_per_layer),
+        expert_swap_mode=str(config.expert_swap_mode),
         debug_validate=bool(config.debug_validate),
         current_step=0,
         log_interval=max(1, int(config.log_interval)),
@@ -110,13 +113,14 @@ def configure_hiermoe(
     if config.enable:
         logger.info_rank0(
             "HierMoE configured: active=%s ep_size=%s hierarchy=%s perf_model_source=%s expert_swap=%s "
-            "expert_swap_max_pairs_per_layer=%s",
+            "expert_swap_max_pairs_per_layer=%s expert_swap_mode=%s",
             active,
             ep_size,
             hierarchy.group_sizes,
             perf_model.source,
             config.expert_swap,
             config.expert_swap_max_pairs_per_layer,
+            config.expert_swap_mode,
         )
     return _STATE
 
@@ -128,6 +132,11 @@ def get_hiermoe_state() -> HierMoEState | None:
 def set_hiermoe_step(step: int) -> None:
     if _STATE is not None:
         _STATE.current_step = max(0, int(step))
+
+
+def set_hiermoe_layer_swap_forward_enabled(enabled: bool) -> None:
+    if _STATE is not None:
+        _STATE.layer_swap_forward_enabled = bool(enabled)
 
 
 def hiermoe_active() -> bool:
@@ -165,6 +174,8 @@ def maybe_run_hiermoe_expert_swap(step: int) -> str | None:
     state = _STATE
     if state is None or state.expert_swap_manager is None:
         return None
+    if state.expert_swap_mode == "layer":
+        return state.expert_swap_pair
     state.expert_swap_pair = state.expert_swap_manager.maybe_swap(step)
     return state.expert_swap_pair
 
