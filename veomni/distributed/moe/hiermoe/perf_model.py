@@ -71,8 +71,7 @@ class HierMoEPerfModel:
     ) -> float:
         ep_size = int(ep_size or num_experts)
         num_local_experts = max(1, num_experts // ep_size)
-        target_ranks = torch.div(selected_experts, num_local_experts, rounding_mode="floor")
-        counts = torch.bincount(target_ranks.reshape(-1), minlength=ep_size).float()
+        counts = duplicate_free_counts_by_expert_group(selected_experts, num_experts, num_local_experts).float()
         n_a2a = float(ep_size * counts.max().item() * hidden_size * bytes_per_element)
         return self.a2a.alpha + n_a2a * self.a2a.beta
 
@@ -105,7 +104,7 @@ class HierMoEPerfModel:
             total += link.alpha + n_inter * link.beta
             previous_u = u_i
 
-        intra_group_size = max(1, num_experts // max(1, hierarchy.ep_size // previous_u))
+        intra_group_size = max(1, num_experts // hierarchy.ep_size)
         intra_counts = duplicate_free_counts_by_expert_group(selected_experts, num_experts, intra_group_size).float()
         n_intra = float((hierarchy.ep_size / previous_u) * intra_counts.max().item() * hidden_size * bytes_per_element)
         total += self.intra.alpha + n_intra * self.intra.beta

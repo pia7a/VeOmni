@@ -640,19 +640,13 @@ def _as_batched_experts(selected_experts: torch.Tensor) -> torch.Tensor:
     return selected_experts
 
 
-def _assignment_counts_by_rank_batched(
+def _duplicate_free_counts_by_rank_batched(
     physical_experts: torch.Tensor,
     num_experts: int,
     ep_size: int,
 ) -> torch.Tensor:
-    physical_experts = _as_batched_experts(physical_experts)
     num_local_experts = max(1, num_experts // ep_size)
-    target_ranks = torch.div(physical_experts, num_local_experts, rounding_mode="floor")
-    flat_ranks = target_ranks.reshape(target_ranks.shape[0], -1)
-    counts = torch.zeros((target_ranks.shape[0], ep_size), dtype=torch.float32, device=physical_experts.device)
-    ones = torch.ones_like(flat_ranks, dtype=counts.dtype)
-    counts.scatter_add_(dim=1, index=flat_ranks, src=ones)
-    return counts
+    return _duplicate_free_counts_by_expert_group_batched(physical_experts, num_experts, num_local_experts)
 
 
 def _duplicate_free_counts_by_expert_group_batched(
@@ -689,7 +683,7 @@ def _estimate_physical_costs(
     max_dim = max(1, int(hierarchy.selected_dim))
     for dim in range(1, max_dim + 1):
         if dim <= 1:
-            counts = _assignment_counts_by_rank_batched(physical_experts, num_experts, hierarchy.ep_size)
+            counts = _duplicate_free_counts_by_rank_batched(physical_experts, num_experts, hierarchy.ep_size)
             n_a2a = float(hierarchy.ep_size * hidden_size * bytes_per_element) * counts.max(dim=1).values
             per_dim_costs.append(perf_model.a2a.alpha + n_a2a * perf_model.a2a.beta)
             continue
@@ -709,7 +703,7 @@ def _estimate_physical_costs(
             total = total + link.alpha + n_inter * link.beta
             previous_u = u_i
 
-        intra_group_size = max(1, num_experts // max(1, hierarchy.ep_size // previous_u))
+        intra_group_size = max(1, num_experts // hierarchy.ep_size)
         intra_counts = _duplicate_free_counts_by_expert_group_batched(physical_experts, num_experts, intra_group_size)
         n_intra = float((hierarchy.ep_size / previous_u) * hidden_size * bytes_per_element) * (
             intra_counts.max(dim=1).values
@@ -743,9 +737,12 @@ def _estimate_swap_pair_costs_fast_2d(
 
     num_local_experts = max(1, num_experts // hierarchy.ep_size)
     rank_by_logical = torch.div(logical_to_physical, num_local_experts, rounding_mode="floor")
-    logical_counts = torch.bincount(selected_experts.reshape(-1), minlength=num_experts).to(torch.float32)
-    base_rank_counts = torch.zeros((hierarchy.ep_size,), dtype=torch.float32, device=selected_experts.device)
-    base_rank_counts.scatter_add_(0, rank_by_logical, logical_counts)
+    token_expert_hits = _token_expert_hit_matrix(selected_experts, num_experts)
+    base_rank_counts, token_rank_counts = _token_group_counts_from_hits(
+        token_expert_hits,
+        rank_by_logical,
+        hierarchy.ep_size,
+    )
     current_dim_costs: list[torch.Tensor] = [
         perf_model.a2a.alpha
         + float(hierarchy.ep_size * hidden_size * bytes_per_element) * base_rank_counts.max() * perf_model.a2a.beta
@@ -753,24 +750,19 @@ def _estimate_swap_pair_costs_fast_2d(
 
     candidate_dim_costs: list[torch.Tensor] = []
     if pairs.numel() > 0:
-        lhs = pairs[:, 0]
-        rhs = pairs[:, 1]
-        lhs_rank = rank_by_logical.index_select(0, lhs)
-        rhs_rank = rank_by_logical.index_select(0, rhs)
-        lhs_count = logical_counts.index_select(0, lhs)
-        rhs_count = logical_counts.index_select(0, rhs)
-        same_rank = lhs_rank == rhs_rank
-        rank_counts = base_rank_counts.unsqueeze(0).expand(pairs.shape[0], -1).clone()
-        lhs_delta = torch.where(same_rank, torch.zeros_like(lhs_count), rhs_count - lhs_count)
-        rhs_delta = torch.where(same_rank, torch.zeros_like(rhs_count), lhs_count - rhs_count)
-        rank_counts.scatter_add_(1, lhs_rank.unsqueeze(1), lhs_delta.unsqueeze(1))
-        rank_counts.scatter_add_(1, rhs_rank.unsqueeze(1), rhs_delta.unsqueeze(1))
+        candidate_rank_max = _candidate_group_max_from_token_counts(
+            token_expert_hits=token_expert_hits,
+            token_group_counts=token_rank_counts,
+            base_group_counts=base_rank_counts,
+            pairs=pairs,
+            group_by_logical=rank_by_logical,
+        )
         candidate_dim_costs.append(
             perf_model.a2a.alpha
-            + float(hierarchy.ep_size * hidden_size * bytes_per_element)
-            * rank_counts.max(dim=1).values
-            * perf_model.a2a.beta
+            + float(hierarchy.ep_size * hidden_size * bytes_per_element) * candidate_rank_max * perf_model.a2a.beta
         )
+    else:
+        candidate_rank_max = torch.full((0,), float("inf"), dtype=torch.float32, device=selected_experts.device)
 
     if max_dim >= 2:
         if not hierarchy.group_sizes or not perf_model.inter:
@@ -781,66 +773,36 @@ def _estimate_swap_pair_costs_fast_2d(
             return None
         num_groups = num_experts // expert_group_size
         group_by_logical = torch.div(logical_to_physical, expert_group_size, rounding_mode="floor")
-        selected_groups = group_by_logical.index_select(0, selected_experts.reshape(-1)).view_as(selected_experts)
-        token_group_hits = torch.zeros(
-            (selected_experts.shape[0], num_groups),
-            dtype=torch.bool,
-            device=selected_experts.device,
+        base_group_counts, token_group_counts = _token_group_counts_from_hits(
+            token_expert_hits,
+            group_by_logical,
+            num_groups,
         )
-        token_group_hits.scatter_(
-            dim=1,
-            index=selected_groups,
-            src=torch.ones_like(selected_groups, dtype=torch.bool),
-        )
-        base_group_counts = token_group_hits.sum(dim=0).to(torch.float32)
         group_max = base_group_counts.max()
         link = perf_model.inter[0]
         current_dim_costs.append(
             link.alpha
             + float(u_i * hidden_size * bytes_per_element) * group_max * link.beta
             + perf_model.intra.alpha
-            + float((hierarchy.ep_size / u_i) * hidden_size * bytes_per_element) * group_max * perf_model.intra.beta
+            + float((hierarchy.ep_size / u_i) * hidden_size * bytes_per_element)
+            * base_rank_counts.max()
+            * perf_model.intra.beta
         )
 
         if pairs.numel() > 0:
-            token_expert_hits = torch.zeros(
-                (selected_experts.shape[0], num_experts),
-                dtype=torch.bool,
-                device=selected_experts.device,
+            candidate_group_max = _candidate_group_max_from_token_counts(
+                token_expert_hits=token_expert_hits,
+                token_group_counts=token_group_counts,
+                base_group_counts=base_group_counts,
+                pairs=pairs,
+                group_by_logical=group_by_logical,
             )
-            token_expert_hits.scatter_(
-                dim=1,
-                index=selected_experts,
-                src=torch.ones_like(selected_experts, dtype=torch.bool),
-            )
-            lhs = pairs[:, 0]
-            rhs = pairs[:, 1]
-            lhs_group = group_by_logical.index_select(0, lhs)
-            rhs_group = group_by_logical.index_select(0, rhs)
-            same_group = lhs_group == rhs_group
-
-            has_lhs = token_expert_hits.index_select(1, lhs).transpose(0, 1)
-            has_rhs = token_expert_hits.index_select(1, rhs).transpose(0, 1)
-            hit_lhs_group = token_group_hits.index_select(1, lhs_group).transpose(0, 1)
-            hit_rhs_group = token_group_hits.index_select(1, rhs_group).transpose(0, 1)
-
-            after_lhs_group = (hit_lhs_group & ~has_lhs) | has_rhs
-            after_rhs_group = (hit_rhs_group & ~has_rhs) | has_lhs
-            delta_lhs_group = after_lhs_group.sum(dim=1).to(torch.float32) - hit_lhs_group.sum(dim=1).to(torch.float32)
-            delta_rhs_group = after_rhs_group.sum(dim=1).to(torch.float32) - hit_rhs_group.sum(dim=1).to(torch.float32)
-            delta_lhs_group = torch.where(same_group, torch.zeros_like(delta_lhs_group), delta_lhs_group)
-            delta_rhs_group = torch.where(same_group, torch.zeros_like(delta_rhs_group), delta_rhs_group)
-
-            group_counts = base_group_counts.unsqueeze(0).expand(pairs.shape[0], -1).clone()
-            group_counts.scatter_add_(1, lhs_group.unsqueeze(1), delta_lhs_group.unsqueeze(1))
-            group_counts.scatter_add_(1, rhs_group.unsqueeze(1), delta_rhs_group.unsqueeze(1))
-            candidate_group_max = group_counts.max(dim=1).values
             candidate_dim_costs.append(
                 link.alpha
                 + float(u_i * hidden_size * bytes_per_element) * candidate_group_max * link.beta
                 + perf_model.intra.alpha
                 + float((hierarchy.ep_size / u_i) * hidden_size * bytes_per_element)
-                * candidate_group_max
+                * candidate_rank_max
                 * perf_model.intra.beta
             )
 
@@ -976,6 +938,75 @@ def _selector_group_stats(
     return base_group_counts, expert_group_counts
 
 
+def _token_expert_hit_matrix(selected_experts: torch.Tensor, num_experts: int) -> torch.Tensor:
+    if selected_experts.ndim == 1:
+        selected_experts = selected_experts.unsqueeze(-1)
+    selected_experts = selected_experts.to(torch.long)
+    hits = torch.zeros((selected_experts.shape[0], num_experts), dtype=torch.bool, device=selected_experts.device)
+    if selected_experts.numel() > 0:
+        hits.scatter_(dim=1, index=selected_experts, value=True)
+    return hits
+
+
+def _token_group_counts_from_hits(
+    token_expert_hits: torch.Tensor,
+    group_by_logical: torch.Tensor,
+    num_groups: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    group_index = group_by_logical.view(1, -1).expand(token_expert_hits.shape[0], -1)
+    token_group_counts = torch.zeros(
+        (token_expert_hits.shape[0], num_groups),
+        dtype=torch.float32,
+        device=token_expert_hits.device,
+    )
+    token_group_counts.scatter_add_(1, group_index, token_expert_hits.to(torch.float32))
+    base_group_counts = (token_group_counts > 0).sum(dim=0).to(torch.float32)
+    return base_group_counts, token_group_counts
+
+
+def _candidate_group_max_from_token_counts(
+    *,
+    token_expert_hits: torch.Tensor,
+    token_group_counts: torch.Tensor,
+    base_group_counts: torch.Tensor,
+    pairs: torch.Tensor,
+    group_by_logical: torch.Tensor,
+    chunk_size: int = 512,
+) -> torch.Tensor:
+    if pairs.numel() == 0:
+        return torch.full((0,), float("inf"), dtype=torch.float32, device=base_group_counts.device)
+
+    results: list[torch.Tensor] = []
+    for start in range(0, pairs.shape[0], chunk_size):
+        chunk = pairs[start : start + chunk_size]
+        lhs = chunk[:, 0]
+        rhs = chunk[:, 1]
+        lhs_group = group_by_logical.index_select(0, lhs)
+        rhs_group = group_by_logical.index_select(0, rhs)
+        same_group = lhs_group == rhs_group
+
+        has_lhs = token_expert_hits.index_select(1, lhs).transpose(0, 1).to(torch.float32)
+        has_rhs = token_expert_hits.index_select(1, rhs).transpose(0, 1).to(torch.float32)
+        lhs_group_counts = token_group_counts.index_select(1, lhs_group).transpose(0, 1)
+        rhs_group_counts = token_group_counts.index_select(1, rhs_group).transpose(0, 1)
+
+        before_lhs = lhs_group_counts > 0
+        before_rhs = rhs_group_counts > 0
+        after_lhs = (lhs_group_counts - has_lhs + has_rhs) > 0
+        after_rhs = (rhs_group_counts - has_rhs + has_lhs) > 0
+        delta_lhs_group = after_lhs.sum(dim=1).to(torch.float32) - before_lhs.sum(dim=1).to(torch.float32)
+        delta_rhs_group = after_rhs.sum(dim=1).to(torch.float32) - before_rhs.sum(dim=1).to(torch.float32)
+        delta_lhs_group = torch.where(same_group, torch.zeros_like(delta_lhs_group), delta_lhs_group)
+        delta_rhs_group = torch.where(same_group, torch.zeros_like(delta_rhs_group), delta_rhs_group)
+
+        group_counts = base_group_counts.unsqueeze(0).expand(chunk.shape[0], -1).clone()
+        group_counts.scatter_add_(1, lhs_group.unsqueeze(1), delta_lhs_group.unsqueeze(1))
+        group_counts.scatter_add_(1, rhs_group.unsqueeze(1), delta_rhs_group.unsqueeze(1))
+        results.append(group_counts.max(dim=1).values)
+
+    return torch.cat(results, dim=0)
+
+
 def _hierarchy_level_group_shapes(hierarchy: Hierarchy, num_experts: int) -> list[tuple[int, int]]:
     levels: list[tuple[int, int]] = []
     max_dim = max(1, int(hierarchy.selected_dim))
@@ -1022,6 +1053,8 @@ def _candidate_group_max_from_global_stats(
 def _costs_from_global_hierarchy_stats(
     *,
     expert_counts: torch.Tensor,
+    base_rank_counts: torch.Tensor,
+    expert_rank_counts: torch.Tensor,
     level_base_group_counts: list[torch.Tensor],
     level_expert_group_counts: list[torch.Tensor],
     pair_counts: torch.Tensor,
@@ -1036,8 +1069,6 @@ def _costs_from_global_hierarchy_stats(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     num_local_experts = max(1, num_experts // hierarchy.ep_size)
     rank_by_logical = torch.div(logical_to_physical, num_local_experts, rounding_mode="floor")
-    base_rank_counts = torch.zeros((hierarchy.ep_size,), dtype=torch.float32, device=expert_counts.device)
-    base_rank_counts.scatter_add_(0, rank_by_logical, expert_counts)
     current_dim_costs: list[torch.Tensor] = [
         perf_model.a2a.alpha
         + float(hierarchy.ep_size * hidden_size * bytes_per_element) * base_rank_counts.max() * perf_model.a2a.beta
@@ -1045,24 +1076,20 @@ def _costs_from_global_hierarchy_stats(
 
     candidate_dim_costs: list[torch.Tensor] = []
     if pairs.numel() > 0:
-        lhs = pairs[:, 0]
-        rhs = pairs[:, 1]
-        lhs_rank = rank_by_logical.index_select(0, lhs)
-        rhs_rank = rank_by_logical.index_select(0, rhs)
-        lhs_count = expert_counts.index_select(0, lhs)
-        rhs_count = expert_counts.index_select(0, rhs)
-        same_rank = lhs_rank == rhs_rank
-        rank_counts = base_rank_counts.unsqueeze(0).expand(pairs.shape[0], -1).clone()
-        lhs_delta = torch.where(same_rank, torch.zeros_like(lhs_count), rhs_count - lhs_count)
-        rhs_delta = torch.where(same_rank, torch.zeros_like(rhs_count), lhs_count - rhs_count)
-        rank_counts.scatter_add_(1, lhs_rank.unsqueeze(1), lhs_delta.unsqueeze(1))
-        rank_counts.scatter_add_(1, rhs_rank.unsqueeze(1), rhs_delta.unsqueeze(1))
+        candidate_rank_max = _candidate_group_max_from_global_stats(
+            expert_counts=expert_counts,
+            base_group_counts=base_rank_counts,
+            expert_group_counts=expert_rank_counts,
+            pair_counts=pair_counts,
+            pairs=pairs,
+            group_by_logical=rank_by_logical,
+        )
         candidate_dim_costs.append(
             perf_model.a2a.alpha
-            + float(hierarchy.ep_size * hidden_size * bytes_per_element)
-            * rank_counts.max(dim=1).values
-            * perf_model.a2a.beta
+            + float(hierarchy.ep_size * hidden_size * bytes_per_element) * candidate_rank_max * perf_model.a2a.beta
         )
+    else:
+        candidate_rank_max = torch.full((0,), float("inf"), dtype=torch.float32, device=expert_counts.device)
 
     level_shapes = _hierarchy_level_group_shapes(hierarchy, num_experts)
     level_group_by_logical: list[torch.Tensor] = []
@@ -1098,23 +1125,13 @@ def _costs_from_global_hierarchy_stats(
                 candidate_total = candidate_total + link.alpha + scale * candidate_max * link.beta
             previous_u = u_i
 
-        intra_idx = dim - 2
-        base_group_counts = level_base_group_counts[intra_idx]
         scale = float((hierarchy.ep_size / previous_u) * hidden_size * bytes_per_element)
-        current_total = (
-            current_total + perf_model.intra.alpha + scale * base_group_counts.max() * perf_model.intra.beta
-        )
+        current_total = current_total + perf_model.intra.alpha + scale * base_rank_counts.max() * perf_model.intra.beta
         current_dim_costs.append(current_total)
         if candidate_total is not None:
-            candidate_max = _candidate_group_max_from_global_stats(
-                expert_counts=expert_counts,
-                base_group_counts=base_group_counts,
-                expert_group_counts=level_expert_group_counts[intra_idx],
-                pair_counts=pair_counts,
-                pairs=pairs,
-                group_by_logical=level_group_by_logical[intra_idx],
+            candidate_total = (
+                candidate_total + perf_model.intra.alpha + scale * candidate_rank_max * perf_model.intra.beta
             )
-            candidate_total = candidate_total + perf_model.intra.alpha + scale * candidate_max * perf_model.intra.beta
             candidate_dim_costs.append(candidate_total)
 
     current_cost = _smooth_cost_tensor(torch.stack(current_dim_costs, dim=0).unsqueeze(0), gamma)[0]
@@ -1175,6 +1192,8 @@ def _costs_from_global_2d_stats(
     expert_counts: torch.Tensor,
     base_group_counts: torch.Tensor,
     expert_group_counts: torch.Tensor,
+    base_rank_counts: torch.Tensor,
+    expert_rank_counts: torch.Tensor,
     pair_counts: torch.Tensor,
     pairs: torch.Tensor,
     num_experts: int,
@@ -1187,8 +1206,6 @@ def _costs_from_global_2d_stats(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     num_local_experts = max(1, num_experts // hierarchy.ep_size)
     rank_by_logical = torch.div(logical_to_physical, num_local_experts, rounding_mode="floor")
-    base_rank_counts = torch.zeros((hierarchy.ep_size,), dtype=torch.float32, device=expert_counts.device)
-    base_rank_counts.scatter_add_(0, rank_by_logical, expert_counts)
     current_dim_costs: list[torch.Tensor] = [
         perf_model.a2a.alpha
         + float(hierarchy.ep_size * hidden_size * bytes_per_element) * base_rank_counts.max() * perf_model.a2a.beta
@@ -1198,22 +1215,20 @@ def _costs_from_global_2d_stats(
     lhs = pairs[:, 0]
     rhs = pairs[:, 1]
     if pairs.numel() > 0:
-        lhs_rank = rank_by_logical.index_select(0, lhs)
-        rhs_rank = rank_by_logical.index_select(0, rhs)
-        lhs_count = expert_counts.index_select(0, lhs)
-        rhs_count = expert_counts.index_select(0, rhs)
-        same_rank = lhs_rank == rhs_rank
-        rank_counts = base_rank_counts.unsqueeze(0).expand(pairs.shape[0], -1).clone()
-        lhs_delta = torch.where(same_rank, torch.zeros_like(lhs_count), rhs_count - lhs_count)
-        rhs_delta = torch.where(same_rank, torch.zeros_like(rhs_count), lhs_count - rhs_count)
-        rank_counts.scatter_add_(1, lhs_rank.unsqueeze(1), lhs_delta.unsqueeze(1))
-        rank_counts.scatter_add_(1, rhs_rank.unsqueeze(1), rhs_delta.unsqueeze(1))
+        candidate_rank_max = _candidate_group_max_from_global_stats(
+            expert_counts=expert_counts,
+            base_group_counts=base_rank_counts,
+            expert_group_counts=expert_rank_counts,
+            pair_counts=pair_counts,
+            pairs=pairs,
+            group_by_logical=rank_by_logical,
+        )
         candidate_dim_costs.append(
             perf_model.a2a.alpha
-            + float(hierarchy.ep_size * hidden_size * bytes_per_element)
-            * rank_counts.max(dim=1).values
-            * perf_model.a2a.beta
+            + float(hierarchy.ep_size * hidden_size * bytes_per_element) * candidate_rank_max * perf_model.a2a.beta
         )
+    else:
+        candidate_rank_max = torch.full((0,), float("inf"), dtype=torch.float32, device=expert_counts.device)
 
     if max(1, int(hierarchy.selected_dim)) >= 2:
         u_i = int(hierarchy.group_sizes[0])
@@ -1223,7 +1238,9 @@ def _costs_from_global_2d_stats(
             link.alpha
             + float(u_i * hidden_size * bytes_per_element) * group_max * link.beta
             + perf_model.intra.alpha
-            + float((hierarchy.ep_size / u_i) * hidden_size * bytes_per_element) * group_max * perf_model.intra.beta
+            + float((hierarchy.ep_size / u_i) * hidden_size * bytes_per_element)
+            * base_rank_counts.max()
+            * perf_model.intra.beta
         )
         if pairs.numel() > 0:
             expert_group_size = max(1, num_experts // max(1, hierarchy.ep_size // u_i))
@@ -1249,7 +1266,7 @@ def _costs_from_global_2d_stats(
                 + float(u_i * hidden_size * bytes_per_element) * candidate_group_max * link.beta
                 + perf_model.intra.alpha
                 + float((hierarchy.ep_size / u_i) * hidden_size * bytes_per_element)
-                * candidate_group_max
+                * candidate_rank_max
                 * perf_model.intra.beta
             )
 
@@ -1813,11 +1830,21 @@ class ExpertSwapManager:
                     group_by_logical,
                     num_groups,
                 )
+                num_local_experts = max(1, layer.num_experts // self.hierarchy.ep_size)
+                rank_by_logical = torch.div(logical_to_physical, num_local_experts, rounding_mode="floor")
+                base_rank_counts, expert_rank_counts = _selector_group_stats(
+                    selected,
+                    layer.num_experts,
+                    rank_by_logical,
+                    self.hierarchy.ep_size,
+                )
                 flat_stats = torch.cat(
                     (
                         expert_counts.reshape(-1),
                         base_group_counts.reshape(-1),
                         expert_group_counts.reshape(-1),
+                        base_rank_counts.reshape(-1),
+                        expert_rank_counts.reshape(-1),
                     ),
                     dim=0,
                 )
@@ -1885,13 +1912,19 @@ class ExpertSwapManager:
                 num_groups = num_group_rows[layer_idx]
                 base_offset = num_experts
                 expert_group_offset = base_offset + num_groups
+                rank_offset = expert_group_offset + num_experts * num_groups
+                expert_rank_offset = rank_offset + self.hierarchy.ep_size
                 expert_counts = global_flat[:num_experts]
                 base_group_counts = global_flat[base_offset:expert_group_offset]
-                expert_group_counts = global_flat[expert_group_offset:].view(num_experts, num_groups)
+                expert_group_counts = global_flat[expert_group_offset:rank_offset].view(num_experts, num_groups)
+                base_rank_counts = global_flat[rank_offset:expert_rank_offset]
+                expert_rank_counts = global_flat[expert_rank_offset:].view(num_experts, self.hierarchy.ep_size)
                 current_cost, costs = _costs_from_global_2d_stats(
                     expert_counts=expert_counts,
                     base_group_counts=base_group_counts,
                     expert_group_counts=expert_group_counts,
+                    base_rank_counts=base_rank_counts,
+                    expert_rank_counts=expert_rank_counts,
                     pair_counts=global_pair_counts[layer_idx],
                     pairs=pair_rows[layer_idx],
                     num_experts=num_experts,
@@ -1950,6 +1983,14 @@ class ExpertSwapManager:
             group_by_logical,
             num_groups,
         )
+        num_local_experts = max(1, layer.num_experts // self.hierarchy.ep_size)
+        rank_by_logical = torch.div(logical_to_physical, num_local_experts, rounding_mode="floor")
+        base_rank_counts, expert_rank_counts = _selector_group_stats(
+            selected,
+            layer.num_experts,
+            rank_by_logical,
+            self.hierarchy.ep_size,
+        )
         pairs = _all_candidate_pairs(layer.num_experts, layer_device)
         if pairs.numel() == 0:
             return []
@@ -1963,6 +2004,8 @@ class ExpertSwapManager:
                 expert_counts.reshape(-1),
                 base_group_counts.reshape(-1),
                 expert_group_counts.reshape(-1),
+                base_rank_counts.reshape(-1),
+                expert_rank_counts.reshape(-1),
                 pair_counts.reshape(-1),
             ),
             dim=0,
@@ -1972,15 +2015,24 @@ class ExpertSwapManager:
 
         base_offset = layer.num_experts
         expert_group_offset = base_offset + num_groups
-        pair_offset = expert_group_offset + layer.num_experts * num_groups
+        rank_offset = expert_group_offset + layer.num_experts * num_groups
+        expert_rank_offset = rank_offset + self.hierarchy.ep_size
+        pair_offset = expert_rank_offset + layer.num_experts * self.hierarchy.ep_size
         global_expert_counts = flat_stats[: layer.num_experts]
         global_base_group_counts = flat_stats[base_offset:expert_group_offset]
-        global_expert_group_counts = flat_stats[expert_group_offset:pair_offset].view(layer.num_experts, num_groups)
+        global_expert_group_counts = flat_stats[expert_group_offset:rank_offset].view(layer.num_experts, num_groups)
+        global_base_rank_counts = flat_stats[rank_offset:expert_rank_offset]
+        global_expert_rank_counts = flat_stats[expert_rank_offset:pair_offset].view(
+            layer.num_experts,
+            self.hierarchy.ep_size,
+        )
         global_pair_counts = flat_stats[pair_offset:]
         current_cost, costs = _costs_from_global_2d_stats(
             expert_counts=global_expert_counts,
             base_group_counts=global_base_group_counts,
             expert_group_counts=global_expert_group_counts,
+            base_rank_counts=global_base_rank_counts,
+            expert_rank_counts=global_expert_rank_counts,
             pair_counts=global_pair_counts,
             pairs=pairs,
             num_experts=layer.num_experts,
@@ -2031,6 +2083,14 @@ class ExpertSwapManager:
                 selected = selected.to(torch.long)
                 expert_counts = torch.bincount(selected.reshape(-1), minlength=layer.num_experts).to(torch.float32)
                 flat_parts: list[torch.Tensor] = [expert_counts.reshape(-1)]
+                num_local_experts = max(1, layer.num_experts // self.hierarchy.ep_size)
+                rank_by_logical = torch.div(logical_to_physical, num_local_experts, rounding_mode="floor")
+                base_rank_counts, expert_rank_counts = _selector_group_stats(
+                    selected,
+                    layer.num_experts,
+                    rank_by_logical,
+                    self.hierarchy.ep_size,
+                )
                 group_by_levels: list[torch.Tensor] = []
                 num_group_rows: list[int] = []
                 for u_i, num_groups in level_shapes[: max_dim - 1]:
@@ -2045,6 +2105,7 @@ class ExpertSwapManager:
                     flat_parts.extend((base_group_counts.reshape(-1), expert_group_counts.reshape(-1)))
                     group_by_levels.append(group_by_logical)
                     num_group_rows.append(num_groups)
+                flat_parts.extend((base_rank_counts.reshape(-1), expert_rank_counts.reshape(-1)))
                 flat_stats = torch.cat(flat_parts, dim=0)
                 layer_stats.append((flat_stats, logical_to_physical, group_by_levels, selected))
                 level_group_rows.append(num_group_rows)
@@ -2119,8 +2180,16 @@ class ExpertSwapManager:
                         global_flat[offset : offset + group_count].view(num_experts, num_groups)
                     )
                     offset += group_count
+                base_rank_counts = global_flat[offset : offset + self.hierarchy.ep_size]
+                offset += self.hierarchy.ep_size
+                rank_count = num_experts * self.hierarchy.ep_size
+                expert_rank_counts = global_flat[offset : offset + rank_count].view(
+                    num_experts, self.hierarchy.ep_size
+                )
                 current_cost, costs = _costs_from_global_hierarchy_stats(
                     expert_counts=expert_counts,
+                    base_rank_counts=base_rank_counts,
+                    expert_rank_counts=expert_rank_counts,
                     level_base_group_counts=level_base_group_counts,
                     level_expert_group_counts=level_expert_group_counts,
                     pair_counts=global_pair_counts[layer_idx],

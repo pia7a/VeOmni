@@ -470,6 +470,84 @@ def test_fast_2d_expert_swap_cost_matches_generic_estimator():
     torch.testing.assert_close(costs.cpu(), torch.tensor(expected_costs, dtype=torch.float32))
 
 
+def test_fast_2d_expert_swap_cost_uses_rank_max_for_intra_stage():
+    selected_experts = torch.tensor([[0], [0], [0], [0], [1], [1], [1], [1], [4], [4], [4], [4]])
+    placement = torch.arange(8, dtype=torch.long)
+    hierarchy = Hierarchy(ep_size=4, group_sizes=(2, 4), source="test")
+    perf_model = HierMoEPerfModel(
+        a2a=LinkCost(alpha=0.0, beta=0.0),
+        inter=(LinkCost(alpha=0.0, beta=0.0),),
+        intra=LinkCost(alpha=0.0, beta=1.0),
+        source="test",
+    )
+    candidate_pairs = torch.tensor([(1, 2)], dtype=torch.long)
+
+    result = expert_swap_module._estimate_swap_pair_costs_fast_2d(
+        selected_experts=selected_experts,
+        num_experts=8,
+        hidden_size=1,
+        bytes_per_element=1,
+        hierarchy=hierarchy,
+        perf_model=perf_model,
+        gamma=10.0,
+        logical_to_physical=placement,
+        candidate_pairs=candidate_pairs,
+    )
+    assert result is not None
+    current_cost, _pairs, costs = result
+
+    assert float(current_cost.item()) == pytest.approx(16.0)
+    assert float(costs[0].item()) == pytest.approx(8.0)
+
+
+def test_global_2d_expert_swap_cost_uses_rank_max_for_intra_stage():
+    selected_experts = torch.tensor([[0], [0], [0], [0], [1], [1], [1], [1], [4], [4], [4], [4]])
+    placement = torch.arange(8, dtype=torch.long)
+    hierarchy = Hierarchy(ep_size=4, group_sizes=(2, 4), source="test")
+    perf_model = HierMoEPerfModel(
+        a2a=LinkCost(alpha=0.0, beta=0.0),
+        inter=(LinkCost(alpha=0.0, beta=0.0),),
+        intra=LinkCost(alpha=0.0, beta=1.0),
+        source="test",
+    )
+    candidate_pairs = torch.tensor([(1, 2)], dtype=torch.long)
+    rank_by_logical = torch.div(placement, 2, rounding_mode="floor")
+    group_by_logical = torch.div(placement, 4, rounding_mode="floor")
+    expert_counts, base_group_counts, expert_group_counts = expert_swap_module._selector_stats_2d(
+        selected_experts,
+        num_experts=8,
+        group_by_logical=group_by_logical,
+        num_groups=2,
+    )
+    base_rank_counts, expert_rank_counts = expert_swap_module._selector_group_stats(
+        selected_experts,
+        num_experts=8,
+        group_by_logical=rank_by_logical,
+        num_groups=4,
+    )
+    pair_counts = expert_swap_module._candidate_pair_token_counts(selected_experts, candidate_pairs, num_experts=8)
+
+    current_cost, costs = expert_swap_module._costs_from_global_2d_stats(
+        expert_counts=expert_counts,
+        base_group_counts=base_group_counts,
+        expert_group_counts=expert_group_counts,
+        base_rank_counts=base_rank_counts,
+        expert_rank_counts=expert_rank_counts,
+        pair_counts=pair_counts,
+        pairs=candidate_pairs,
+        num_experts=8,
+        hidden_size=1,
+        bytes_per_element=1,
+        hierarchy=hierarchy,
+        perf_model=perf_model,
+        gamma=10.0,
+        logical_to_physical=placement,
+    )
+
+    assert float(current_cost.item()) == pytest.approx(16.0)
+    assert float(costs[0].item()) == pytest.approx(8.0)
+
+
 def test_fast_hierarchy_expert_swap_cost_matches_generic_estimator():
     selected_experts = torch.tensor(
         [
@@ -496,7 +574,7 @@ def test_fast_hierarchy_expert_swap_cost_matches_generic_estimator():
         intra=LinkCost(alpha=0.1, beta=0.1),
         source="test",
     )
-    candidate_pairs = torch.tensor([(0, 15), (0, 7), (4, 12), (1, 14), (2, 8), (5, 10)], dtype=torch.long)
+    candidate_pairs = torch.tensor([(0, 15), (4, 6), (4, 12), (1, 14), (2, 8), (5, 10)], dtype=torch.long)
     expert_counts = torch.bincount(selected_experts.reshape(-1), minlength=16).to(torch.float32)
     level_base_group_counts = []
     level_expert_group_counts = []
@@ -511,10 +589,19 @@ def test_fast_hierarchy_expert_swap_cost_matches_generic_estimator():
         )
         level_base_group_counts.append(base_counts)
         level_expert_group_counts.append(expert_group_counts)
+    rank_by_logical = torch.div(placement, 2, rounding_mode="floor")
+    base_rank_counts, expert_rank_counts = expert_swap_module._selector_group_stats(
+        selected_experts,
+        16,
+        rank_by_logical,
+        hierarchy.ep_size,
+    )
     pair_counts = expert_swap_module._candidate_pair_token_counts(selected_experts, candidate_pairs, 16)
 
     current_cost, costs = expert_swap_module._costs_from_global_hierarchy_stats(
         expert_counts=expert_counts,
+        base_rank_counts=base_rank_counts,
+        expert_rank_counts=expert_rank_counts,
         level_base_group_counts=level_base_group_counts,
         level_expert_group_counts=level_expert_group_counts,
         pair_counts=pair_counts,
