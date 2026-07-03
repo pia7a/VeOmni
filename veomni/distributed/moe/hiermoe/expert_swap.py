@@ -289,6 +289,23 @@ class _OptimizerParamBinding:
     group: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class _RedundantGradBucketItem:
+    local_grad: torch.Tensor
+    local_slots: tuple[int, ...]
+    shape: torch.Size
+    numel: int
+
+
+@dataclass
+class _RedundantGradBucket:
+    owner_rank: int
+    copy_ranks: tuple[int, ...]
+    items: tuple[_RedundantGradBucketItem, ...]
+    send_buffer: torch.Tensor
+    accum_buffer: torch.Tensor | None = None
+
+
 _SwapBucketItem = tuple[torch.Tensor, int, torch.Tensor, int, int]
 
 
@@ -2510,12 +2527,12 @@ class ExpertSwapManager:
         return committed
 
     @torch.no_grad()
-    def _sync_redundant_grads_for_params(
+    def _redundant_grad_buckets_for_group(
         self,
         params: Iterable[torch.nn.Parameter],
         layer: ExpertLayerState,
         slots: list[int],
-    ) -> None:
+    ) -> list[_RedundantGradBucket]:
         owner_rank = min(int(slot) // layer.num_local_experts for slot in slots)
         local_slots = [
             int(slot) % layer.num_local_experts
@@ -2523,7 +2540,7 @@ class ExpertSwapManager:
             if int(slot) // layer.num_local_experts == self.ep_rank
         ]
         if not local_slots:
-            return
+            return []
 
         buckets: dict[
             tuple[torch.device, torch.dtype],
@@ -2544,46 +2561,106 @@ class ExpertSwapManager:
                 (local_grad, tuple(local_slots), local_sum.shape, int(flat_sum.numel()), flat_sum)
             )
         if not buckets:
-            return
+            return []
 
-        def _unpack_synced(
-            buffer: torch.Tensor, bucket: list[tuple[torch.Tensor, tuple[int, ...], torch.Size, int, torch.Tensor]]
-        ) -> None:
-            offset = 0
-            for local_grad, bucket_local_slots, shape, numel, _flat_sum in bucket:
-                synced = buffer[offset : offset + numel].view(shape)
-                for local_slot in bucket_local_slots:
-                    local_grad.detach()[local_slot].copy_(synced)
-                offset += numel
-
-        if self.ep_group is None or self.ep_size <= 1:
-            for bucket in buckets.values():
-                send_buffer = torch.cat([item[4] for item in bucket], dim=0) if len(bucket) > 1 else bucket[0][4]
-                _unpack_synced(send_buffer, bucket)
-            return
-
-        copy_ranks = sorted({int(slot) // layer.num_local_experts for slot in slots})
-        owner_global_rank = _ep_global_rank(self.ep_group, owner_rank)
+        copy_ranks = tuple(sorted({int(slot) // layer.num_local_experts for slot in slots}))
+        grad_buckets: list[_RedundantGradBucket] = []
         for bucket in buckets.values():
             send_buffer = torch.cat([item[4] for item in bucket], dim=0) if len(bucket) > 1 else bucket[0][4]
-            if self.ep_rank == owner_rank:
-                accum = send_buffer.clone()
-                for src_rank in copy_ranks:
-                    if src_rank == owner_rank:
+            items = tuple(
+                _RedundantGradBucketItem(
+                    local_grad=item[0],
+                    local_slots=item[1],
+                    shape=item[2],
+                    numel=item[3],
+                )
+                for item in bucket
+            )
+            grad_buckets.append(
+                _RedundantGradBucket(
+                    owner_rank=owner_rank,
+                    copy_ranks=copy_ranks,
+                    items=items,
+                    send_buffer=send_buffer,
+                )
+            )
+        return grad_buckets
+
+    @staticmethod
+    def _unpack_redundant_grad_bucket(buffer: torch.Tensor, bucket: _RedundantGradBucket) -> None:
+        offset = 0
+        for item in bucket.items:
+            synced = buffer[offset : offset + item.numel].view(item.shape)
+            for local_slot in item.local_slots:
+                item.local_grad.detach()[local_slot].copy_(synced)
+            offset += item.numel
+
+    def _sync_redundant_grad_bucket_wave(self, buckets: list[_RedundantGradBucket]) -> None:
+        if not buckets:
+            return
+        if self.ep_group is None or self.ep_size <= 1:
+            for bucket in buckets:
+                self._unpack_redundant_grad_bucket(bucket.send_buffer, bucket)
+            return
+
+        for bucket in buckets:
+            if self.ep_rank not in bucket.copy_ranks:
+                continue
+            if self.ep_rank == bucket.owner_rank:
+                accum_buffer = bucket.send_buffer.clone()
+                for src_rank in bucket.copy_ranks:
+                    if src_rank == bucket.owner_rank:
                         continue
-                    recv_buffer = torch.empty_like(accum)
-                    dist.recv(recv_buffer, src=_ep_global_rank(self.ep_group, src_rank))
-                    accum.add_(recv_buffer)
-                for dst_rank in copy_ranks:
-                    if dst_rank == owner_rank:
-                        continue
-                    dist.send(accum, dst=_ep_global_rank(self.ep_group, dst_rank))
-                _unpack_synced(accum, bucket)
+                    recv_buffer = torch.empty_like(bucket.send_buffer)
+                    works = dist.batch_isend_irecv(
+                        [dist.P2POp(dist.irecv, recv_buffer, _ep_global_rank(self.ep_group, src_rank))]
+                    )
+                    for work in works:
+                        work.wait()
+                    accum_buffer.add_(recv_buffer)
+                bucket.accum_buffer = accum_buffer
             else:
-                dist.send(send_buffer, dst=owner_global_rank)
-                synced = torch.empty_like(send_buffer)
-                dist.recv(synced, src=owner_global_rank)
-                _unpack_synced(synced, bucket)
+                works = dist.batch_isend_irecv(
+                    [
+                        dist.P2POp(
+                            dist.isend,
+                            bucket.send_buffer,
+                            _ep_global_rank(self.ep_group, bucket.owner_rank),
+                        )
+                    ]
+                )
+                for work in works:
+                    work.wait()
+
+            if self.ep_rank == bucket.owner_rank:
+                if bucket.accum_buffer is None:
+                    raise RuntimeError("HierMoE redundant gradient sync owner has no accumulated buffer.")
+                scatter_ops: list[dist.P2POp] = []
+                for dst_rank in bucket.copy_ranks:
+                    if dst_rank == bucket.owner_rank:
+                        continue
+                    scatter_ops.append(
+                        dist.P2POp(dist.isend, bucket.accum_buffer, _ep_global_rank(self.ep_group, dst_rank))
+                    )
+                if scatter_ops:
+                    works = dist.batch_isend_irecv(scatter_ops)
+                    for work in works:
+                        work.wait()
+                self._unpack_redundant_grad_bucket(bucket.accum_buffer, bucket)
+            else:
+                recv_buffer = torch.empty_like(bucket.send_buffer)
+                works = dist.batch_isend_irecv(
+                    [
+                        dist.P2POp(
+                            dist.irecv,
+                            recv_buffer,
+                            _ep_global_rank(self.ep_group, bucket.owner_rank),
+                        )
+                    ]
+                )
+                for work in works:
+                    work.wait()
+                self._unpack_redundant_grad_bucket(recv_buffer, bucket)
 
     @torch.no_grad()
     def sync_redundant_gradients(self) -> None:
@@ -2592,7 +2669,10 @@ class ExpertSwapManager:
                 if layer.slot_to_logical is None:
                     continue
                 for _logical_expert, slots in layer.redundant_copy_groups():
-                    self._sync_redundant_grads_for_params((layer.gate_up_proj, layer.down_proj), layer, list(slots))
+                    buckets = self._redundant_grad_buckets_for_group(
+                        (layer.gate_up_proj, layer.down_proj), layer, list(slots)
+                    )
+                    self._sync_redundant_grad_bucket_wave(buckets)
 
     @torch.no_grad()
     def maybe_swap(self, step: int) -> str:

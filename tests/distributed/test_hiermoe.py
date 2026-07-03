@@ -1166,8 +1166,11 @@ def _redundant_slot_cover_and_grad_sync_worker():
         module.down_proj.grad[1].fill_(3.0)
     original_send = dist.send
     original_recv = dist.recv
+    original_batch_isend_irecv = dist.batch_isend_irecv
     send_call_count = 0
     recv_call_count = 0
+    batch_call_count = 0
+    batch_op_counts = []
 
     def _count_send(*args, **kwargs):
         nonlocal send_call_count
@@ -1179,16 +1182,26 @@ def _redundant_slot_cover_and_grad_sync_worker():
         recv_call_count += 1
         return original_recv(*args, **kwargs)
 
+    def _count_batch_isend_irecv(ops):
+        nonlocal batch_call_count
+        batch_call_count += 1
+        batch_op_counts.append(len(ops))
+        return original_batch_isend_irecv(ops)
+
     dist.send = _count_send
     dist.recv = _count_recv
+    dist.batch_isend_irecv = _count_batch_isend_irecv
     try:
         manager.sync_redundant_gradients()
     finally:
         dist.send = original_send
         dist.recv = original_recv
+        dist.batch_isend_irecv = original_batch_isend_irecv
 
-    assert send_call_count == 1
-    assert recv_call_count == 1
+    assert send_call_count == 0
+    assert recv_call_count == 0
+    assert batch_call_count == 2
+    assert batch_op_counts == [1, 1]
 
     if rank == 0:
         torch.testing.assert_close(module.gate_up_proj.grad[2], torch.full_like(module.gate_up_proj.grad[2], 12.0))
