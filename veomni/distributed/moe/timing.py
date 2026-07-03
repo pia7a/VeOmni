@@ -34,12 +34,12 @@ def _env_flag(name: str, default: bool = False) -> bool:
         return default
     return raw.lower() in {"1", "true", "yes", "on", "y"}
 
+
 def _sync_timing_events() -> bool:
     return _env_flag(
         "VEOMNI_MOE_TIMING_SYNC_EVENTS",
         _env_flag("VEOMNI_MOE_TIMING_SYNC_SPANS", False),
     )
-
 
 
 def _torch_profiler_requested() -> bool:
@@ -274,7 +274,7 @@ def _sum_span_rows(spans: list[dict[str, Any]], keys: list[str]) -> list[dict[st
 
     rows = []
     for group_key, row in sorted(grouped.items(), key=lambda item: tuple(str(value) for value in item[0])):
-        item = {key: value for key, value in zip(keys, group_key, strict=True)}
+        item = dict(zip(keys, group_key, strict=True))
         item.update(row)
         calls = max(1, int(item["calls"]))
         item["cuda_ms_avg"] = float(item["cuda_ms_sum"]) / calls
@@ -294,7 +294,9 @@ def flush_moe_timing_spans() -> dict[str, Any]:
     return {
         "span_layers": _sum_span_rows(spans, ["layer", "direction", "component", "section"]),
         "span_layers_by_phase": _sum_span_rows(spans, ["phase", "layer", "direction", "component", "section"]),
-        "span_calls": _sum_span_rows(spans, ["call_index", "micro_batch", "layer", "direction", "component", "section"]),
+        "span_calls": _sum_span_rows(
+            spans, ["call_index", "micro_batch", "layer", "direction", "component", "section"]
+        ),
         "span_calls_by_phase": _sum_span_rows(
             spans, ["phase", "call_index", "micro_batch", "layer", "direction", "component", "section"]
         ),

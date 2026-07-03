@@ -65,7 +65,9 @@ class MoERouterMonitorCallback(Callback):
         if timing_dir:
             self.timing_jsonl_path = Path(timing_dir) / f"moe_timing_rank{args.train.global_rank}.jsonl"
 
-        validator_dir = os.environ.get("VEOMNI_MOE_VALIDATOR_DIR") if _env_flag("VEOMNI_MOE_VALIDATOR_ENABLE") else None
+        validator_dir = (
+            os.environ.get("VEOMNI_MOE_VALIDATOR_DIR") if _env_flag("VEOMNI_MOE_VALIDATOR_ENABLE") else None
+        )
         if validator_dir is None and _env_flag("VEOMNI_MOE_VALIDATOR_ENABLE"):
             profile_dir = os.environ.get("VERL_MOE_PROFILE_DIR")
             if profile_dir:

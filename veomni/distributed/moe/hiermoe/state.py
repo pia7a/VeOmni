@@ -18,7 +18,7 @@ from typing import Any
 import torch.distributed as dist
 
 from ....utils import logging
-from .expert_swap import ExpertSwapManager
+from .expert_swap import ExpertSwapManager, expand_redundant_expert_slots
 from .metrics import peek_hiermoe_metrics
 from .perf_model import HierMoEPerfModel
 from .topology import Hierarchy, infer_hierarchy
@@ -34,6 +34,8 @@ class HierMoEState:
     expert_swap: bool
     expert_swap_interval: int
     expert_swap_max_pairs_per_layer: int
+    redundant_slot_increment_per_device: int
+    max_slot_op_search_rounds: int
     expert_swap_mode: str
     debug_validate: bool
     current_step: int
@@ -90,6 +92,8 @@ def configure_hiermoe(
             ep_rank=ep_rank,
             expert_swap_interval=int(config.expert_swap_interval),
             expert_swap_max_pairs_per_layer=int(config.expert_swap_max_pairs_per_layer),
+            redundant_slot_increment_per_device=int(config.redundant_slot_increment_per_device),
+            max_slot_op_search_rounds=int(config.max_slot_op_search_rounds),
             smooth_max_gamma=float(config.smooth_max_gamma),
             hierarchy=hierarchy,
             perf_model=perf_model,
@@ -101,6 +105,8 @@ def configure_hiermoe(
         expert_swap=bool(config.expert_swap),
         expert_swap_interval=int(config.expert_swap_interval),
         expert_swap_max_pairs_per_layer=int(config.expert_swap_max_pairs_per_layer),
+        redundant_slot_increment_per_device=max(0, int(config.redundant_slot_increment_per_device)),
+        max_slot_op_search_rounds=max(1, int(config.max_slot_op_search_rounds)),
         expert_swap_mode=str(config.expert_swap_mode),
         debug_validate=bool(config.debug_validate),
         current_step=0,
@@ -113,7 +119,8 @@ def configure_hiermoe(
     if config.enable:
         logger.info_rank0(
             "HierMoE configured: active=%s ep_size=%s hierarchy=%s perf_model_source=%s expert_swap=%s "
-            "expert_swap_max_pairs_per_layer=%s expert_swap_mode=%s",
+            "expert_swap_max_pairs_per_layer=%s expert_swap_mode=%s redundant_slot_increment_per_device=%s "
+            "max_slot_op_search_rounds=%s",
             active,
             ep_size,
             hierarchy.group_sizes,
@@ -121,6 +128,8 @@ def configure_hiermoe(
             config.expert_swap,
             config.expert_swap_max_pairs_per_layer,
             config.expert_swap_mode,
+            config.redundant_slot_increment_per_device,
+            config.max_slot_op_search_rounds,
         )
     return _STATE
 
@@ -150,10 +159,33 @@ def bind_hiermoe_model(model: Any) -> None:
         state.expert_swap_manager.register_model(model)
 
 
+def maybe_expand_hiermoe_expert_slots(model: Any, ep_size: int) -> None:
+    state = _STATE
+    if state is None or not state.active or not state.expert_swap or state.redundant_slot_increment_per_device <= 0:
+        return
+    expanded = expand_redundant_expert_slots(
+        model,
+        ep_size=int(ep_size),
+        redundant_slot_increment_per_device=state.redundant_slot_increment_per_device,
+    )
+    if expanded:
+        logger.info_rank0(
+            "HierMoE reserved %s redundant expert slot(s) per EP rank across %s layer(s).",
+            state.redundant_slot_increment_per_device,
+            expanded,
+        )
+
+
 def bind_hiermoe_optimizer(optimizer: Any) -> None:
     state = _STATE
     if state is not None and state.expert_swap_manager is not None:
         state.expert_swap_manager.bind_optimizer(optimizer)
+
+
+def sync_hiermoe_redundant_gradients() -> None:
+    state = _STATE
+    if state is not None and state.expert_swap_manager is not None:
+        state.expert_swap_manager.sync_redundant_gradients()
 
 
 def get_hiermoe_expert_layer_key(module: Any) -> str | None:
@@ -218,6 +250,23 @@ def _state_dict_has_non_identity_placement(state_dict: dict[str, Any] | None) ->
     if not state_dict:
         return False
     for payload in state_dict.get("layers", {}).values():
+        if payload.get("slot_to_logical") is not None:
+            slot_to_logical = list(payload.get("slot_to_logical", []))
+            num_experts = int(payload.get("num_experts", 0))
+            base_num_local_experts = int(payload.get("base_num_local_experts", 0))
+            num_local_experts = int(payload.get("num_local_experts", 0))
+            if num_experts <= 0 or base_num_local_experts <= 0 or num_local_experts <= 0:
+                return True
+            expected = [-1 for _ in slot_to_logical]
+            for logical in range(num_experts):
+                rank, local_slot = divmod(logical, base_num_local_experts)
+                physical = rank * num_local_experts + local_slot
+                if physical >= len(expected):
+                    return True
+                expected[physical] = logical
+            if slot_to_logical != expected:
+                return True
+            continue
         mapping = payload.get("logical_to_physical", [])
         if list(mapping) != list(range(len(mapping))):
             return True

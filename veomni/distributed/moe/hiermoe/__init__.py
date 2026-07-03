@@ -26,10 +26,12 @@ from .state import (
     hiermoe_has_non_identity_placement,
     hiermoe_state_dict,
     load_hiermoe_state_dict,
+    maybe_expand_hiermoe_expert_slots,
     maybe_log_hiermoe_metrics,
     maybe_run_hiermoe_expert_swap,
     set_hiermoe_layer_swap_forward_enabled,
     set_hiermoe_step,
+    sync_hiermoe_redundant_gradients,
 )
 
 
@@ -47,12 +49,14 @@ __all__ = [
     "hiermoe_has_non_identity_placement",
     "hiermoe_state_dict",
     "load_hiermoe_state_dict",
+    "maybe_expand_hiermoe_expert_slots",
     "maybe_log_hiermoe_metrics",
     "maybe_run_hiermoe_expert_swap",
+    "peek_hiermoe_metrics",
     "rank_dedup_combine",
     "rank_dedup_dispatch",
-    "peek_hiermoe_metrics",
     "record_hiermoe_metrics",
     "set_hiermoe_layer_swap_forward_enabled",
     "set_hiermoe_step",
+    "sync_hiermoe_redundant_gradients",
 ]

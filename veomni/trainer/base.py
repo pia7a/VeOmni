@@ -63,6 +63,7 @@ from ..distributed.moe.hiermoe import (
     maybe_run_hiermoe_expert_swap,
     set_hiermoe_layer_swap_forward_enabled,
     set_hiermoe_step,
+    sync_hiermoe_redundant_gradients,
 )
 from ..distributed.offloading import build_activation_offloading_context
 from ..distributed.parallel_state import get_parallel_state, init_parallel_state
@@ -564,6 +565,16 @@ class BaseTrainer(Stateful, ABC):
             if hiermoe_config.enable and hiermoe_config.expert_swap:
                 maybe_run_hiermoe_expert_swap(self.state.global_step)
 
+    def sync_hiermoe_redundant_gradients(self) -> None:
+        hiermoe_config = self.args.train.hiermoe
+        if (
+            hiermoe_config.enable
+            and hiermoe_config.expert_swap
+            and hiermoe_config.redundant_slot_increment_per_device > 0
+        ):
+            with self._full_profile_range("hiermoe_redundant_grad_sync"):
+                sync_hiermoe_redundant_gradients()
+
     def preforward(self, micro_batch: List[Dict[str, Any]]) -> Dict[str, Any]:
         """Preprocess micro batches before forward pass.
 
@@ -687,6 +698,8 @@ class BaseTrainer(Stateful, ABC):
             total_loss += loss.item()
             for k, v in loss_dict.items():
                 total_loss_dict[k] += v.item()
+
+        self.sync_hiermoe_redundant_gradients()
 
         # Gradient clipping
         with self._full_profile_range("grad_clip"):

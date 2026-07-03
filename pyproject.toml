@@ -295,7 +295,7 @@ select = ["B", "C", "E", "F", "I", "W"]
 # Patch gen configs reference names from add_post_import_block (e.g. OpSlot
 # instances, rotate_half) that ruff can't resolve because they only exist as
 # string literals until patchgen materializes them into the generated file.
-"veomni/models/transformers/**/generated/*.py" = ["E402", "B007"]
+"veomni/models/transformers/**/generated/*.py" = ["E402", "B007", "I001"]
 "veomni/models/transformers/**/*_patch_gen_config.py" = ["F821"]
 
 [tool.ruff.lint.isort]

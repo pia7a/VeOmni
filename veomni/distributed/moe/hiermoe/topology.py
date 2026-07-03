@@ -44,9 +44,7 @@ def infer_hierarchy(
             if size <= 0:
                 raise ValueError(f"Hierarchy group size must be positive, got {size}.")
         if explicit_sizes[-1] != ep_size and ep_size % explicit_sizes[-1] != 0:
-            raise ValueError(
-                f"The last hierarchy group size ({explicit_sizes[-1]}) must divide ep_size ({ep_size})."
-            )
+            raise ValueError(f"The last hierarchy group size ({explicit_sizes[-1]}) must divide ep_size ({ep_size}).")
         return Hierarchy(ep_size=ep_size, group_sizes=explicit_sizes, source="config")
 
     if topology != "auto":

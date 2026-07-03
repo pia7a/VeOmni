@@ -27,6 +27,23 @@ from .utils import check_fqn_match, get_module_from_path, set_module_from_path
 logger = logging.get_logger(__name__)
 
 
+def _is_hiermoe_redundant_slot_expert_param(
+    shard_group: str,
+    parameter_name: str,
+    tensor_shape: torch.Size,
+    target_shape: tuple,
+    para_size: int,
+) -> bool:
+    if shard_group != "ep" or len(tensor_shape) < 1 or len(target_shape) < 1:
+        return False
+    if not parameter_name.endswith((".experts.gate_up_proj", ".experts.down_proj")):
+        return False
+    if tensor_shape[0] % int(para_size) != 0:
+        return False
+    base_shard = tensor_shape[0] // int(para_size)
+    return target_shape[0] > base_shard and tuple(tensor_shape[1:]) == tuple(target_shape[1:])
+
+
 @dataclass
 class SpecInfo:
     para_name: str  # name of the ExtraParallel this fqn belongs to
@@ -183,9 +200,37 @@ class ParallelPlan:
 
             # Check if we need to slice based on tensor vs target shape mismatch
             if len(tensor.shape) >= 1 and len(target_shape) >= 1:
-                # If tensor has more feature than target, we need to slice
-                if tensor.shape[0] > target_shape[0] and tensor.shape[0] % target_shape[0] == 0:
-                    para_size = tensor.shape[0] // target_shape[0]
+                para_size = parallel_state.extra_parallel_sizes[shard_group]
+                if _is_hiermoe_redundant_slot_expert_param(
+                    shard_group,
+                    parameter_name,
+                    tensor.shape,
+                    target_shape,
+                    para_size,
+                ):
+                    base_shard = tensor.shape[0] // para_size
+                    para_rank = (
+                        parallel_state.extra_parallel_rank(shard_group)
+                        if parallel_state.extra_parallel_enabled(shard_group)
+                        else 0
+                    )
+                    start_idx = para_rank * base_shard
+                    end_idx = start_idx + base_shard
+                    padded = tensor.new_zeros(target_shape)
+                    padded[:base_shard].copy_(tensor[start_idx:end_idx])
+                    logger.info_rank0(
+                        f"{shard_group} parameter {parameter_name}: sliced {tensor.shape} -> "
+                        f"{tuple(padded.shape)} with {target_shape[0] - base_shard} empty local slots "
+                        f"for {shard_group} rank {para_rank}/{para_size}"
+                    )
+                    return padded
+
+                # If tensor has more feature than target, we need to slice.
+                if (
+                    tensor.shape[0] > target_shape[0]
+                    and tensor.shape[0] % target_shape[0] == 0
+                    and tensor.shape[0] // target_shape[0] == para_size
+                ):
                     para_rank = (
                         parallel_state.extra_parallel_rank(shard_group)
                         if parallel_state.extra_parallel_enabled(shard_group)

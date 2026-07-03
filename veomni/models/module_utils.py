@@ -59,6 +59,23 @@ if TYPE_CHECKING:
 logger = logging.get_logger(__name__)
 
 
+def _is_hiermoe_redundant_slot_expert_param(
+    para_group_name: str,
+    parameter_name: str,
+    tensor_shape: torch.Size,
+    target_shape: torch.Size,
+    para_size: int,
+) -> bool:
+    if para_group_name != "ep" or len(tensor_shape) < 1 or len(target_shape) < 1:
+        return False
+    if not parameter_name.endswith((".experts.gate_up_proj", ".experts.down_proj")):
+        return False
+    if tensor_shape[0] % int(para_size) != 0:
+        return False
+    base_chunk_dim0 = tensor_shape[0] // int(para_size)
+    return target_shape[0] > base_chunk_dim0 and tuple(tensor_shape[1:]) == tuple(target_shape[1:])
+
+
 @contextmanager
 def init_empty_weights():
     """
@@ -542,8 +559,27 @@ def rank0_load_and_broadcast_weights(
 
                 tensor = torch.nn.functional.pad(tensor, pad_size, value=0.0)
 
-            assert tensor.shape[0] // para_size == target_shape[0], (
-                f"Parallel {para_group_name}: padded shape {shape} at dim 0 // {para_size} == {tensor.shape[0] // para_size}, not equal to {target_shape[0]}"
+            allow_redundant_slot_padding = _is_hiermoe_redundant_slot_expert_param(
+                para_group_name,
+                name,
+                tensor.shape,
+                target_shape,
+                para_size,
+            )
+            base_chunk_dim0 = tensor.shape[0] // para_size
+            if allow_redundant_slot_padding:
+                assert base_chunk_dim0 <= target_shape[0], (
+                    f"Parallel {para_group_name}: padded shape {shape} at dim 0 // {para_size} == {base_chunk_dim0}, "
+                    f"larger than target local dim {target_shape[0]}"
+                )
+            else:
+                assert base_chunk_dim0 == target_shape[0], (
+                    f"Parallel {para_group_name}: padded shape {shape} at dim 0 // {para_size} == {base_chunk_dim0}, "
+                    f"not equal to target local dim {target_shape[0]} for {name}."
+                )
+            assert tuple(tensor.shape[1:]) == tuple(target_shape[1:]), (
+                f"Parallel {para_group_name}: tensor tail shape {tuple(tensor.shape[1:])} does not match "
+                f"target tail shape {tuple(target_shape[1:])} for {name}."
             )
 
             chunk_loaded_data = list(tensor.chunk(para_size, dim=0))
@@ -579,7 +615,16 @@ def rank0_load_and_broadcast_weights(
             #     when chunk_id = 3, send_seq = [3, 7], p2p tag = [6, 6]
 
             if dist.get_rank() == 0:
-                broadcast_buffer.copy_(chunk_loaded_data[chunk_id].contiguous())
+                chunk_tensor = chunk_loaded_data[chunk_id].contiguous()
+                if tuple(chunk_tensor.shape) == tuple(broadcast_buffer.shape):
+                    broadcast_buffer.copy_(chunk_tensor)
+                else:
+                    assert allow_redundant_slot_padding, (
+                        f"Parallel {para_group_name}: chunk shape {tuple(chunk_tensor.shape)} does not match "
+                        f"target broadcast buffer shape {tuple(broadcast_buffer.shape)} for {name}."
+                    )
+                    broadcast_buffer.zero_()
+                    broadcast_buffer[: chunk_tensor.shape[0]].copy_(chunk_tensor)
             dst_ranks = sorted(shard_dst_ranks[chunk_id])
             # One tag increment per chunk_id on every rank so the counter stays aligned.
             tag = _next_chunk_p2p_tag()

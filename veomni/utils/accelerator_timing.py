@@ -8,7 +8,7 @@ from typing import Any
 
 import torch
 
-from .device import get_device_type, get_torch_device, synchronize
+from .device import get_device_type, synchronize
 
 
 @dataclass

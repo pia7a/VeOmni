@@ -69,6 +69,8 @@ _SWAP_COST_CHUNK_CANDIDATES = min(
     _MAX_SWAP_CANDIDATES,
     _env_int("VEOMNI_HIERMOE_SWAP_COST_CHUNK_CANDIDATES", _MAX_SWAP_CANDIDATES),
 )
+_MAX_SLOT_OP_CANDIDATES = _env_int("VEOMNI_HIERMOE_SLOT_OP_MAX_CANDIDATES", 512)
+_SLOT_OP_REPLACE_PENALTY = float(os.environ.get("VEOMNI_HIERMOE_SLOT_OP_REPLACE_PENALTY", "0.25"))
 
 
 def _env_flag(name: str) -> bool:
@@ -81,6 +83,8 @@ _USE_GLOBAL_2D_SELECTOR = not _env_flag("VEOMNI_HIERMOE_SWAP_DISABLE_GLOBAL_2D")
 _USE_GLOBAL_HIERARCHY_SELECTOR = not _env_flag("VEOMNI_HIERMOE_SWAP_DISABLE_GLOBAL_HIERARCHY")
 _USE_LOCAL_CANDIDATE_COUNTS = _env_flag("VEOMNI_HIERMOE_SWAP_LOCAL_CANDIDATES")
 _SWAP_CANDIDATE_SHARDS = _env_candidate_shards("VEOMNI_HIERMOE_SWAP_CANDIDATE_SHARDS")
+_USE_FAST_SLOT_OP_SELECTOR = not _env_flag("VEOMNI_HIERMOE_SLOT_OP_DISABLE_FAST")
+_VERIFY_FAST_SLOT_OP_SELECTOR = _env_flag("VEOMNI_HIERMOE_SLOT_OP_FAST_VERIFY")
 
 
 def _full_timing_range(section: str):
@@ -111,27 +115,66 @@ class ExpertPlacement:
         return ExpertPlacement(logical_to_physical=tuple(mapping))
 
 
+def _initial_slot_to_logical(
+    num_experts: int,
+    base_num_local_experts: int,
+    slot_capacity_per_rank: int,
+    ep_size: int,
+) -> torch.Tensor:
+    layout = torch.full((int(ep_size) * int(slot_capacity_per_rank),), -1, dtype=torch.long)
+    for logical_expert in range(int(num_experts)):
+        rank, local_slot = divmod(logical_expert, int(base_num_local_experts))
+        layout[int(rank) * int(slot_capacity_per_rank) + int(local_slot)] = int(logical_expert)
+    return layout
+
+
+def _canonical_physical_slots(
+    num_experts: int,
+    base_num_local_experts: int,
+    slot_capacity_per_rank: int,
+) -> torch.Tensor:
+    canonical = torch.empty((int(num_experts),), dtype=torch.long)
+    for logical_expert in range(int(num_experts)):
+        rank, local_slot = divmod(logical_expert, int(base_num_local_experts))
+        canonical[logical_expert] = int(rank) * int(slot_capacity_per_rank) + int(local_slot)
+    return canonical
+
+
 @dataclass
 class ExpertLayerState:
     key: str
     module_id: int
     num_experts: int
+    base_num_local_experts: int
     num_local_experts: int
     gate_up_proj: torch.nn.Parameter
     down_proj: torch.nn.Parameter
     logical_to_physical: torch.Tensor
+    slot_to_logical: torch.Tensor | None = None
+    canonical_physical_slots: torch.Tensor | None = None
     latest_selected_experts: torch.Tensor | None = None
     latest_hidden_size: int = 0
     latest_bytes_per_element: int = 0
     is_identity: bool = True
     _device_mapping_cache: dict[torch.device, torch.Tensor] = field(default_factory=dict)
+    _device_slot_layout_cache: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
 
     def invalidate_cache(self) -> None:
         self._device_mapping_cache.clear()
+        self._device_slot_layout_cache.clear()
 
     def refresh_identity(self) -> None:
-        identity = torch.arange(self.num_experts, dtype=torch.long)
-        self.is_identity = torch.equal(self.logical_to_physical.cpu(), identity)
+        if self.slot_to_logical is not None:
+            expected = _initial_slot_to_logical(
+                self.num_experts,
+                self.base_num_local_experts,
+                self.num_local_experts,
+                self.num_experts // self.base_num_local_experts,
+            )
+            self.is_identity = torch.equal(self.slot_to_logical.cpu(), expected)
+        else:
+            identity = torch.arange(self.num_experts, dtype=torch.long)
+            self.is_identity = torch.equal(self.logical_to_physical.cpu(), identity)
 
     def mapping_for_device(self, device: torch.device) -> torch.Tensor:
         cached = self._device_mapping_cache.get(device)
@@ -140,12 +183,70 @@ class ExpertLayerState:
             self._device_mapping_cache[device] = cached
         return cached
 
+    @property
+    def slot_layout_enabled(self) -> bool:
+        return self.slot_to_logical is not None
+
+    @property
+    def num_physical_slots(self) -> int:
+        return self.num_local_experts * (self.num_experts // self.base_num_local_experts)
+
+    def copy_slots_for_device(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        cached = self._device_slot_layout_cache.get(device)
+        if cached is not None:
+            return cached
+        if self.slot_to_logical is None:
+            mapping = self.mapping_for_device(device)
+            copy_slots = mapping.view(self.num_experts, 1)
+            copy_mask = torch.ones_like(copy_slots, dtype=torch.bool)
+            cached = (copy_slots, copy_mask)
+            self._device_slot_layout_cache[device] = cached
+            return cached
+
+        slot_to_logical_cpu = self.slot_to_logical.detach().cpu()
+        counts = torch.bincount(slot_to_logical_cpu[slot_to_logical_cpu >= 0], minlength=self.num_experts)
+        max_copies = max(1, int(counts.max().item()))
+        copy_slots_cpu = torch.full((self.num_experts, max_copies), -1, dtype=torch.long)
+        copy_mask_cpu = torch.zeros((self.num_experts, max_copies), dtype=torch.bool)
+        offsets = torch.zeros((self.num_experts,), dtype=torch.long)
+        for physical_slot, logical_expert in enumerate(slot_to_logical_cpu.tolist()):
+            if logical_expert < 0:
+                continue
+            offset = int(offsets[logical_expert].item())
+            copy_slots_cpu[logical_expert, offset] = int(physical_slot)
+            copy_mask_cpu[logical_expert, offset] = True
+            offsets[logical_expert] += 1
+        cached = (
+            copy_slots_cpu.to(device=device, non_blocking=True),
+            copy_mask_cpu.to(device=device, non_blocking=True),
+        )
+        self._device_slot_layout_cache[device] = cached
+        return cached
+
 
 @dataclass(frozen=True)
 class _SwapTensorEntry:
     tensor: torch.Tensor
     lhs_slot: int
     rhs_slot: int
+
+
+@dataclass(frozen=True)
+class _CoverTensorEntry:
+    tensor: torch.Tensor
+    src_slot: int
+    dst_slot: int
+
+
+@dataclass(frozen=True)
+class _SlotOpCandidate:
+    kind: str
+    src_slot: int
+    dst_slot: int
+
+    def format(self) -> str:
+        arrow = "<->" if self.kind == "swap" else "->"
+        return f"{self.kind.upper()}({self.src_slot}{arrow}{self.dst_slot})"
 
 
 @dataclass(frozen=True)
@@ -183,6 +284,72 @@ def _local_tensor_view(tensor: torch.Tensor) -> torch.Tensor:
     return local
 
 
+def _copy_tensor_attrs(src: torch.Tensor, dst: torch.Tensor, attrs: tuple[str, ...]) -> None:
+    for attr in attrs:
+        if hasattr(src, attr):
+            setattr(dst, attr, getattr(src, attr))
+
+
+def _expanded_local_parameter(param: torch.nn.Parameter, target_slots: int) -> torch.nn.Parameter:
+    local = _local_tensor_view(param)
+    if int(local.shape[0]) == int(target_slots):
+        return param
+    if int(local.shape[0]) > int(target_slots):
+        raise ValueError(f"Cannot shrink HierMoE expert parameter from {tuple(local.shape)} to {target_slots} slots.")
+
+    expanded = torch.empty(
+        (int(target_slots), *tuple(local.shape[1:])),
+        dtype=local.dtype,
+        device=local.device,
+    )
+    if local.device.type != "meta":
+        expanded[: local.shape[0]].copy_(local.detach())
+        expanded[local.shape[0] :].zero_()
+    new_param = torch.nn.Parameter(expanded, requires_grad=param.requires_grad)
+    _copy_tensor_attrs(param, new_param, ("spec_info",))
+    return new_param
+
+
+def expand_redundant_expert_slots(model: nn.Module, *, ep_size: int, redundant_slot_increment_per_device: int) -> int:
+    """Reserve empty local expert slots after EP slicing and before FSDP wrapping."""
+
+    increment = max(0, int(redundant_slot_increment_per_device))
+    if increment == 0 or int(ep_size) <= 1:
+        return 0
+
+    expanded_layers = 0
+    for _key, module in model.named_modules():
+        if not (
+            hasattr(module, "num_experts")
+            and hasattr(module, "gate_up_proj")
+            and hasattr(module, "down_proj")
+            and isinstance(module.gate_up_proj, torch.Tensor)
+            and isinstance(module.down_proj, torch.Tensor)
+        ):
+            continue
+        num_experts = int(module.num_experts)
+        if num_experts % int(ep_size) != 0:
+            raise ValueError(
+                f"HierMoE redundant slots require num_experts={num_experts} divisible by ep_size={ep_size}."
+            )
+        base_slots = num_experts // int(ep_size)
+        target_slots = base_slots + increment
+        gate_local = _local_tensor_view(module.gate_up_proj)
+        down_local = _local_tensor_view(module.down_proj)
+        if int(gate_local.shape[0]) == target_slots and int(down_local.shape[0]) == target_slots:
+            continue
+        if int(gate_local.shape[0]) != base_slots or int(down_local.shape[0]) != base_slots:
+            raise ValueError(
+                "HierMoE redundant slot expansion must run immediately after EP slicing. "
+                f"Expected {base_slots} local experts, got gate_up_proj={tuple(gate_local.shape)} "
+                f"down_proj={tuple(down_local.shape)}."
+            )
+        module.gate_up_proj = _expanded_local_parameter(module.gate_up_proj, target_slots)
+        module.down_proj = _expanded_local_parameter(module.down_proj, target_slots)
+        expanded_layers += 1
+    return expanded_layers
+
+
 def _slot_tensor(tensor: torch.Tensor, slot: int) -> torch.Tensor:
     local = _local_tensor_view(tensor)
     return local.detach()[slot : slot + 1].contiguous()
@@ -207,6 +374,16 @@ def _swap_local_slot(tensor: torch.Tensor, lhs_slot: int, rhs_slot: int) -> None
     tmp = local_tensor.detach()[lhs_slot].clone()
     local_tensor.detach()[lhs_slot].copy_(local_tensor.detach()[rhs_slot])
     local_tensor.detach()[rhs_slot].copy_(tmp)
+
+
+def _copy_local_slot(tensor: torch.Tensor, src_slot: int, dst_slot: int) -> None:
+    local_tensor = _local_tensor_view(tensor)
+    local_tensor.detach()[dst_slot].copy_(local_tensor.detach()[src_slot])
+
+
+def _zero_local_slot(tensor: torch.Tensor, slot: int) -> None:
+    local_tensor = _local_tensor_view(tensor)
+    local_tensor.detach()[slot].zero_()
 
 
 def _chunk_swap_bucket(bucket: list[_SwapBucketItem]) -> list[list[_SwapBucketItem]]:
@@ -460,6 +637,60 @@ def _exchange_or_swap_grouped_slot_entries_collective(
 
 
 @torch.no_grad()
+def _cover_slot_entries(
+    entries: Iterable[_CoverTensorEntry],
+    src_rank: int,
+    dst_rank: int,
+    ep_rank: int,
+    ep_group: dist.ProcessGroup | None,
+) -> None:
+    entry_list = list(entries)
+    if not entry_list:
+        return
+    if src_rank == dst_rank:
+        if ep_rank == src_rank:
+            for entry in entry_list:
+                _copy_local_slot(entry.tensor, entry.src_slot, entry.dst_slot)
+        return
+    if ep_group is None or ep_rank not in (src_rank, dst_rank):
+        return
+
+    peer_global_rank = _ep_global_rank(ep_group, dst_rank if ep_rank == src_rank else src_rank)
+    buckets: dict[tuple[torch.device, torch.dtype], list[tuple[torch.Tensor, int, torch.Tensor, int]]] = defaultdict(
+        list
+    )
+    for entry in entry_list:
+        local_tensor = _local_tensor_view(entry.tensor)
+        if ep_rank == src_rank:
+            view = local_tensor.detach()[entry.src_slot].contiguous().view(-1)
+            buckets[(view.device, view.dtype)].append((local_tensor, -1, view, int(view.numel())))
+        else:
+            view = local_tensor.detach()[entry.dst_slot].view(-1)
+            buckets[(view.device, view.dtype)].append((local_tensor, int(entry.dst_slot), view, int(view.numel())))
+
+    for bucket in buckets.values():
+        if ep_rank == src_rank:
+            send_buffer = torch.cat([item[2] for item in bucket], dim=0) if len(bucket) > 1 else bucket[0][2]
+            dist.send(send_buffer, dst=peer_global_rank)
+        else:
+            total_numel = sum(item[3] for item in bucket)
+            recv_buffer = torch.empty((total_numel,), dtype=bucket[0][2].dtype, device=bucket[0][2].device)
+            dist.recv(recv_buffer, src=peer_global_rank)
+            offset = 0
+            for _local_tensor, _dst_slot, view, numel in bucket:
+                view.copy_(recv_buffer[offset : offset + numel].view_as(view))
+                offset += numel
+
+
+@torch.no_grad()
+def _zero_slot_entries(entries: Iterable[_CoverTensorEntry], dst_rank: int, ep_rank: int) -> None:
+    if ep_rank != dst_rank:
+        return
+    for entry in entries:
+        _zero_local_slot(entry.tensor, entry.dst_slot)
+
+
+@torch.no_grad()
 def _exchange_or_swap_slots(
     tensors: Iterable[torch.Tensor],
     lhs_rank: int,
@@ -553,6 +784,14 @@ def _ensure_optimizer_state(optimizer: Any, param: torch.nn.Parameter) -> dict[s
     return _ensure_optimizer_state_for_group(optimizer, param, group)
 
 
+def _existing_optimizer_state(optimizer: Any, param: torch.nn.Parameter) -> dict[str, Any] | None:
+    state = getattr(optimizer, "state", None)
+    if state is None:
+        return None
+    existing = state.get(param)
+    return existing if existing else None
+
+
 def _build_optimizer_param_bindings(optimizer: Any) -> dict[int, tuple[_OptimizerParamBinding, ...]]:
     bindings: dict[int, list[_OptimizerParamBinding]] = defaultdict(list)
     for opt in _iter_leaf_optimizers(optimizer):
@@ -575,7 +814,7 @@ def _swap_optimizer_state_slots(
     ep_group: dist.ProcessGroup | None,
 ) -> None:
     for opt in _iter_leaf_optimizers(optimizer):
-        state = _ensure_optimizer_state(opt, param)
+        state = _existing_optimizer_state(opt, param)
         if not state:
             continue
         for value in state.values():
@@ -589,7 +828,7 @@ def _swap_optimizer_state_slots(
 def _optimizer_state_slot_tensors(optimizer: Any, param: torch.nn.Parameter) -> list[torch.Tensor]:
     tensors: list[torch.Tensor] = []
     for opt in _iter_leaf_optimizers(optimizer):
-        state = _ensure_optimizer_state(opt, param)
+        state = _existing_optimizer_state(opt, param)
         if not state:
             continue
         for value in state.values():
@@ -606,7 +845,7 @@ def _optimizer_state_slot_tensors_from_bindings(
 ) -> list[torch.Tensor]:
     tensors: list[torch.Tensor] = []
     for binding in bindings:
-        state = _ensure_optimizer_state_for_group(binding.optimizer, param, binding.group)
+        state = _existing_optimizer_state(binding.optimizer, param)
         if not state:
             continue
         for value in state.values():
@@ -1516,6 +1755,8 @@ class ExpertSwapManager:
         ep_rank: int,
         expert_swap_interval: int,
         expert_swap_max_pairs_per_layer: int,
+        redundant_slot_increment_per_device: int,
+        max_slot_op_search_rounds: int,
         smooth_max_gamma: float,
         hierarchy: Hierarchy,
         perf_model: HierMoEPerfModel,
@@ -1525,6 +1766,8 @@ class ExpertSwapManager:
         self.ep_rank = int(ep_rank)
         self.expert_swap_interval = int(expert_swap_interval)
         self.expert_swap_max_pairs_per_layer = int(expert_swap_max_pairs_per_layer)
+        self.redundant_slot_increment_per_device = max(0, int(redundant_slot_increment_per_device))
+        self.max_slot_op_search_rounds = max(1, int(max_slot_op_search_rounds))
         self.smooth_max_gamma = float(smooth_max_gamma)
         self.hierarchy = hierarchy
         self.perf_model = perf_model
@@ -1565,25 +1808,57 @@ class ExpertSwapManager:
 
         num_experts = int(module.num_experts)
         num_local_experts = int(local_gate_up_proj.shape[0])
-        if num_local_experts * self.ep_size != num_experts:
+        if num_experts % self.ep_size != 0:
             raise ValueError(
                 f"HierMoE layer {key} has {num_local_experts=} and {num_experts=} with ep_size={self.ep_size}."
             )
-        layer = self.layers.get(key)
-        mapping = (
-            torch.arange(num_experts, dtype=torch.long)
-            if layer is None
-            else layer.logical_to_physical.detach().cpu().clone()
+        base_num_local_experts = num_experts // self.ep_size
+        if num_local_experts not in {
+            base_num_local_experts,
+            base_num_local_experts + self.redundant_slot_increment_per_device,
+        }:
+            raise ValueError(
+                f"HierMoE layer {key} has {num_local_experts=} and {num_experts=} with ep_size={self.ep_size}."
+            )
+        slot_layout_enabled = (
+            self.redundant_slot_increment_per_device > 0 and num_local_experts > base_num_local_experts
         )
-        is_identity = torch.equal(mapping, torch.arange(num_experts, dtype=torch.long))
+        canonical_slots = (
+            _canonical_physical_slots(num_experts, base_num_local_experts, num_local_experts)
+            if slot_layout_enabled
+            else None
+        )
+        layer = self.layers.get(key)
+        if slot_layout_enabled:
+            mapping = canonical_slots.clone() if layer is None else layer.logical_to_physical.detach().cpu().clone()
+            slot_to_logical = (
+                _initial_slot_to_logical(num_experts, base_num_local_experts, num_local_experts, self.ep_size)
+                if layer is None or layer.slot_to_logical is None
+                else layer.slot_to_logical.detach().cpu().clone()
+            )
+            is_identity = torch.equal(
+                slot_to_logical,
+                _initial_slot_to_logical(num_experts, base_num_local_experts, num_local_experts, self.ep_size),
+            )
+        else:
+            mapping = (
+                torch.arange(num_experts, dtype=torch.long)
+                if layer is None
+                else layer.logical_to_physical.detach().cpu().clone()
+            )
+            slot_to_logical = None
+            is_identity = torch.equal(mapping, torch.arange(num_experts, dtype=torch.long))
         self.layers[key] = ExpertLayerState(
             key=key,
             module_id=id(module),
             num_experts=num_experts,
+            base_num_local_experts=base_num_local_experts,
             num_local_experts=num_local_experts,
             gate_up_proj=gate_up_proj,
             down_proj=down_proj,
             logical_to_physical=mapping,
+            slot_to_logical=slot_to_logical,
+            canonical_physical_slots=canonical_slots,
             is_identity=bool(is_identity),
         )
         self.module_id_to_key[id(module)] = key
@@ -1609,10 +1884,57 @@ class ExpertSwapManager:
         layer = self.layers.get(layer_key)
         if layer is None:
             return selected_experts
+        if layer.slot_layout_enabled:
+            return self._map_logical_to_slot(layer, selected_experts)
         if layer.is_identity:
             return selected_experts
         mapping = layer.mapping_for_device(selected_experts.device)
         return mapping.index_select(0, selected_experts.reshape(-1)).view_as(selected_experts)
+
+    def num_physical_slots(self, layer_key: str, fallback_num_experts: int) -> int:
+        layer = self.layers.get(layer_key)
+        if layer is None or not layer.slot_layout_enabled:
+            return int(fallback_num_experts)
+        return int(layer.num_physical_slots)
+
+    def _map_logical_to_slot(self, layer: ExpertLayerState, selected_experts: torch.Tensor) -> torch.Tensor:
+        original_ndim = selected_experts.ndim
+        selected = selected_experts.to(torch.long)
+        if selected.ndim == 1:
+            selected = selected.unsqueeze(-1)
+
+        copy_slots, copy_mask = layer.copy_slots_for_device(selected.device)
+        num_tokens, top_k = selected.shape
+        max_copies = int(copy_slots.shape[1])
+        flat_selected = selected.reshape(-1)
+        candidate_slots = copy_slots.index_select(0, flat_selected).view(num_tokens, top_k, max_copies)
+        candidate_mask = copy_mask.index_select(0, flat_selected).view(num_tokens, top_k, max_copies)
+        chosen = torch.empty((num_tokens, top_k), dtype=torch.long, device=selected.device)
+        inf = torch.full((num_tokens, max_copies), float("inf"), dtype=torch.float32, device=selected.device)
+
+        for top_idx in range(top_k):
+            slots = candidate_slots[:, top_idx, :]
+            valid = candidate_mask[:, top_idx, :]
+            ranks = torch.div(slots.clamp_min(0), layer.num_local_experts, rounding_mode="floor")
+            score = (ranks != self.ep_rank).to(torch.float32) * 0.25
+
+            if top_idx > 0:
+                prev = chosen[:, :top_idx]
+                prev_ranks = torch.div(prev, layer.num_local_experts, rounding_mode="floor")
+                rank_seen = (prev_ranks.unsqueeze(-1) == ranks.unsqueeze(1)).any(dim=1)
+                score = score + (~rank_seen).to(torch.float32)
+                for level, group_size in enumerate(self.hierarchy.group_sizes, start=1):
+                    group_size = max(1, int(group_size))
+                    groups = torch.div(ranks, group_size, rounding_mode="floor")
+                    prev_groups = torch.div(prev_ranks, group_size, rounding_mode="floor")
+                    group_seen = (prev_groups.unsqueeze(-1) == groups.unsqueeze(1)).any(dim=1)
+                    score = score + (~group_seen).to(torch.float32) * (1.0 / float(level + 1))
+
+            score = torch.where(valid, score, inf)
+            best = torch.argmin(score, dim=1)
+            chosen[:, top_idx] = slots.gather(1, best.unsqueeze(1)).squeeze(1)
+
+        return chosen.squeeze(-1) if original_ndim == 1 else chosen
 
     def record_routing(
         self,
@@ -1629,16 +1951,628 @@ class ExpertSwapManager:
         layer.latest_hidden_size = int(hidden_size)
         layer.latest_bytes_per_element = int(bytes_per_element)
 
+    def _map_logical_to_slot_with_layout(
+        self,
+        layer: ExpertLayerState,
+        selected_experts: torch.Tensor,
+        slot_to_logical: torch.Tensor,
+    ) -> torch.Tensor:
+        original_layout = layer.slot_to_logical
+        try:
+            layer.slot_to_logical = slot_to_logical
+            layer.invalidate_cache()
+            return self._map_logical_to_slot(layer, selected_experts)
+        finally:
+            layer.slot_to_logical = original_layout
+            layer.invalidate_cache()
+
+    def _slot_layout_cost(
+        self,
+        layer: ExpertLayerState,
+        slot_to_logical: torch.Tensor,
+        *,
+        reduce: bool = True,
+    ) -> torch.Tensor:
+        selected = layer.latest_selected_experts
+        if selected is None or selected.numel() == 0:
+            device = _local_tensor_view(layer.gate_up_proj).device
+            return torch.zeros((), dtype=torch.float32, device=device)
+        physical = self._map_logical_to_slot_with_layout(
+            layer,
+            selected.to(torch.long),
+            slot_to_logical.detach().cpu(),
+        )
+        cost = _estimate_physical_costs(
+            physical,
+            layer.num_physical_slots,
+            layer.latest_hidden_size,
+            layer.latest_bytes_per_element,
+            self.hierarchy,
+            self.perf_model,
+            self.smooth_max_gamma,
+        )[0].to(torch.float32)
+        if reduce and self.ep_group is not None and self.ep_size > 1:
+            dist.all_reduce(cost, op=dist.ReduceOp.SUM, group=self.ep_group)
+        return cost
+
+    def _slot_device_has_logical(
+        self,
+        slot_to_logical: torch.Tensor,
+        *,
+        layer: ExpertLayerState,
+        device_rank: int,
+        logical_expert: int,
+        exclude_slot: int | None = None,
+    ) -> bool:
+        start = int(device_rank) * layer.num_local_experts
+        end = start + layer.num_local_experts
+        for slot in range(start, end):
+            if exclude_slot is not None and slot == exclude_slot:
+                continue
+            if int(slot_to_logical[slot].item()) == int(logical_expert):
+                return True
+        return False
+
+    def _slot_layout_is_device_unique(self, layer: ExpertLayerState, slot_to_logical: torch.Tensor) -> bool:
+        for rank in range(self.ep_size):
+            seen: set[int] = set()
+            start = rank * layer.num_local_experts
+            for slot in range(start, start + layer.num_local_experts):
+                logical = int(slot_to_logical[slot].item())
+                if logical < 0:
+                    continue
+                if logical in seen:
+                    return False
+                seen.add(logical)
+        return True
+
+    def _is_canonical_slot(self, layer: ExpertLayerState, logical_expert: int, physical_slot: int) -> bool:
+        canonical = layer.canonical_physical_slots
+        return canonical is not None and int(canonical[int(logical_expert)].item()) == int(physical_slot)
+
+    def _is_legal_cover(
+        self,
+        layer: ExpertLayerState,
+        slot_to_logical: torch.Tensor,
+        src_slot: int,
+        dst_slot: int,
+        copy_counts: torch.Tensor,
+    ) -> bool:
+        if src_slot == dst_slot:
+            return False
+        src_logical = int(slot_to_logical[src_slot].item())
+        dst_logical = int(slot_to_logical[dst_slot].item())
+        if src_logical == dst_logical:
+            return False
+
+        dst_rank = int(dst_slot) // layer.num_local_experts
+        if src_logical >= 0:
+            if self._slot_device_has_logical(
+                slot_to_logical,
+                layer=layer,
+                device_rank=dst_rank,
+                logical_expert=src_logical,
+                exclude_slot=dst_slot,
+            ):
+                return False
+            if dst_logical >= 0:
+                if self._is_canonical_slot(layer, dst_logical, dst_slot):
+                    return False
+                if int(copy_counts[dst_logical].item()) <= 1:
+                    return False
+            return True
+
+        if dst_logical < 0:
+            return False
+        if self._is_canonical_slot(layer, dst_logical, dst_slot):
+            return False
+        return int(copy_counts[dst_logical].item()) > 1
+
+    def _enumerate_slot_ops(self, layer: ExpertLayerState, slot_to_logical: torch.Tensor) -> list[_SlotOpCandidate]:
+        ops: list[_SlotOpCandidate] = []
+        num_slots = int(slot_to_logical.numel())
+        active = slot_to_logical[slot_to_logical >= 0]
+        copy_counts = (
+            torch.bincount(active, minlength=layer.num_experts)
+            if active.numel()
+            else torch.zeros((layer.num_experts,), dtype=torch.long)
+        )
+
+        for lhs in range(num_slots):
+            for rhs in range(lhs + 1, num_slots):
+                lhs_logical = int(slot_to_logical[lhs].item())
+                rhs_logical = int(slot_to_logical[rhs].item())
+                if lhs_logical == rhs_logical:
+                    continue
+                swapped = slot_to_logical.clone()
+                swapped[lhs], swapped[rhs] = swapped[rhs].clone(), swapped[lhs].clone()
+                if self._slot_layout_is_device_unique(layer, swapped):
+                    ops.append(_SlotOpCandidate("swap", lhs, rhs))
+
+        for src in range(num_slots):
+            for dst in range(num_slots):
+                if self._is_legal_cover(layer, slot_to_logical, src, dst, copy_counts):
+                    ops.append(_SlotOpCandidate("cover", src, dst))
+        return ops
+
+    def _prioritize_slot_ops(
+        self,
+        layer: ExpertLayerState,
+        slot_to_logical: torch.Tensor,
+        ops: list[_SlotOpCandidate],
+    ) -> list[_SlotOpCandidate]:
+        max_candidates = max(1, int(_MAX_SLOT_OP_CANDIDATES))
+        if len(ops) <= max_candidates:
+            return ops
+        selected = layer.latest_selected_experts
+        count_device = selected.device if selected is not None else _local_tensor_view(layer.gate_up_proj).device
+        route_counts = torch.zeros((layer.num_experts,), dtype=torch.float32, device=count_device)
+        if selected is not None and selected.numel() > 0:
+            route_counts += torch.bincount(
+                selected.reshape(-1).to(torch.long),
+                minlength=layer.num_experts,
+            ).to(dtype=torch.float32, device=count_device)
+        if self.ep_group is not None and self.ep_size > 1:
+            dist.all_reduce(route_counts, op=dist.ReduceOp.SUM, group=self.ep_group)
+        route_counts = route_counts.detach().to(torch.device("cpu"))
+        if not bool((route_counts > 0).any().item()):
+            return ops[:max_candidates]
+        layout = slot_to_logical.detach().cpu()
+        scored: list[tuple[float, int]] = []
+        for idx, op in enumerate(ops):
+            src_logical = int(layout[op.src_slot].item())
+            dst_logical = int(layout[op.dst_slot].item())
+            src_score = float(route_counts[src_logical].item()) if src_logical >= 0 else 0.0
+            dst_score = float(route_counts[dst_logical].item()) if dst_logical >= 0 else 0.0
+            score = src_score + 0.25 * dst_score
+            if op.kind == "cover" and src_logical >= 0 and dst_logical < 0:
+                score += src_score
+            elif op.kind == "swap" and (src_logical < 0 or dst_logical < 0):
+                score += 0.5 * max(src_score, dst_score)
+            scored.append((score, idx))
+
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        return [ops[idx] for _score, idx in scored[:max_candidates]]
+
+    def _slot_route_counts_by_ep_rank(self, layer: ExpertLayerState) -> torch.Tensor:
+        selected = layer.latest_selected_experts
+        if selected is None or selected.numel() == 0:
+            return torch.zeros((self.ep_size, layer.num_experts), dtype=torch.float32)
+
+        local_counts = torch.bincount(
+            selected.reshape(-1).to(torch.long),
+            minlength=layer.num_experts,
+        ).to(dtype=torch.float32)
+        if self.ep_group is None or self.ep_size <= 1:
+            counts = torch.zeros((self.ep_size, layer.num_experts), dtype=torch.float32, device=local_counts.device)
+            counts[min(max(int(self.ep_rank), 0), int(self.ep_size) - 1)] = local_counts
+            return counts.detach().cpu()
+
+        gathered = torch.empty((self.ep_size * layer.num_experts,), dtype=torch.float32, device=local_counts.device)
+        dist.all_gather_into_tensor(gathered, local_counts.contiguous(), group=self.ep_group)
+        return gathered.view(self.ep_size, layer.num_experts).detach().cpu()
+
+    def _slot_distance_weight(self, lhs_rank: int, rhs_rank: int) -> float:
+        if int(lhs_rank) == int(rhs_rank):
+            return 0.0
+        weight = 1.0
+        for group_size in self.hierarchy.group_sizes:
+            group_size = max(1, int(group_size))
+            if int(lhs_rank) // group_size != int(rhs_rank) // group_size:
+                weight += 1.0
+        return weight
+
+    def _slot_copy_slots(self, slot_to_logical: torch.Tensor, logical_expert: int) -> list[int]:
+        return [
+            int(slot)
+            for slot in torch.nonzero(slot_to_logical == int(logical_expert), as_tuple=False).flatten().tolist()
+        ]
+
+    def _slot_source_for_logical(
+        self,
+        layer: ExpertLayerState,
+        slot_to_logical: torch.Tensor,
+        logical_expert: int,
+    ) -> int | None:
+        slots = self._slot_copy_slots(slot_to_logical, logical_expert)
+        if not slots:
+            return None
+        canonical = layer.canonical_physical_slots
+        if canonical is not None:
+            canonical_slot = int(canonical[int(logical_expert)].item())
+            if canonical_slot in slots:
+                return canonical_slot
+        return slots[0]
+
+    def _slot_nearest_copy_distance(
+        self,
+        layer: ExpertLayerState,
+        slot_to_logical: torch.Tensor,
+        *,
+        dst_rank: int,
+        logical_expert: int,
+        exclude_slot: int | None = None,
+    ) -> float:
+        distances = []
+        for slot in self._slot_copy_slots(slot_to_logical, logical_expert):
+            if exclude_slot is not None and int(slot) == int(exclude_slot):
+                continue
+            src_rank = int(slot) // layer.num_local_experts
+            distances.append(self._slot_distance_weight(dst_rank, src_rank))
+        return min(distances) if distances else float("inf")
+
+    def _select_fast_slot_cover_candidate(
+        self,
+        layer: ExpertLayerState,
+        slot_to_logical: torch.Tensor,
+        route_counts_by_rank: torch.Tensor,
+    ) -> _SlotOpCandidate | None:
+        layout = slot_to_logical.detach().cpu()
+        num_slots = int(layout.numel())
+        if num_slots == 0 or layer.num_experts <= 0 or layer.num_local_experts <= 0:
+            return None
+
+        num_ranks = int(self.ep_size)
+        slots_per_rank = int(layer.num_local_experts)
+        empty_slots = torch.nonzero(layout < 0, as_tuple=False).flatten()
+        if empty_slots.numel() == 0:
+            return None
+
+        first_empty_by_rank = torch.full((num_ranks,), -1, dtype=torch.long)
+        for slot in empty_slots.tolist():
+            rank = int(slot) // slots_per_rank
+            if 0 <= rank < num_ranks and int(first_empty_by_rank[rank].item()) < 0:
+                first_empty_by_rank[rank] = int(slot)
+        rank_has_empty = first_empty_by_rank >= 0
+        if not bool(rank_has_empty.any().item()):
+            return None
+
+        valid_slots = torch.nonzero(layout >= 0, as_tuple=False).flatten()
+        if valid_slots.numel() == 0:
+            return None
+        slot_ranks = torch.div(torch.arange(num_slots, dtype=torch.long), slots_per_rank, rounding_mode="floor")
+        valid_ranks = slot_ranks[valid_slots]
+        valid_experts = layout[valid_slots].to(dtype=torch.long)
+
+        rank_has_expert = torch.zeros((num_ranks, layer.num_experts), dtype=torch.bool)
+        in_range = (
+            (valid_ranks >= 0) & (valid_ranks < num_ranks) & (valid_experts >= 0) & (valid_experts < layer.num_experts)
+        )
+        if not bool(in_range.any().item()):
+            return None
+        rank_has_expert[valid_ranks[in_range], valid_experts[in_range]] = True
+
+        source_slots = torch.full((layer.num_experts,), -1, dtype=torch.long)
+        if layer.canonical_physical_slots is not None:
+            canonical = layer.canonical_physical_slots.detach().cpu().to(dtype=torch.long)
+            experts = torch.arange(layer.num_experts, dtype=torch.long)
+            valid_canonical = (canonical >= 0) & (canonical < num_slots)
+            canonical_lookup = canonical.clamp(0, max(num_slots - 1, 0))
+            canonical_matches = valid_canonical & (layout[canonical_lookup] == experts)
+            source_slots[canonical_matches] = canonical[canonical_matches]
+        for slot in valid_slots.tolist():
+            logical = int(layout[slot].item())
+            if 0 <= logical < layer.num_experts and int(source_slots[logical].item()) < 0:
+                source_slots[logical] = int(slot)
+        source_exists = source_slots >= 0
+        if not bool(source_exists.any().item()):
+            return None
+
+        rank_distance = torch.empty((num_ranks, num_ranks), dtype=torch.float32)
+        for dst_rank in range(num_ranks):
+            for src_rank in range(num_ranks):
+                rank_distance[dst_rank, src_rank] = float(self._slot_distance_weight(dst_rank, src_rank))
+
+        nearest_copy_distance = torch.full((num_ranks, layer.num_experts), float("inf"), dtype=torch.float32)
+        for src_rank in range(num_ranks):
+            experts_on_rank = rank_has_expert[src_rank]
+            if bool(experts_on_rank.any().item()):
+                nearest_copy_distance[:, experts_on_rank] = torch.minimum(
+                    nearest_copy_distance[:, experts_on_rank],
+                    rank_distance[:, src_rank].view(num_ranks, 1),
+                )
+
+        counts = route_counts_by_rank.detach().cpu().to(dtype=torch.float32)
+        if counts.ndim != 2 or int(counts.shape[1]) != int(layer.num_experts):
+            return None
+        if int(counts.shape[0]) != num_ranks:
+            normalized_counts = torch.zeros((num_ranks, layer.num_experts), dtype=torch.float32)
+            rows = min(num_ranks, int(counts.shape[0]))
+            normalized_counts[:rows] = counts[:rows]
+            counts = normalized_counts
+        scores = counts * nearest_copy_distance
+        scores = scores.masked_fill(~torch.isfinite(scores), 0.0)
+        scores = scores.masked_fill(nearest_copy_distance <= 0.0, 0.0)
+        scores = scores.masked_fill(counts <= 0.0, 0.0)
+        scores = scores.masked_fill(~rank_has_empty.view(num_ranks, 1), 0.0)
+        scores = scores.masked_fill(rank_has_expert, 0.0)
+        scores = scores.masked_fill(~source_exists.view(1, layer.num_experts), 0.0)
+
+        best_score = float(scores.max().item())
+        if not (best_score > 0.0):
+            return None
+        flat_idx = int(torch.argmax(scores).item())
+        dst_rank, logical_expert = divmod(flat_idx, layer.num_experts)
+        src_slot = int(source_slots[logical_expert].item())
+        dst_slot = int(first_empty_by_rank[dst_rank].item())
+        if src_slot < 0 or dst_slot < 0:
+            return None
+        return _SlotOpCandidate("cover", src_slot, dst_slot)
+
+    def _slot_op_has_positive_global_gain(
+        self,
+        layer: ExpertLayerState,
+        slot_to_logical: torch.Tensor,
+        op: _SlotOpCandidate,
+    ) -> bool:
+        current_cost = self._slot_layout_cost(layer, slot_to_logical, reduce=False)
+        new_cost = self._slot_layout_cost(layer, self._apply_slot_op_to_layout(slot_to_logical, op), reduce=False)
+        if self.ep_group is not None and self.ep_size > 1:
+            reduced = torch.stack((current_cost, new_cost)).to(dtype=torch.float32)
+            dist.all_reduce(reduced, op=dist.ReduceOp.SUM, group=self.ep_group)
+            current_cost, new_cost = reduced[0], reduced[1]
+        return bool((new_cost < current_cost).detach().cpu().item())
+
+    def _optimizer_state_slot_tensors_for_slot_op(self, param: torch.nn.Parameter) -> list[torch.Tensor]:
+        tensors = _optimizer_state_slot_tensors_from_bindings(self._optimizer_param_bindings.get(id(param), ()), param)
+        if not tensors:
+            tensors = _optimizer_state_slot_tensors(self.optimizer, param)
+        if self.ep_group is None or self.ep_size <= 1:
+            return tensors
+
+        count = len(tensors)
+        bounds = torch.tensor((count, -count), dtype=torch.long, device=_local_tensor_view(param).device)
+        dist.all_reduce(bounds, op=dist.ReduceOp.MIN, group=self.ep_group)
+        min_count = int(bounds[0].detach().cpu().item())
+        max_count = -int(bounds[1].detach().cpu().item())
+        return tensors if min_count == max_count == count else []
+
+    def _select_fast_slot_ops(self, layer: ExpertLayerState) -> list[_SlotOpCandidate] | None:
+        if not _USE_FAST_SLOT_OP_SELECTOR:
+            return None
+
+        with _full_timing_range("hiermoe_slot_op_fast_counts"):
+            route_counts_by_rank = self._slot_route_counts_by_ep_rank(layer)
+
+        committed: list[_SlotOpCandidate] = []
+        layout = layer.slot_to_logical.detach().cpu().clone() if layer.slot_to_logical is not None else None
+        if layout is None:
+            return committed
+
+        for _round_idx in range(self.max_slot_op_search_rounds):
+            op = self._select_fast_slot_cover_candidate(layer, layout, route_counts_by_rank)
+            if op is None:
+                break
+            if _VERIFY_FAST_SLOT_OP_SELECTOR:
+                with _full_timing_range("hiermoe_slot_op_fast_verify"):
+                    if not self._slot_op_has_positive_global_gain(layer, layout, op):
+                        break
+            committed.append(op)
+            layout = self._apply_slot_op_to_layout(layout, op)
+        return committed
+
+    def _apply_slot_op_to_layout(self, slot_to_logical: torch.Tensor, op: _SlotOpCandidate) -> torch.Tensor:
+        updated = slot_to_logical.clone()
+        if op.kind == "swap":
+            updated[op.src_slot], updated[op.dst_slot] = updated[op.dst_slot].clone(), updated[op.src_slot].clone()
+        elif op.kind == "cover":
+            updated[op.dst_slot] = updated[op.src_slot].clone()
+        else:
+            raise ValueError(f"Unknown HierMoE slot op kind: {op.kind}")
+        return updated
+
+    def _select_layer_slot_ops(self, layer: ExpertLayerState) -> list[_SlotOpCandidate]:
+        if not layer.slot_layout_enabled or layer.slot_to_logical is None:
+            return []
+        if layer.latest_selected_experts is None or layer.latest_selected_experts.numel() == 0:
+            return []
+
+        fast_ops = self._select_fast_slot_ops(layer)
+        if fast_ops is not None:
+            return fast_ops
+
+        committed: list[_SlotOpCandidate] = []
+        layout = layer.slot_to_logical.detach().cpu().clone()
+        for _round_idx in range(self.max_slot_op_search_rounds):
+            candidates = self._enumerate_slot_ops(layer, layout)
+            if not candidates:
+                break
+            candidates = self._prioritize_slot_ops(layer, layout, candidates)
+            current_cost = self._slot_layout_cost(layer, layout, reduce=False)
+            costs = torch.empty((len(candidates),), dtype=torch.float32, device=current_cost.device)
+            with _full_timing_range("hiermoe_slot_op_score_candidates"):
+                for idx, op in enumerate(candidates):
+                    costs[idx] = self._slot_layout_cost(layer, self._apply_slot_op_to_layout(layout, op), reduce=False)
+            if self.ep_group is not None and self.ep_size > 1:
+                reduced = torch.cat((current_cost.reshape(1), costs), dim=0)
+                dist.all_reduce(reduced, op=dist.ReduceOp.SUM, group=self.ep_group)
+                current_cost = reduced[0]
+                costs = reduced[1:]
+            best_cost, best_idx = torch.min(costs, dim=0)
+            if not bool((best_cost < current_cost).detach().cpu().item()):
+                break
+            best_op = candidates[int(best_idx.detach().cpu().item())]
+            committed.append(best_op)
+            layout = self._apply_slot_op_to_layout(layout, best_op)
+        return committed
+
+    def _slot_op_cover_entries(self, layer: ExpertLayerState, src_slot: int, dst_slot: int) -> list[_CoverTensorEntry]:
+        src_local = int(src_slot) % layer.num_local_experts
+        dst_local = int(dst_slot) % layer.num_local_experts
+        entries: list[_CoverTensorEntry] = []
+        for param in (layer.gate_up_proj, layer.down_proj):
+            entries.append(_CoverTensorEntry(param, src_slot=src_local, dst_slot=dst_local))
+            grad = getattr(param, "grad", None)
+            if torch.is_tensor(grad) and tuple(_local_tensor_view(grad).shape) == tuple(
+                _local_tensor_view(param).shape
+            ):
+                entries.append(_CoverTensorEntry(grad, src_slot=src_local, dst_slot=dst_local))
+            optimizer_state_tensors = self._optimizer_state_slot_tensors_for_slot_op(param)
+            entries.extend(
+                _CoverTensorEntry(tensor, src_slot=src_local, dst_slot=dst_local) for tensor in optimizer_state_tensors
+            )
+        return entries
+
+    def _slot_op_swap_plan(self, layer_key: str, op: _SlotOpCandidate) -> _LayerSwapPlan:
+        layer = self.layers[layer_key]
+        lhs_rank, lhs_slot = divmod(int(op.src_slot), layer.num_local_experts)
+        rhs_rank, rhs_slot = divmod(int(op.dst_slot), layer.num_local_experts)
+        entries: list[_SwapTensorEntry] = []
+        for param in (layer.gate_up_proj, layer.down_proj):
+            entries.append(_SwapTensorEntry(param, lhs_slot=lhs_slot, rhs_slot=rhs_slot))
+            grad = getattr(param, "grad", None)
+            if torch.is_tensor(grad) and tuple(_local_tensor_view(grad).shape) == tuple(
+                _local_tensor_view(param).shape
+            ):
+                entries.append(_SwapTensorEntry(grad, lhs_slot=lhs_slot, rhs_slot=rhs_slot))
+            optimizer_state_tensors = self._optimizer_state_slot_tensors_for_slot_op(param)
+            entries.extend(
+                _SwapTensorEntry(tensor, lhs_slot=lhs_slot, rhs_slot=rhs_slot) for tensor in optimizer_state_tensors
+            )
+        return _LayerSwapPlan(
+            layer_key=layer_key,
+            logical_lhs=int(op.src_slot),
+            logical_rhs=int(op.dst_slot),
+            lhs_rank=int(lhs_rank),
+            rhs_rank=int(rhs_rank),
+            entries=tuple(entries),
+        )
+
+    def _refresh_layer_mapping_from_slots(self, layer: ExpertLayerState) -> None:
+        if layer.slot_to_logical is None:
+            return
+        mapping = torch.empty((layer.num_experts,), dtype=torch.long)
+        for logical_expert in range(layer.num_experts):
+            slots = torch.nonzero(layer.slot_to_logical == logical_expert, as_tuple=False).flatten()
+            if slots.numel() == 0:
+                raise RuntimeError(f"HierMoE slot layout lost all copies of logical expert {logical_expert}.")
+            canonical = layer.canonical_physical_slots
+            if canonical is not None and int(canonical[logical_expert].item()) in set(slots.tolist()):
+                mapping[logical_expert] = int(canonical[logical_expert].item())
+            else:
+                mapping[logical_expert] = int(slots[0].item())
+        layer.logical_to_physical = mapping
+        layer.refresh_identity()
+        layer.invalidate_cache()
+
+    @torch.no_grad()
+    def _commit_layer_slot_ops(
+        self,
+        layer_key: str,
+        ops: Iterable[_SlotOpCandidate],
+        *,
+        force_collective: bool = False,
+    ) -> list[str]:
+        layer = self.layers[layer_key]
+        if layer.slot_to_logical is None:
+            return []
+        committed: list[str] = []
+        for op in ops:
+            src_rank, src_local = divmod(int(op.src_slot), layer.num_local_experts)
+            dst_rank, dst_local = divmod(int(op.dst_slot), layer.num_local_experts)
+            if op.kind == "swap":
+                self._execute_swap_plans((self._slot_op_swap_plan(layer_key, op),), force_collective=force_collective)
+            elif op.kind == "cover":
+                entries = self._slot_op_cover_entries(layer, op.src_slot, op.dst_slot)
+                if int(layer.slot_to_logical[op.src_slot].item()) < 0:
+                    _zero_slot_entries(entries, dst_rank, self.ep_rank)
+                else:
+                    _cover_slot_entries(entries, src_rank, dst_rank, self.ep_rank, self.ep_group)
+            else:
+                raise ValueError(f"Unknown HierMoE slot op kind: {op.kind}")
+            layer.slot_to_logical = self._apply_slot_op_to_layout(layer.slot_to_logical, op)
+            self._refresh_layer_mapping_from_slots(layer)
+            committed.append(f"{layer_key}:{op.format()}[{src_rank}:{src_local},{dst_rank}:{dst_local}]")
+        return committed
+
+    @torch.no_grad()
+    def _sync_redundant_grad_for_param(
+        self,
+        param: torch.nn.Parameter,
+        layer: ExpertLayerState,
+        slots: list[int],
+    ) -> None:
+        grad = getattr(param, "grad", None)
+        if not torch.is_tensor(grad):
+            return
+        local_grad = _local_tensor_view(grad)
+        owner_rank = min(int(slot) // layer.num_local_experts for slot in slots)
+        local_slots = [
+            int(slot) % layer.num_local_experts
+            for slot in slots
+            if int(slot) // layer.num_local_experts == self.ep_rank
+        ]
+        if not local_slots:
+            return
+
+        local_sum = local_grad.detach()[local_slots[0]].clone()
+        for local_slot in local_slots[1:]:
+            local_sum.add_(local_grad.detach()[local_slot])
+
+        if self.ep_group is None or self.ep_size <= 1:
+            for local_slot in local_slots:
+                local_grad.detach()[local_slot].copy_(local_sum)
+            return
+
+        copy_ranks = sorted({int(slot) // layer.num_local_experts for slot in slots})
+        owner_global_rank = _ep_global_rank(self.ep_group, owner_rank)
+        if self.ep_rank == owner_rank:
+            accum = local_sum
+            for src_rank in copy_ranks:
+                if src_rank == owner_rank:
+                    continue
+                recv_buffer = torch.empty_like(accum)
+                dist.recv(recv_buffer, src=_ep_global_rank(self.ep_group, src_rank))
+                accum.add_(recv_buffer)
+            for dst_rank in copy_ranks:
+                if dst_rank == owner_rank:
+                    continue
+                dist.send(accum, dst=_ep_global_rank(self.ep_group, dst_rank))
+            for local_slot in local_slots:
+                local_grad.detach()[local_slot].copy_(accum)
+        else:
+            dist.send(local_sum, dst=owner_global_rank)
+            synced = torch.empty_like(local_sum)
+            dist.recv(synced, src=owner_global_rank)
+            for local_slot in local_slots:
+                local_grad.detach()[local_slot].copy_(synced)
+
+    @torch.no_grad()
+    def sync_redundant_gradients(self) -> None:
+        with _full_timing_range("hiermoe_redundant_grad_sync"):
+            for layer in self.layers.values():
+                if layer.slot_to_logical is None:
+                    continue
+                layout = layer.slot_to_logical.detach().cpu()
+                for logical_expert in range(layer.num_experts):
+                    slots = torch.nonzero(layout == logical_expert, as_tuple=False).flatten().tolist()
+                    if len(slots) <= 1:
+                        continue
+                    self._sync_redundant_grad_for_param(layer.gate_up_proj, layer, [int(slot) for slot in slots])
+                    self._sync_redundant_grad_for_param(layer.down_proj, layer, [int(slot) for slot in slots])
+
     @torch.no_grad()
     def maybe_swap(self, step: int) -> str:
         if self.expert_swap_interval <= 0 or int(step) % self.expert_swap_interval != 0:
             return self.latest_pair
         plans: list[_LayerSwapPlan] = []
         layer_keys = sorted(self.layers)
+        slot_pairs: list[str] = []
+        slot_layer_keys = [layer_key for layer_key in layer_keys if self.layers[layer_key].slot_layout_enabled]
+        with _full_timing_range("hiermoe_slot_op_select"):
+            slot_ops_by_layer = {
+                layer_key: self._select_layer_slot_ops(self.layers[layer_key]) for layer_key in slot_layer_keys
+            }
+        with _full_timing_range("hiermoe_slot_op_commit"):
+            for layer_key in slot_layer_keys:
+                slot_pairs.extend(self._commit_layer_slot_ops(layer_key, slot_ops_by_layer.get(layer_key, ())))
+        pair_layer_keys = [layer_key for layer_key in layer_keys if not self.layers[layer_key].slot_layout_enabled]
         with _full_timing_range("hiermoe_expert_swap_select"):
-            global_pair_lists = self._select_global_pair_lists([self.layers[layer_key] for layer_key in layer_keys])
+            global_pair_lists = self._select_global_pair_lists(
+                [self.layers[layer_key] for layer_key in pair_layer_keys]
+            )
         with _full_timing_range("hiermoe_expert_swap_plan"):
-            for layer_key in layer_keys:
+            for layer_key in pair_layer_keys:
                 pair_list = global_pair_lists.get(layer_key, ())
                 if not pair_list:
                     continue
@@ -1662,7 +2596,8 @@ class ExpertSwapManager:
                 layer.refresh_identity()
                 layer.invalidate_cache()
                 pairs.append(f"{plan.layer_key}:{lhs}<->{rhs}")
-        self.latest_pair = ",".join(pairs) if pairs else "none"
+        all_pairs = slot_pairs + pairs
+        self.latest_pair = ",".join(all_pairs) if all_pairs else "none"
         return self.latest_pair
 
     def _local_pair_candidate(
@@ -2306,6 +3241,14 @@ class ExpertSwapManager:
         if layer is None:
             return self.latest_pair
 
+        if layer.slot_layout_enabled:
+            with _full_timing_range("hiermoe_layer_slot_op_select"):
+                slot_ops = self._select_layer_slot_ops(layer)
+            with _full_timing_range("hiermoe_layer_slot_op_commit"):
+                committed = self._commit_layer_slot_ops(layer_key, slot_ops, force_collective=True)
+            self.latest_pair = ",".join(committed) if committed else "none"
+            return self.latest_pair
+
         with _full_timing_range("hiermoe_layer_expert_swap_select"):
             pair_list = self._select_layer_pair_list(layer)
         plans: list[_LayerSwapPlan] = []
@@ -2351,11 +3294,7 @@ class ExpertSwapManager:
                 _local_tensor_view(param).shape
             ):
                 entries.append(_SwapTensorEntry(grad, lhs_slot=lhs_slot, rhs_slot=rhs_slot))
-            optimizer_state_tensors = _optimizer_state_slot_tensors_from_bindings(
-                self._optimizer_param_bindings.get(id(param), ()), param
-            )
-            if not optimizer_state_tensors:
-                optimizer_state_tensors = _optimizer_state_slot_tensors(self.optimizer, param)
+            optimizer_state_tensors = self._optimizer_state_slot_tensors_for_slot_op(param)
             entries.extend(
                 _SwapTensorEntry(tensor, lhs_slot=lhs_slot, rhs_slot=rhs_slot) for tensor in optimizer_state_tensors
             )
@@ -2404,13 +3343,23 @@ class ExpertSwapManager:
 
     def state_dict(self) -> dict[str, Any]:
         return {
-            "version": 1,
+            "version": 2,
             "ep_size": self.ep_size,
             "layers": {
-                key: {
-                    "num_experts": layer.num_experts,
-                    "logical_to_physical": layer.logical_to_physical.tolist(),
-                }
+                key: (
+                    {
+                        "num_experts": layer.num_experts,
+                        "base_num_local_experts": layer.base_num_local_experts,
+                        "num_local_experts": layer.num_local_experts,
+                        "logical_to_physical": layer.logical_to_physical.tolist(),
+                        "slot_to_logical": layer.slot_to_logical.tolist(),
+                    }
+                    if layer.slot_to_logical is not None
+                    else {
+                        "num_experts": layer.num_experts,
+                        "logical_to_physical": layer.logical_to_physical.tolist(),
+                    }
+                )
                 for key, layer in sorted(self.layers.items())
             },
         }
@@ -2422,6 +3371,16 @@ class ExpertSwapManager:
                 if list(mapping) != list(range(len(mapping))):
                     return True
         for layer in self.layers.values():
+            if layer.slot_to_logical is not None:
+                expected = _initial_slot_to_logical(
+                    layer.num_experts,
+                    layer.base_num_local_experts,
+                    layer.num_local_experts,
+                    self.ep_size,
+                )
+                if not torch.equal(layer.slot_to_logical.cpu(), expected):
+                    return True
+                continue
             identity = torch.arange(layer.num_experts, dtype=torch.long)
             if not torch.equal(layer.logical_to_physical.cpu(), identity):
                 return True
@@ -2445,6 +3404,31 @@ class ExpertSwapManager:
                     f"Checkpoint contains HierMoE placement for unknown layer {key!r}. "
                     "Loading without that placement would change logical expert semantics."
                 )
+            if payload.get("slot_to_logical") is not None:
+                slot_to_logical = torch.tensor(payload["slot_to_logical"], dtype=torch.long)
+                if layer.slot_to_logical is None:
+                    raise RuntimeError(
+                        f"Checkpoint contains HierMoE slot layout for {key}, but current layer has no redundant slots."
+                    )
+                if slot_to_logical.numel() != layer.num_physical_slots:
+                    raise ValueError(
+                        f"HierMoE checkpoint slot layout for {key} has {slot_to_logical.numel()} slots, "
+                        f"expected {layer.num_physical_slots}."
+                    )
+                active = slot_to_logical[slot_to_logical >= 0]
+                counts = (
+                    torch.bincount(active, minlength=layer.num_experts)
+                    if active.numel()
+                    else torch.zeros((layer.num_experts,), dtype=torch.long)
+                )
+                if torch.any(counts <= 0):
+                    raise ValueError(f"HierMoE checkpoint slot layout for {key} drops at least one logical expert.")
+                if not self._slot_layout_is_device_unique(layer, slot_to_logical):
+                    raise ValueError(f"HierMoE checkpoint slot layout for {key} duplicates an expert on one device.")
+                layer.slot_to_logical = slot_to_logical
+                self._refresh_layer_mapping_from_slots(layer)
+                continue
+
             mapping = torch.tensor(payload["logical_to_physical"], dtype=torch.long)
             if mapping.numel() != layer.num_experts:
                 raise ValueError(

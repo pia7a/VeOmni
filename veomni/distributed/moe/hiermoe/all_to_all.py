@@ -1631,6 +1631,7 @@ def rank_dedup_dispatch(
     num_local_experts = num_experts // ep_size
     state = get_hiermoe_state()
     physical_experts = selected_experts
+    dispatch_num_experts = num_experts
     if state is not None and state.expert_swap and state.expert_swap_manager is not None:
         if layer_key is None:
             raise RuntimeError(
@@ -1659,9 +1660,11 @@ def rank_dedup_dispatch(
                 bytes_per_element=hidden_states.element_size(),
             )
         physical_experts = state.expert_swap_manager.map_logical_to_physical(layer_key, selected_experts)
+        dispatch_num_experts = state.expert_swap_manager.num_physical_slots(layer_key, num_experts)
+    num_local_experts = dispatch_num_experts // ep_size
     selected_dim = _select_dimension(
         selected_experts=physical_experts,
-        num_experts=num_experts,
+        num_experts=dispatch_num_experts,
         hidden_size=hidden_states.shape[-1],
         bytes_per_element=hidden_states.element_size(),
         group=ep_group,
@@ -1673,11 +1676,11 @@ def rank_dedup_dispatch(
             hidden_states=hidden_states,
             selected_experts=selected_experts,
             routing_weights=routing_weights,
-            num_experts=num_experts,
+            num_experts=dispatch_num_experts,
             ep_group=ep_group,
             ep_size=ep_size,
             ep_rank=ep_rank,
-            num_local_experts=num_local_experts,
+            num_local_experts=dispatch_num_experts // ep_size,
             selected_dim=selected_dim,
             intra_size=intra_size,
             mid_size=mid_size,
@@ -1690,11 +1693,11 @@ def rank_dedup_dispatch(
             hidden_states=hidden_states,
             selected_experts=selected_experts,
             routing_weights=routing_weights,
-            num_experts=num_experts,
+            num_experts=dispatch_num_experts,
             ep_group=ep_group,
             ep_size=ep_size,
             ep_rank=ep_rank,
-            num_local_experts=num_local_experts,
+            num_local_experts=dispatch_num_experts // ep_size,
             selected_dim=selected_dim,
             intra_size=intra_size,
             physical_experts=physical_experts,
@@ -1712,7 +1715,7 @@ def rank_dedup_dispatch(
         hidden_states,
         selected_experts,
         routing_weights,
-        num_experts,
+        dispatch_num_experts,
         ep_size,
         physical_experts=physical_experts,
     )

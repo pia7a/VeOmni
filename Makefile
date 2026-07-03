@@ -11,7 +11,7 @@ commit:
 
 quality:
 	ruff check $(check_dirs)
-	ruff format --check $(check_dirs)
+	ruff format --check $(check_dirs) --exclude "veomni/models/transformers/**/generated/*.py"
 
 style:
 	ruff check $(check_dirs) --fix

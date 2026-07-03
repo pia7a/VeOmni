@@ -457,6 +457,19 @@ class HierMoEConfig:
         default=1,
         metadata={"help": "Maximum disjoint expert pairs to swap per MoE layer at one swap boundary."},
     )
+    redundant_slot_increment_per_device: int = field(
+        default=0,
+        metadata={
+            "help": (
+                "Extra physical expert slots reserved per EP rank for HierMoE slot-level redundant expert copies. "
+                "0 keeps the original one-copy-per-logical-expert layout."
+            )
+        },
+    )
+    max_slot_op_search_rounds: int = field(
+        default=1,
+        metadata={"help": "Maximum greedy SWAP/COVER search rounds for HierMoE slot-level redundant expert layout."},
+    )
     expert_swap_mode: Literal["step", "layer"] = field(
         default="step",
         metadata={
@@ -504,6 +517,10 @@ class HierMoEConfig:
             raise ValueError("train.hiermoe.expert_swap_interval must be >= 1.")
         if self.expert_swap_max_pairs_per_layer < 1:
             raise ValueError("train.hiermoe.expert_swap_max_pairs_per_layer must be >= 1.")
+        if self.redundant_slot_increment_per_device < 0:
+            raise ValueError("train.hiermoe.redundant_slot_increment_per_device must be >= 0.")
+        if self.max_slot_op_search_rounds < 1:
+            raise ValueError("train.hiermoe.max_slot_op_search_rounds must be >= 1.")
         if self.expert_swap_mode not in {"step", "layer"}:
             raise ValueError("train.hiermoe.expert_swap_mode must be 'step' or 'layer'.")
         if self.use_from_step != 0:

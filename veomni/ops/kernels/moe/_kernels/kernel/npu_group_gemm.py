@@ -53,7 +53,13 @@ class GmmFunction(torch.autograd.Function):
         try:
             weight = torch.transpose(weight, 1, 2)
             grad_input = torch_npu.npu_grouped_matmul(
-                [grad_output], [weight], bias=None, group_list=group_list, split_item=2, group_type=0, group_list_type=1
+                [grad_output],
+                [weight],
+                bias=None,
+                group_list=group_list,
+                split_item=2,
+                group_type=0,
+                group_list_type=1,
             )[0]
 
             grad_weight = torch_npu.npu_grouped_matmul(

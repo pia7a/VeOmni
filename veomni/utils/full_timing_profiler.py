@@ -170,9 +170,7 @@ class FullTimingProfiler:
         )
         annotate_this_rank = _rank_allowed_by_filter(annotation_rank_filter, self.rank, self.local_rank)
         self.emit_nvtx = (
-            annotate_this_rank
-            and cuda_nvtx_available()
-            and _env_flag("VEOMNI_FULL_PROFILE_NVTX", annotate_default)
+            annotate_this_rank and cuda_nvtx_available() and _env_flag("VEOMNI_FULL_PROFILE_NVTX", annotate_default)
         )
         self.emit_record_function = annotate_this_rank and _env_flag(
             "VEOMNI_FULL_PROFILE_RECORD_FUNCTION",

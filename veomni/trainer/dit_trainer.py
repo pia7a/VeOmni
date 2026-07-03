@@ -513,6 +513,7 @@ class DiTTrainer:
                     total_loss_dict[k] += v.item()
 
         if self.training_task != "offline_embedding":
+            self.base.sync_hiermoe_redundant_gradients()
             grad_norm = veomni_clip_grad_norm(self.base.model, args.train.optimizer.max_grad_norm)
             self.base.optimizer.step()
             self.base.lr_scheduler.step()
