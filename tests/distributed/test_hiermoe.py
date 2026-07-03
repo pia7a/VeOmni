@@ -832,6 +832,35 @@ def test_redundant_slot_mapping_prefers_duplicate_copy_that_reuses_token_groups(
     torch.testing.assert_close(mapped, torch.tensor([[2, 0], [0, 2]], dtype=torch.long))
 
 
+def test_redundant_copy_groups_cache_invalidates_with_layout():
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    assert layer.slot_to_logical is not None
+
+    layer.slot_to_logical = torch.tensor([0, 1, 3, 2, 3, -1], dtype=torch.long)
+    layer.invalidate_cache()
+    groups = layer.redundant_copy_groups()
+    assert groups == ((3, (2, 4)),)
+    assert layer.redundant_copy_groups() is groups
+
+    layer.slot_to_logical = torch.tensor([0, 1, 0, 2, 3, -1], dtype=torch.long)
+    layer.invalidate_cache()
+    assert layer.redundant_copy_groups() == ((0, (0, 2)),)
+
+
 def test_fast_slot_cover_candidate_prefers_empty_slot_with_local_demand():
     manager = expert_swap_module.ExpertSwapManager(
         ep_group=None,
@@ -1135,7 +1164,31 @@ def _redundant_slot_cover_and_grad_sync_worker():
     else:
         module.gate_up_proj.grad[1].fill_(2.0)
         module.down_proj.grad[1].fill_(3.0)
-    manager.sync_redundant_gradients()
+    original_send = dist.send
+    original_recv = dist.recv
+    send_call_count = 0
+    recv_call_count = 0
+
+    def _count_send(*args, **kwargs):
+        nonlocal send_call_count
+        send_call_count += 1
+        return original_send(*args, **kwargs)
+
+    def _count_recv(*args, **kwargs):
+        nonlocal recv_call_count
+        recv_call_count += 1
+        return original_recv(*args, **kwargs)
+
+    dist.send = _count_send
+    dist.recv = _count_recv
+    try:
+        manager.sync_redundant_gradients()
+    finally:
+        dist.send = original_send
+        dist.recv = original_recv
+
+    assert send_call_count == 1
+    assert recv_call_count == 1
 
     if rank == 0:
         torch.testing.assert_close(module.gate_up_proj.grad[2], torch.full_like(module.gate_up_proj.grad[2], 12.0))

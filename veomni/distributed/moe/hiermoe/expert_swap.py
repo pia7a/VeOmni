@@ -158,10 +158,12 @@ class ExpertLayerState:
     is_identity: bool = True
     _device_mapping_cache: dict[torch.device, torch.Tensor] = field(default_factory=dict)
     _device_slot_layout_cache: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
+    _redundant_copy_groups_cache: tuple[tuple[int, tuple[int, ...]], ...] | None = None
 
     def invalidate_cache(self) -> None:
         self._device_mapping_cache.clear()
         self._device_slot_layout_cache.clear()
+        self._redundant_copy_groups_cache = None
 
     def refresh_identity(self) -> None:
         if self.slot_to_logical is not None:
@@ -222,6 +224,28 @@ class ExpertLayerState:
         )
         self._device_slot_layout_cache[device] = cached
         return cached
+
+    def redundant_copy_groups(self) -> tuple[tuple[int, tuple[int, ...]], ...]:
+        cached = self._redundant_copy_groups_cache
+        if cached is not None:
+            return cached
+        if self.slot_to_logical is None:
+            self._redundant_copy_groups_cache = ()
+            return ()
+
+        layout = self.slot_to_logical.detach().cpu()
+        active = layout[layout >= 0]
+        if active.numel() == 0:
+            self._redundant_copy_groups_cache = ()
+            return ()
+
+        counts = torch.bincount(active, minlength=self.num_experts)
+        groups: list[tuple[int, tuple[int, ...]]] = []
+        for logical_expert in torch.nonzero(counts > 1, as_tuple=False).flatten().tolist():
+            slots = torch.nonzero(layout == int(logical_expert), as_tuple=False).flatten().tolist()
+            groups.append((int(logical_expert), tuple(int(slot) for slot in slots)))
+        self._redundant_copy_groups_cache = tuple(groups)
+        return self._redundant_copy_groups_cache
 
 
 @dataclass(frozen=True)
@@ -2486,16 +2510,12 @@ class ExpertSwapManager:
         return committed
 
     @torch.no_grad()
-    def _sync_redundant_grad_for_param(
+    def _sync_redundant_grads_for_params(
         self,
-        param: torch.nn.Parameter,
+        params: Iterable[torch.nn.Parameter],
         layer: ExpertLayerState,
         slots: list[int],
     ) -> None:
-        grad = getattr(param, "grad", None)
-        if not torch.is_tensor(grad):
-            return
-        local_grad = _local_tensor_view(grad)
         owner_rank = min(int(slot) // layer.num_local_experts for slot in slots)
         local_slots = [
             int(slot) % layer.num_local_experts
@@ -2505,37 +2525,65 @@ class ExpertSwapManager:
         if not local_slots:
             return
 
-        local_sum = local_grad.detach()[local_slots[0]].clone()
-        for local_slot in local_slots[1:]:
-            local_sum.add_(local_grad.detach()[local_slot])
+        buckets: dict[
+            tuple[torch.device, torch.dtype],
+            list[tuple[torch.Tensor, tuple[int, ...], torch.Size, int, torch.Tensor]],
+        ] = defaultdict(list)
+        for param in params:
+            grad = getattr(param, "grad", None)
+            if not torch.is_tensor(grad):
+                continue
+            local_grad = _local_tensor_view(grad)
+            if tuple(local_grad.shape) != tuple(_local_tensor_view(param).shape):
+                continue
+            local_sum = local_grad.detach()[local_slots[0]].clone()
+            for local_slot in local_slots[1:]:
+                local_sum.add_(local_grad.detach()[local_slot])
+            flat_sum = local_sum.contiguous().view(-1)
+            buckets[(flat_sum.device, flat_sum.dtype)].append(
+                (local_grad, tuple(local_slots), local_sum.shape, int(flat_sum.numel()), flat_sum)
+            )
+        if not buckets:
+            return
+
+        def _unpack_synced(
+            buffer: torch.Tensor, bucket: list[tuple[torch.Tensor, tuple[int, ...], torch.Size, int, torch.Tensor]]
+        ) -> None:
+            offset = 0
+            for local_grad, bucket_local_slots, shape, numel, _flat_sum in bucket:
+                synced = buffer[offset : offset + numel].view(shape)
+                for local_slot in bucket_local_slots:
+                    local_grad.detach()[local_slot].copy_(synced)
+                offset += numel
 
         if self.ep_group is None or self.ep_size <= 1:
-            for local_slot in local_slots:
-                local_grad.detach()[local_slot].copy_(local_sum)
+            for bucket in buckets.values():
+                send_buffer = torch.cat([item[4] for item in bucket], dim=0) if len(bucket) > 1 else bucket[0][4]
+                _unpack_synced(send_buffer, bucket)
             return
 
         copy_ranks = sorted({int(slot) // layer.num_local_experts for slot in slots})
         owner_global_rank = _ep_global_rank(self.ep_group, owner_rank)
-        if self.ep_rank == owner_rank:
-            accum = local_sum
-            for src_rank in copy_ranks:
-                if src_rank == owner_rank:
-                    continue
-                recv_buffer = torch.empty_like(accum)
-                dist.recv(recv_buffer, src=_ep_global_rank(self.ep_group, src_rank))
-                accum.add_(recv_buffer)
-            for dst_rank in copy_ranks:
-                if dst_rank == owner_rank:
-                    continue
-                dist.send(accum, dst=_ep_global_rank(self.ep_group, dst_rank))
-            for local_slot in local_slots:
-                local_grad.detach()[local_slot].copy_(accum)
-        else:
-            dist.send(local_sum, dst=owner_global_rank)
-            synced = torch.empty_like(local_sum)
-            dist.recv(synced, src=owner_global_rank)
-            for local_slot in local_slots:
-                local_grad.detach()[local_slot].copy_(synced)
+        for bucket in buckets.values():
+            send_buffer = torch.cat([item[4] for item in bucket], dim=0) if len(bucket) > 1 else bucket[0][4]
+            if self.ep_rank == owner_rank:
+                accum = send_buffer.clone()
+                for src_rank in copy_ranks:
+                    if src_rank == owner_rank:
+                        continue
+                    recv_buffer = torch.empty_like(accum)
+                    dist.recv(recv_buffer, src=_ep_global_rank(self.ep_group, src_rank))
+                    accum.add_(recv_buffer)
+                for dst_rank in copy_ranks:
+                    if dst_rank == owner_rank:
+                        continue
+                    dist.send(accum, dst=_ep_global_rank(self.ep_group, dst_rank))
+                _unpack_synced(accum, bucket)
+            else:
+                dist.send(send_buffer, dst=owner_global_rank)
+                synced = torch.empty_like(send_buffer)
+                dist.recv(synced, src=owner_global_rank)
+                _unpack_synced(synced, bucket)
 
     @torch.no_grad()
     def sync_redundant_gradients(self) -> None:
@@ -2543,13 +2591,8 @@ class ExpertSwapManager:
             for layer in self.layers.values():
                 if layer.slot_to_logical is None:
                     continue
-                layout = layer.slot_to_logical.detach().cpu()
-                for logical_expert in range(layer.num_experts):
-                    slots = torch.nonzero(layout == logical_expert, as_tuple=False).flatten().tolist()
-                    if len(slots) <= 1:
-                        continue
-                    self._sync_redundant_grad_for_param(layer.gate_up_proj, layer, [int(slot) for slot in slots])
-                    self._sync_redundant_grad_for_param(layer.down_proj, layer, [int(slot) for slot in slots])
+                for _logical_expert, slots in layer.redundant_copy_groups():
+                    self._sync_redundant_grads_for_params((layer.gate_up_proj, layer.down_proj), layer, list(slots))
 
     @torch.no_grad()
     def maybe_swap(self, step: int) -> str:
