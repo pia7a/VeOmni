@@ -722,6 +722,14 @@ def group_gemm_fused_moe_forward(
             )
 
             cumsum = torch.cumsum(tokens_per_local_expert, dim=0).to(permute_tokens.device)
+            active_local_experts = int(tokens_per_local_expert.numel())
+            if active_local_experts < int(fc2_weight.shape[0]):
+                fc2_weight = fc2_weight[:active_local_experts]
+                if fc1_1_2_weight is not None:
+                    fc1_1_2_weight = fc1_1_2_weight[:active_local_experts]
+                else:
+                    fc1_1_weight = fc1_1_weight[:active_local_experts]
+                    fc1_2_weight = fc1_2_weight[:active_local_experts]
             expert_start = time.perf_counter() if record_wall_metrics else None
             if fc1_1_2_weight is not None:
                 with moe_timing_context(timing_record, component="expert_compute", section="hiermoe_expert_compute"):

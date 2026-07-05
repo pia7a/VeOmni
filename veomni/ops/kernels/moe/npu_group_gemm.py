@@ -194,6 +194,10 @@ def npu_ep_fused_moe_forward(
         else:
             fc1_weight = torch.cat([fc1_1_weight, fc1_2_weight], dim=1)
         fc1_weight = fc1_weight.transpose(1, 2)
+        active_local_experts = int(num_global_sum_tokens_per_local_expert.numel())
+        if active_local_experts < int(fc1_weight.shape[0]):
+            fc1_weight = fc1_weight[:active_local_experts]
+            fc2_weight = fc2_weight[:active_local_experts]
         expert_start = time.perf_counter() if record_wall_metrics else None
         with moe_timing_context(timing_record, component="expert_compute", section="hiermoe_expert_compute"):
             annotation = enter_moe_profile_range(

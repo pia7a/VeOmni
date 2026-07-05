@@ -167,11 +167,15 @@ class ExpertLayerState:
     is_identity: bool = True
     _device_mapping_cache: dict[torch.device, torch.Tensor] = field(default_factory=dict)
     _device_slot_layout_cache: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
+    _device_redundant_groups_cache: dict[torch.device, tuple[tuple[int, torch.Tensor], ...]] = field(
+        default_factory=dict
+    )
     _redundant_copy_groups_cache: tuple[tuple[int, tuple[int, ...]], ...] | None = None
 
     def invalidate_cache(self) -> None:
         self._device_mapping_cache.clear()
         self._device_slot_layout_cache.clear()
+        self._device_redundant_groups_cache.clear()
         self._redundant_copy_groups_cache = None
 
     def refresh_identity(self) -> None:
@@ -255,6 +259,20 @@ class ExpertLayerState:
             groups.append((int(logical_expert), tuple(int(slot) for slot in slots)))
         self._redundant_copy_groups_cache = tuple(groups)
         return self._redundant_copy_groups_cache
+
+    def redundant_copy_groups_for_device(self, device: torch.device) -> tuple[tuple[int, torch.Tensor], ...]:
+        cached = self._device_redundant_groups_cache.get(device)
+        if cached is not None:
+            return cached
+        cached = tuple(
+            (
+                int(logical_expert),
+                torch.tensor(slots, dtype=torch.long, device=device),
+            )
+            for logical_expert, slots in self.redundant_copy_groups()
+        )
+        self._device_redundant_groups_cache[device] = cached
+        return cached
 
 
 @dataclass(frozen=True)
@@ -2053,11 +2071,17 @@ class ExpertSwapManager:
     def has_layer(self, layer_key: str) -> bool:
         return layer_key in self.layers
 
+    @staticmethod
+    def _uses_compact_identity_dispatch(layer: ExpertLayerState) -> bool:
+        return layer.slot_layout_enabled and layer.is_identity and not layer.redundant_copy_groups()
+
     def map_logical_to_physical(self, layer_key: str, selected_experts: torch.Tensor) -> torch.Tensor:
         layer = self.layers.get(layer_key)
         if layer is None:
             return selected_experts
         if layer.slot_layout_enabled:
+            if self._uses_compact_identity_dispatch(layer):
+                return selected_experts
             return self._map_logical_to_slot(layer, selected_experts)
         if layer.is_identity:
             return selected_experts
@@ -2068,6 +2092,8 @@ class ExpertSwapManager:
         layer = self.layers.get(layer_key)
         if layer is None or not layer.slot_layout_enabled:
             return int(fallback_num_experts)
+        if self._uses_compact_identity_dispatch(layer):
+            return int(fallback_num_experts)
         return int(layer.num_physical_slots)
 
     def _map_logical_to_slot(self, layer: ExpertLayerState, selected_experts: torch.Tensor) -> torch.Tensor:
@@ -2076,36 +2102,43 @@ class ExpertSwapManager:
         if selected.ndim == 1:
             selected = selected.unsqueeze(-1)
 
-        copy_slots, copy_mask = layer.copy_slots_for_device(selected.device)
+        mapping = layer.mapping_for_device(selected.device)
         num_tokens, top_k = selected.shape
-        max_copies = int(copy_slots.shape[1])
-        flat_selected = selected.reshape(-1)
-        candidate_slots = copy_slots.index_select(0, flat_selected).view(num_tokens, top_k, max_copies)
-        candidate_mask = copy_mask.index_select(0, flat_selected).view(num_tokens, top_k, max_copies)
-        chosen = torch.empty((num_tokens, top_k), dtype=torch.long, device=selected.device)
-        inf = torch.full((num_tokens, max_copies), float("inf"), dtype=torch.float32, device=selected.device)
+        chosen = mapping.index_select(0, selected.reshape(-1)).view_as(selected)
+        redundant_groups = layer.redundant_copy_groups_for_device(selected.device)
+        if not redundant_groups:
+            return chosen.squeeze(-1) if original_ndim == 1 else chosen
 
         for top_idx in range(top_k):
-            slots = candidate_slots[:, top_idx, :]
-            valid = candidate_mask[:, top_idx, :]
-            ranks = torch.div(slots.clamp_min(0), layer.num_local_experts, rounding_mode="floor")
-            score = (ranks != self.ep_rank).to(torch.float32) * 0.25
-
+            selected_top = selected[:, top_idx]
+            prev_ranks = None
             if top_idx > 0:
                 prev = chosen[:, :top_idx]
                 prev_ranks = torch.div(prev, layer.num_local_experts, rounding_mode="floor")
-                rank_seen = (prev_ranks.unsqueeze(-1) == ranks.unsqueeze(1)).any(dim=1)
-                score = score + (~rank_seen).to(torch.float32)
-                for level, group_size in enumerate(self.hierarchy.group_sizes, start=1):
-                    group_size = max(1, int(group_size))
-                    groups = torch.div(ranks, group_size, rounding_mode="floor")
-                    prev_groups = torch.div(prev_ranks, group_size, rounding_mode="floor")
-                    group_seen = (prev_groups.unsqueeze(-1) == groups.unsqueeze(1)).any(dim=1)
-                    score = score + (~group_seen).to(torch.float32) * (1.0 / float(level + 1))
 
-            score = torch.where(valid, score, inf)
-            best = torch.argmin(score, dim=1)
-            chosen[:, top_idx] = slots.gather(1, best.unsqueeze(1)).squeeze(1)
+            for logical_expert, slots in redundant_groups:
+                slot_count = int(slots.numel())
+                if slot_count <= 1:
+                    continue
+                ranks = torch.div(slots, layer.num_local_experts, rounding_mode="floor")
+                needs_choice = selected_top == int(logical_expert)
+                score = (ranks.view(1, slot_count) != self.ep_rank).to(torch.float32) * 0.25
+                score = score.expand(num_tokens, slot_count)
+
+                if prev_ranks is not None:
+                    candidate_ranks = ranks.view(1, slot_count)
+                    rank_seen = (prev_ranks.unsqueeze(-1) == candidate_ranks.unsqueeze(1)).any(dim=1)
+                    score = score + (~rank_seen).to(torch.float32)
+                    for level, group_size in enumerate(self.hierarchy.group_sizes, start=1):
+                        group_size = max(1, int(group_size))
+                        groups = torch.div(candidate_ranks, group_size, rounding_mode="floor")
+                        prev_groups = torch.div(prev_ranks, group_size, rounding_mode="floor")
+                        group_seen = (prev_groups.unsqueeze(-1) == groups.unsqueeze(1)).any(dim=1)
+                        score = score + (~group_seen).to(torch.float32) * (1.0 / float(level + 1))
+
+                best = torch.argmin(score, dim=1)
+                replacement = slots.index_select(0, best)
+                chosen[:, top_idx] = torch.where(needs_choice, replacement, chosen[:, top_idx])
 
         return chosen.squeeze(-1) if original_ndim == 1 else chosen
 
@@ -2193,12 +2226,15 @@ class ExpertSwapManager:
         slot_to_logical: torch.Tensor,
     ) -> torch.Tensor:
         original_layout = layer.slot_to_logical
+        original_mapping = layer.logical_to_physical
         try:
             layer.slot_to_logical = slot_to_logical
-            layer.invalidate_cache()
+            self._refresh_layer_mapping_from_slots(layer)
             return self._map_logical_to_slot(layer, selected_experts)
         finally:
             layer.slot_to_logical = original_layout
+            layer.logical_to_physical = original_mapping
+            layer.refresh_identity()
             layer.invalidate_cache()
 
     def _slot_layout_cost(

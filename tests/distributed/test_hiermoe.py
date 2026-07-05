@@ -809,6 +809,39 @@ def test_redundant_slot_expansion_preserves_existing_experts_and_zeros_tail():
     torch.testing.assert_close(module.down_proj[:, 0, 0], torch.tensor([101.0, 102.0, 0.0]))
 
 
+def test_redundant_slot_identity_layout_uses_compact_dispatch_until_copy_exists():
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+
+    assert layer.slot_to_logical is not None
+    torch.testing.assert_close(layer.slot_to_logical, torch.tensor([0, 1, -1, 2, 3, -1]))
+    selected = torch.tensor([[0, 2], [1, 3]], dtype=torch.long)
+
+    mapped = manager.map_logical_to_physical("layers.0.mlp.experts", selected)
+
+    assert manager.num_physical_slots("layers.0.mlp.experts", 4) == 4
+    torch.testing.assert_close(mapped, selected)
+
+    manager._commit_layer_slot_ops("layers.0.mlp.experts", [expert_swap_module._SlotOpCandidate("cover", 4, 2)])
+
+    assert manager.num_physical_slots("layers.0.mlp.experts", 4) == 6
+    mapped_with_copy = manager.map_logical_to_physical("layers.0.mlp.experts", selected)
+    torch.testing.assert_close(mapped_with_copy, torch.tensor([[0, 3], [1, 2]], dtype=torch.long))
+
+
 def test_redundant_slot_mapping_prefers_duplicate_copy_that_reuses_token_groups():
     manager = expert_swap_module.ExpertSwapManager(
         ep_group=None,
@@ -839,6 +872,31 @@ def test_redundant_slot_mapping_prefers_duplicate_copy_that_reuses_token_groups(
     mapped = manager.map_logical_to_physical("layers.0.mlp.experts", selected)
 
     torch.testing.assert_close(mapped, torch.tensor([[2, 0], [0, 2]], dtype=torch.long))
+
+
+def test_redundant_slot_mapping_resolves_copies_in_topk_order():
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+
+    layer.slot_to_logical = torch.tensor([0, 1, 3, 2, 3, 0], dtype=torch.long)
+    manager._refresh_layer_mapping_from_slots(layer)
+
+    mapped = manager.map_logical_to_physical("layers.0.mlp.experts", torch.tensor([[3, 0]], dtype=torch.long))
+
+    torch.testing.assert_close(mapped, torch.tensor([[2, 0]], dtype=torch.long))
 
 
 def test_redundant_copy_groups_cache_invalidates_with_layout():
