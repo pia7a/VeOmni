@@ -98,6 +98,15 @@ data:
     assert args.train.hiermoe.expert_swap_mode == "layer"
 
 
+def test_hiermoe_env_int_allows_negative_minimum(monkeypatch):
+    monkeypatch.setenv("VEOMNI_TEST_ENV_INT", "-1")
+    assert expert_swap_module._env_int("VEOMNI_TEST_ENV_INT", 1, minimum=-1) == -1
+    monkeypatch.setenv("VEOMNI_TEST_ENV_INT", "0")
+    assert expert_swap_module._env_int("VEOMNI_TEST_ENV_INT", 1, minimum=-1) == 0
+    monkeypatch.setenv("VEOMNI_TEST_ENV_INT", "3")
+    assert expert_swap_module._env_int("VEOMNI_TEST_ENV_INT", 1, minimum=-1) == 3
+
+
 def _eager_linear_moe(hidden_states, selected_experts, routing_weights, expert_weight):
     output = torch.zeros_like(hidden_states)
     for token_idx in range(hidden_states.shape[0]):
@@ -918,6 +927,76 @@ def test_fast_slot_selector_skips_global_verifier_by_default(monkeypatch):
     assert manager._select_fast_slot_ops(layer) == [expert_swap_module._SlotOpCandidate("cover", 4, 2)]
 
 
+def test_slot_selector_stops_at_redundant_copy_group_budget(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_MAX_REDUNDANT_COPY_GROUPS_PER_LAYER", 1)
+    monkeypatch.setattr(expert_swap_module, "_USE_FAST_SLOT_OP_SELECTOR", True)
+    monkeypatch.setattr(expert_swap_module, "_VERIFY_FAST_SLOT_OP_SELECTOR", False)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=3,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    layer.latest_selected_experts = torch.tensor([[3, 3], [0, 0]], dtype=torch.long)
+    monkeypatch.setattr(
+        manager,
+        "_slot_route_counts_by_ep_rank",
+        lambda _layer: torch.tensor([[0.0, 0.0, 0.0, 8.0], [8.0, 0.0, 0.0, 0.0]]),
+    )
+
+    assert manager._select_layer_slot_ops(layer) == [expert_swap_module._SlotOpCandidate("cover", 4, 2)]
+
+    manager._commit_layer_slot_ops("layers.0.mlp.experts", [expert_swap_module._SlotOpCandidate("cover", 4, 2)])
+    assert manager._select_layer_slot_ops(layer) == []
+
+
+def test_layer_slot_op_skips_commit_when_gradients_are_accumulated(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_USE_FAST_SLOT_OP_SELECTOR", True)
+    monkeypatch.setattr(expert_swap_module, "_VERIFY_FAST_SLOT_OP_SELECTOR", False)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    assert layer.slot_to_logical is not None
+    initial_layout = layer.slot_to_logical.clone()
+    selected_experts = torch.tensor([[3, 3], [0, 3]], dtype=torch.long)
+
+    layer.latest_selected_experts = selected_experts
+    assert manager._select_layer_slot_ops(layer) == [expert_swap_module._SlotOpCandidate("cover", 4, 2)]
+    module.gate_up_proj.grad = torch.ones_like(module.gate_up_proj)
+
+    result = manager.maybe_swap_layer_on_routing(
+        layer_key="layers.0.mlp.experts",
+        selected_experts=selected_experts,
+        hidden_size=2,
+        bytes_per_element=2,
+        step=1,
+    )
+
+    assert result == "none"
+    torch.testing.assert_close(layer.slot_to_logical, initial_layout)
+
+
 def test_redundant_slot_padding_is_scoped_to_ep_expert_params():
     tensor_shape = torch.Size((128, 2048, 768))
     target_shape = torch.Size((9, 2048, 768))
@@ -1167,6 +1246,7 @@ def _redundant_slot_cover_and_grad_sync_worker():
     original_send = dist.send
     original_recv = dist.recv
     original_batch_isend_irecv = dist.batch_isend_irecv
+    original_batched_grad_sync = expert_swap_module._USE_BATCHED_REDUNDANT_GRAD_SYNC
     send_call_count = 0
     recv_call_count = 0
     batch_call_count = 0
@@ -1191,12 +1271,14 @@ def _redundant_slot_cover_and_grad_sync_worker():
     dist.send = _count_send
     dist.recv = _count_recv
     dist.batch_isend_irecv = _count_batch_isend_irecv
+    expert_swap_module._USE_BATCHED_REDUNDANT_GRAD_SYNC = True
     try:
         manager.sync_redundant_gradients()
     finally:
         dist.send = original_send
         dist.recv = original_recv
         dist.batch_isend_irecv = original_batch_isend_irecv
+        expert_swap_module._USE_BATCHED_REDUNDANT_GRAD_SYNC = original_batched_grad_sync
 
     assert send_call_count == 0
     assert recv_call_count == 0
@@ -1213,6 +1295,323 @@ def _redundant_slot_cover_and_grad_sync_worker():
 
 def test_redundant_slot_cover_preserves_semantics_and_syncs_copy_gradients():
     torchrun(_redundant_slot_cover_and_grad_sync_worker, world_size=2, backend="gloo")
+
+
+def _redundant_slot_cover_backward_matches_logical_expert_worker():
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    configure_hiermoe(
+        HierMoEConfig(
+            enable=True,
+            token_dedup=True,
+            expert_swap=True,
+            expert_swap_interval=1,
+            hierarchy_group_sizes=[world_size],
+            redundant_slot_increment_per_device=1,
+        ),
+        dist.group.WORLD,
+        ep_fsdp_size=1,
+    )
+    state = get_hiermoe_state()
+    assert state is not None and state.expert_swap_manager is not None
+
+    num_experts = 4
+    hidden_size = 3
+    base_local_experts = num_experts // world_size
+    slot_capacity = base_local_experts + 1
+    module = _FakeExperts(
+        num_experts,
+        local_start=rank * base_local_experts,
+        local_experts=slot_capacity,
+        hidden_size=hidden_size,
+    ).double()
+    manager = state.expert_swap_manager
+    manager.register_layer("layers.0.mlp.experts", module)
+    manager._commit_layer_slot_ops("layers.0.mlp.experts", [expert_swap_module._SlotOpCandidate("cover", 4, 2)])
+
+    hidden = torch.randn(5, hidden_size, dtype=torch.double, requires_grad=True)
+    selected_experts = torch.tensor([[3, 0], [0, 3], [1, 2], [2, 1], [3, 1]], dtype=torch.long)
+    routing_weights = torch.full((5, 2), 0.5, dtype=torch.double)
+
+    permuted_tokens, ctx, tokens_per_local_expert = rank_dedup_dispatch(
+        hidden,
+        selected_experts,
+        routing_weights,
+        num_experts,
+        dist.group.WORLD,
+        layer_key="layers.0.mlp.experts",
+    )
+    expert_outputs = _apply_local_linear_experts(permuted_tokens, tokens_per_local_expert, module.gate_up_proj)
+    output = rank_dedup_combine(expert_outputs, ctx)
+    output.square().sum().backward()
+    manager.sync_redundant_gradients()
+
+    baseline_hidden = hidden.detach().clone().requires_grad_(True)
+    full_weight = torch.stack(
+        [
+            torch.full((hidden_size, hidden_size), float(expert + 1), dtype=torch.double)
+            for expert in range(num_experts)
+        ]
+    ).requires_grad_(True)
+    baseline_output = _eager_linear_moe(baseline_hidden, selected_experts, routing_weights, full_weight)
+    baseline_output.square().sum().backward()
+    dist.all_reduce(full_weight.grad, op=dist.ReduceOp.SUM)
+
+    torch.testing.assert_close(output, baseline_output)
+    torch.testing.assert_close(hidden.grad, baseline_hidden.grad)
+
+    layer = manager.layers["layers.0.mlp.experts"]
+    assert layer.canonical_physical_slots is not None
+    for logical_expert in range(num_experts):
+        canonical_slot = int(layer.canonical_physical_slots[logical_expert].item())
+        owner_rank, local_slot = divmod(canonical_slot, slot_capacity)
+        if rank == owner_rank:
+            torch.testing.assert_close(
+                module.gate_up_proj.grad[local_slot],
+                full_weight.grad[logical_expert],
+                atol=1e-6,
+                rtol=1e-6,
+            )
+    if rank == 0:
+        torch.testing.assert_close(module.gate_up_proj.grad[2], full_weight.grad[3], atol=1e-6, rtol=1e-6)
+
+
+def test_redundant_slot_cover_backward_matches_logical_expert():
+    torchrun(_redundant_slot_cover_backward_matches_logical_expert_worker, world_size=2, backend="gloo")
+
+
+def _redundant_slot_cover_hierarchical_backward_matches_logical_expert_worker():
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    configure_hiermoe(
+        HierMoEConfig(
+            enable=True,
+            token_dedup=True,
+            expert_swap=True,
+            expert_swap_interval=1,
+            hierarchy_group_sizes=[2, world_size],
+            redundant_slot_increment_per_device=1,
+        ),
+        dist.group.WORLD,
+        ep_fsdp_size=1,
+    )
+    state = get_hiermoe_state()
+    assert state is not None and state.expert_swap_manager is not None
+
+    num_experts = 8
+    hidden_size = 3
+    base_local_experts = num_experts // world_size
+    slot_capacity = base_local_experts + 1
+    module = _FakeExperts(
+        num_experts,
+        local_start=rank * base_local_experts,
+        local_experts=slot_capacity,
+        hidden_size=hidden_size,
+    ).double()
+    manager = state.expert_swap_manager
+    manager.register_layer("layers.0.mlp.experts", module)
+    manager._commit_layer_slot_ops("layers.0.mlp.experts", [expert_swap_module._SlotOpCandidate("cover", 7, 2)])
+
+    hidden = torch.randn(6, hidden_size, dtype=torch.double, requires_grad=True)
+    selected_experts = torch.tensor([[5, 0], [0, 5], [1, 6], [2, 7], [5, 1], [3, 4]], dtype=torch.long)
+    routing_weights = torch.full((6, 2), 0.5, dtype=torch.double)
+
+    permuted_tokens, ctx, tokens_per_local_expert = rank_dedup_dispatch(
+        hidden,
+        selected_experts,
+        routing_weights,
+        num_experts,
+        dist.group.WORLD,
+        layer_key="layers.0.mlp.experts",
+    )
+    assert ctx.mode == "hierarchical"
+    expert_outputs = _apply_local_linear_experts(permuted_tokens, tokens_per_local_expert, module.gate_up_proj)
+    output = rank_dedup_combine(expert_outputs, ctx)
+    output.square().sum().backward()
+    manager.sync_redundant_gradients()
+
+    baseline_hidden = hidden.detach().clone().requires_grad_(True)
+    full_weight = torch.stack(
+        [
+            torch.full((hidden_size, hidden_size), float(expert + 1), dtype=torch.double)
+            for expert in range(num_experts)
+        ]
+    ).requires_grad_(True)
+    baseline_output = _eager_linear_moe(baseline_hidden, selected_experts, routing_weights, full_weight)
+    baseline_output.square().sum().backward()
+    dist.all_reduce(full_weight.grad, op=dist.ReduceOp.SUM)
+
+    torch.testing.assert_close(output, baseline_output)
+    torch.testing.assert_close(hidden.grad, baseline_hidden.grad)
+
+    layer = manager.layers["layers.0.mlp.experts"]
+    assert layer.canonical_physical_slots is not None
+    for logical_expert in range(num_experts):
+        canonical_slot = int(layer.canonical_physical_slots[logical_expert].item())
+        owner_rank, local_slot = divmod(canonical_slot, slot_capacity)
+        if rank == owner_rank:
+            torch.testing.assert_close(
+                module.gate_up_proj.grad[local_slot],
+                full_weight.grad[logical_expert],
+                atol=1e-6,
+                rtol=1e-6,
+            )
+    if rank == 0:
+        torch.testing.assert_close(module.gate_up_proj.grad[2], full_weight.grad[5], atol=1e-6, rtol=1e-6)
+
+
+def test_redundant_slot_cover_hierarchical_backward_matches_logical_expert():
+    torchrun(_redundant_slot_cover_hierarchical_backward_matches_logical_expert_worker, world_size=4, backend="gloo")
+
+
+def _redundant_slot_cover_optimizer_step_keeps_copies_equal_worker():
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    configure_hiermoe(
+        HierMoEConfig(
+            enable=True,
+            token_dedup=True,
+            expert_swap=True,
+            expert_swap_interval=1,
+            hierarchy_group_sizes=[world_size],
+            redundant_slot_increment_per_device=1,
+        ),
+        dist.group.WORLD,
+        ep_fsdp_size=1,
+    )
+    state = get_hiermoe_state()
+    assert state is not None and state.expert_swap_manager is not None
+
+    num_experts = 4
+    hidden_size = 3
+    base_local_experts = num_experts // world_size
+    slot_capacity = base_local_experts + 1
+    local_start = rank * base_local_experts
+    module = _FakeExperts(num_experts, local_start, slot_capacity, hidden_size)
+    manager = state.expert_swap_manager
+    manager.register_layer("layers.0.mlp.experts", module)
+    optimizer = torch.optim.AdamW([module.gate_up_proj, module.down_proj], lr=0.01)
+    manager.bind_optimizer(optimizer)
+
+    committed = manager._commit_layer_slot_ops(
+        "layers.0.mlp.experts",
+        [expert_swap_module._SlotOpCandidate("cover", 4, 2)],
+    )
+    assert committed == ["layers.0.mlp.experts:COVER(4->2)[1:1,0:2]"]
+
+    module.gate_up_proj.grad = torch.zeros_like(module.gate_up_proj)
+    module.down_proj.grad = torch.zeros_like(module.down_proj)
+    if rank == 0:
+        module.gate_up_proj.grad[2].fill_(7.0)
+        module.down_proj.grad[2].fill_(11.0)
+    else:
+        module.gate_up_proj.grad[1].fill_(13.0)
+        module.down_proj.grad[1].fill_(17.0)
+
+    manager.sync_redundant_gradients()
+    optimizer.step()
+
+    copy_slot = 2 if rank == 0 else 1
+    tensors_to_compare = (
+        module.gate_up_proj.detach()[copy_slot].clone(),
+        module.down_proj.detach()[copy_slot].clone(),
+        optimizer.state[module.gate_up_proj]["exp_avg"][copy_slot].detach().clone(),
+        optimizer.state[module.gate_up_proj]["exp_avg_sq"][copy_slot].detach().clone(),
+        optimizer.state[module.down_proj]["exp_avg"][copy_slot].detach().clone(),
+        optimizer.state[module.down_proj]["exp_avg_sq"][copy_slot].detach().clone(),
+    )
+    for local_tensor in tensors_to_compare:
+        gathered = [torch.empty_like(local_tensor) for _ in range(world_size)]
+        dist.all_gather(gathered, local_tensor)
+        torch.testing.assert_close(gathered[0], gathered[1])
+
+
+def test_redundant_slot_cover_optimizer_step_keeps_copies_equal():
+    torchrun(_redundant_slot_cover_optimizer_step_keeps_copies_equal_worker, world_size=2, backend="gloo")
+
+
+def _redundant_slot_sync_materializes_missing_copy_grad_worker():
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    configure_hiermoe(
+        HierMoEConfig(
+            enable=True,
+            token_dedup=True,
+            expert_swap=True,
+            expert_swap_interval=1,
+            hierarchy_group_sizes=[world_size],
+            redundant_slot_increment_per_device=1,
+        ),
+        dist.group.WORLD,
+        ep_fsdp_size=1,
+    )
+    state = get_hiermoe_state()
+    assert state is not None and state.expert_swap_manager is not None
+
+    num_experts = 4
+    hidden_size = 3
+    base_local_experts = num_experts // world_size
+    slot_capacity = base_local_experts + 1
+    local_start = rank * base_local_experts
+    module = _FakeExperts(num_experts, local_start, slot_capacity, hidden_size)
+    manager = state.expert_swap_manager
+    manager.register_layer("layers.0.mlp.experts", module)
+    manager._commit_layer_slot_ops(
+        "layers.0.mlp.experts",
+        [expert_swap_module._SlotOpCandidate("cover", 4, 2)],
+    )
+
+    if rank == 0:
+        module.gate_up_proj.grad = torch.zeros_like(module.gate_up_proj)
+        module.gate_up_proj.grad[2].fill_(5.0)
+    else:
+        module.gate_up_proj.grad = None
+    module.down_proj.grad = None
+
+    manager.sync_redundant_gradients()
+
+    copy_slot = 2 if rank == 0 else 1
+    assert module.gate_up_proj.grad is not None
+    assert module.down_proj.grad is not None
+    torch.testing.assert_close(
+        module.gate_up_proj.grad[copy_slot], torch.full_like(module.gate_up_proj[copy_slot], 5.0)
+    )
+    torch.testing.assert_close(module.down_proj.grad[copy_slot], torch.zeros_like(module.down_proj[copy_slot]))
+
+
+def test_redundant_slot_sync_materializes_missing_copy_grad():
+    torchrun(_redundant_slot_sync_materializes_missing_copy_grad_worker, world_size=2, backend="gloo")
+
+
+def test_redundant_slot_sync_zeros_only_accumulated_inactive_slot_gradients():
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    manager.record_local_expert_token_counts("layers.0.mlp.experts", torch.tensor([0, 1, 0]))
+    manager.record_local_expert_token_counts("layers.0.mlp.experts", torch.tensor([2, 0, 0]))
+    module.gate_up_proj.grad = torch.full_like(module.gate_up_proj, 3.0)
+    module.down_proj.grad = torch.full_like(module.down_proj, 5.0)
+
+    manager.sync_redundant_gradients()
+
+    torch.testing.assert_close(module.gate_up_proj.grad[0], torch.full_like(module.gate_up_proj.grad[0], 3.0))
+    torch.testing.assert_close(module.gate_up_proj.grad[1], torch.full_like(module.gate_up_proj.grad[1], 3.0))
+    torch.testing.assert_close(module.gate_up_proj.grad[2], torch.zeros_like(module.gate_up_proj.grad[2]))
+    torch.testing.assert_close(module.down_proj.grad[0], torch.full_like(module.down_proj.grad[0], 5.0))
+    torch.testing.assert_close(module.down_proj.grad[1], torch.full_like(module.down_proj.grad[1], 5.0))
+    torch.testing.assert_close(module.down_proj.grad[2], torch.zeros_like(module.down_proj.grad[2]))
+    assert manager.layers["layers.0.mlp.experts"].accumulated_tokens_per_local_expert is None
 
 
 def test_expert_swap_pair_list_selection_uses_disjoint_pairs():

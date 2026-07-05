@@ -85,6 +85,14 @@ _USE_LOCAL_CANDIDATE_COUNTS = _env_flag("VEOMNI_HIERMOE_SWAP_LOCAL_CANDIDATES")
 _SWAP_CANDIDATE_SHARDS = _env_candidate_shards("VEOMNI_HIERMOE_SWAP_CANDIDATE_SHARDS")
 _USE_FAST_SLOT_OP_SELECTOR = not _env_flag("VEOMNI_HIERMOE_SLOT_OP_DISABLE_FAST")
 _VERIFY_FAST_SLOT_OP_SELECTOR = _env_flag("VEOMNI_HIERMOE_SLOT_OP_FAST_VERIFY")
+_USE_BATCHED_REDUNDANT_GRAD_SYNC = _env_flag("VEOMNI_HIERMOE_REDUNDANT_GRAD_SYNC_BATCH_P2P")
+_MAX_REDUNDANT_COPY_GROUPS_PER_LAYER = _env_int(
+    "VEOMNI_HIERMOE_MAX_REDUNDANT_COPY_GROUPS_PER_LAYER",
+    1,
+    minimum=-1,
+)
+_DEBUG_REDUNDANT_COPY_STATS = _env_flag("VEOMNI_HIERMOE_DEBUG_REDUNDANT_COPY_STATS")
+_DEBUG_REDUNDANT_COPY_STATS_MAX_LAYERS = _env_int("VEOMNI_HIERMOE_DEBUG_REDUNDANT_COPY_STATS_MAX_LAYERS", 2)
 
 
 def _full_timing_range(section: str):
@@ -153,6 +161,7 @@ class ExpertLayerState:
     slot_to_logical: torch.Tensor | None = None
     canonical_physical_slots: torch.Tensor | None = None
     latest_selected_experts: torch.Tensor | None = None
+    accumulated_tokens_per_local_expert: torch.Tensor | None = None
     latest_hidden_size: int = 0
     latest_bytes_per_element: int = 0
     is_identity: bool = True
@@ -1824,6 +1833,129 @@ class ExpertSwapManager:
         self.optimizer = optimizer
         self._optimizer_param_bindings = _build_optimizer_param_bindings(optimizer)
 
+    def _debug_should_log_copy_stats(self, layer_key: str) -> bool:
+        if not _DEBUG_REDUNDANT_COPY_STATS:
+            return False
+        layer_keys = sorted(key for key, layer in self.layers.items() if layer.slot_layout_enabled)
+        return layer_key in set(layer_keys[:_DEBUG_REDUNDANT_COPY_STATS_MAX_LAYERS])
+
+    @staticmethod
+    def _debug_slot_stats(tensor: torch.Tensor, local_slot: int) -> torch.Tensor:
+        local = _local_tensor_view(tensor).detach()
+        values = local[int(local_slot)].to(dtype=torch.float32)
+        if values.numel() == 0:
+            zero = torch.zeros((), dtype=torch.float32, device=values.device)
+            return torch.stack((zero, zero, zero, zero))
+        return torch.stack((values.sum(), values.square().sum(), values.abs().max(), values.mean()))
+
+    def _debug_global_slot_stats(self, tensor: torch.Tensor, layer: ExpertLayerState, slot: int) -> torch.Tensor:
+        local = _local_tensor_view(tensor)
+        stats = torch.zeros((4,), dtype=torch.float32, device=local.device)
+        slot_rank, local_slot = divmod(int(slot), layer.num_local_experts)
+        if self.ep_rank == slot_rank:
+            stats = self._debug_slot_stats(tensor, local_slot)
+        if self.ep_group is not None and self.ep_size > 1:
+            dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=self.ep_group)
+        return stats
+
+    def _debug_copy_group_stat_delta(
+        self,
+        tensor: torch.Tensor,
+        layer: ExpertLayerState,
+        slots: tuple[int, ...],
+    ) -> float:
+        ref_stats: torch.Tensor | None = None
+        max_delta = 0.0
+        for slot in slots:
+            stats = self._debug_global_slot_stats(tensor, layer, int(slot))
+            if ref_stats is None:
+                ref_stats = stats
+                continue
+            delta = float((stats - ref_stats).abs().max().detach().cpu().item())
+            max_delta = max(max_delta, delta)
+        return max_delta
+
+    def _debug_global_accumulated_counts(self, layer: ExpertLayerState) -> torch.Tensor:
+        local_device = _local_tensor_view(layer.gate_up_proj).device
+        counts = layer.accumulated_tokens_per_local_expert
+        if counts is None or counts.ndim != 1 or int(counts.numel()) != int(layer.num_local_experts):
+            local_counts = torch.zeros((layer.num_local_experts,), dtype=torch.float32, device=local_device)
+        else:
+            local_counts = counts.detach().to(device=local_device, dtype=torch.float32)
+        if self.ep_group is None or self.ep_size <= 1:
+            return local_counts.detach().cpu()
+        gathered = torch.empty(
+            (self.ep_size * layer.num_local_experts,),
+            dtype=torch.float32,
+            device=local_device,
+        )
+        dist.all_gather_into_tensor(gathered, local_counts.contiguous(), group=self.ep_group)
+        return gathered.detach().cpu()
+
+    def _debug_log_redundant_copy_stats(
+        self,
+        phase: str,
+        *,
+        layer_key: str | None = None,
+        layer: ExpertLayerState | None = None,
+        include_grads: bool = False,
+    ) -> None:
+        if not _DEBUG_REDUNDANT_COPY_STATS:
+            return
+        if layer_key is not None and layer is not None:
+            items = [(layer_key, layer)] if self._debug_should_log_copy_stats(layer_key) else []
+        else:
+            items = [
+                (key, candidate)
+                for key, candidate in sorted(self.layers.items())
+                if self._debug_should_log_copy_stats(key)
+            ]
+
+        for key, candidate in items:
+            groups = candidate.redundant_copy_groups()
+            if not groups:
+                continue
+            param_delta = 0.0
+            grad_delta = 0.0
+            grad_groups = 0
+            global_counts = self._debug_global_accumulated_counts(candidate) if include_grads else None
+            worst_grad_logical = -1
+            worst_grad_slots: tuple[int, ...] = ()
+            worst_grad_counts: tuple[float, ...] = ()
+            for _logical_expert, slots in groups:
+                for _param_name, param in (
+                    ("gate_up_proj", candidate.gate_up_proj),
+                    ("down_proj", candidate.down_proj),
+                ):
+                    param_delta = max(param_delta, self._debug_copy_group_stat_delta(param, candidate, slots))
+                    grad = getattr(param, "grad", None)
+                    if not include_grads or not torch.is_tensor(grad):
+                        continue
+                    if tuple(_local_tensor_view(grad).shape) != tuple(_local_tensor_view(param).shape):
+                        continue
+                    group_grad_delta = self._debug_copy_group_stat_delta(grad, candidate, slots)
+                    grad_delta = max(grad_delta, group_grad_delta)
+                    grad_groups += 1
+                    if group_grad_delta >= grad_delta and global_counts is not None:
+                        worst_grad_logical = int(_logical_expert)
+                        worst_grad_slots = tuple(int(slot) for slot in slots)
+                        worst_grad_counts = tuple(float(global_counts[int(slot)].item()) for slot in slots)
+            if self.ep_rank == 0:
+                logger.warning(
+                    "HierMoE redundant copy stats phase=%s layer=%s groups=%s "
+                    "param_stat_delta=%.6g grad_stat_delta=%.6g grad_groups=%s "
+                    "worst_grad_logical=%s worst_grad_slots=%s worst_grad_counts=%s",
+                    phase,
+                    key,
+                    len(groups),
+                    param_delta,
+                    grad_delta,
+                    grad_groups,
+                    worst_grad_logical,
+                    worst_grad_slots,
+                    worst_grad_counts,
+                )
+
     def register_model(self, model: nn.Module) -> None:
         for key, module in model.named_modules():
             if self._is_expert_module(module):
@@ -1991,6 +2123,68 @@ class ExpertSwapManager:
         layer.latest_selected_experts = selected_experts.detach()
         layer.latest_hidden_size = int(hidden_size)
         layer.latest_bytes_per_element = int(bytes_per_element)
+
+    def record_local_expert_token_counts(self, layer_key: str, tokens_per_local_expert: torch.Tensor) -> None:
+        layer = self.layers.get(layer_key)
+        if layer is None or not layer.slot_layout_enabled:
+            return
+        counts = tokens_per_local_expert.detach()
+        if counts.ndim != 1 or int(counts.numel()) != int(layer.num_local_experts):
+            return
+        if layer.accumulated_tokens_per_local_expert is None:
+            layer.accumulated_tokens_per_local_expert = counts.clone()
+        else:
+            if tuple(layer.accumulated_tokens_per_local_expert.shape) != tuple(counts.shape):
+                layer.accumulated_tokens_per_local_expert = counts.clone()
+            else:
+                layer.accumulated_tokens_per_local_expert = layer.accumulated_tokens_per_local_expert.to(
+                    device=counts.device, dtype=counts.dtype
+                )
+                layer.accumulated_tokens_per_local_expert.add_(counts)
+
+    @staticmethod
+    def _zero_grad_slots(param: torch.nn.Parameter, zero_slots: torch.Tensor) -> None:
+        grad = getattr(param, "grad", None)
+        if not torch.is_tensor(grad):
+            return
+        local_grad = _local_tensor_view(grad)
+        if tuple(local_grad.shape) != tuple(_local_tensor_view(param).shape):
+            return
+        local_zero_slots = zero_slots.to(device=local_grad.device, dtype=torch.bool)
+        slot_mask_shape = (int(local_zero_slots.numel()),) + (1,) * (local_grad.ndim - 1)
+        local_grad.detach().masked_fill_(local_zero_slots.view(slot_mask_shape), 0)
+
+    @staticmethod
+    def _local_grad_for_redundant_sync(param: torch.nn.Parameter) -> torch.Tensor | None:
+        grad = getattr(param, "grad", None)
+        if not torch.is_tensor(grad):
+            # Copy ranks must all participate in redundant-gradient sync. A missing
+            # grad is an explicit zero contribution, not a reason to skip P2P.
+            param.grad = torch.zeros_like(param)
+            grad = param.grad
+        local_grad = _local_tensor_view(grad)
+        if tuple(local_grad.shape) != tuple(_local_tensor_view(param).shape):
+            return None
+        return local_grad
+
+    @torch.no_grad()
+    def _zero_inactive_slot_grads(self) -> None:
+        for layer in self.layers.values():
+            counts = layer.accumulated_tokens_per_local_expert
+            if counts is None or not layer.slot_layout_enabled:
+                continue
+            if counts.ndim != 1 or int(counts.numel()) != int(layer.num_local_experts):
+                layer.accumulated_tokens_per_local_expert = None
+                continue
+            zero_slots = counts <= 0
+            # NPU grouped-matmul backward may leave undefined weight gradients
+            # for zero-token groups. Those slots are mathematically inactive.
+            self._zero_grad_slots(layer.gate_up_proj, zero_slots)
+            self._zero_grad_slots(layer.down_proj, zero_slots)
+
+    def _clear_accumulated_token_counts(self) -> None:
+        for layer in self.layers.values():
+            layer.accumulated_tokens_per_local_expert = None
 
     def _map_logical_to_slot_with_layout(
         self,
@@ -2368,9 +2562,38 @@ class ExpertSwapManager:
         max_count = -int(bounds[1].detach().cpu().item())
         return tensors if min_count == max_count == count else []
 
+    @staticmethod
+    def _redundant_copy_group_count_for_layout(layer: ExpertLayerState, slot_to_logical: torch.Tensor | None) -> int:
+        if slot_to_logical is None:
+            return 0
+        layout = slot_to_logical.detach().cpu()
+        active = layout[layout >= 0]
+        if active.numel() == 0:
+            return 0
+        counts = torch.bincount(active, minlength=layer.num_experts)
+        return int((counts > 1).sum().item())
+
+    @classmethod
+    def _redundant_copy_group_budget_exhausted(
+        cls,
+        layer: ExpertLayerState,
+        slot_to_logical: torch.Tensor | None = None,
+    ) -> bool:
+        # Keep the first redundant group stable by default; unrestricted multi-copy
+        # accumulation exposed invalid NPU training gradients in large-model runs.
+        if _MAX_REDUNDANT_COPY_GROUPS_PER_LAYER < 0:
+            return False
+        if slot_to_logical is None:
+            group_count = len(layer.redundant_copy_groups())
+        else:
+            group_count = cls._redundant_copy_group_count_for_layout(layer, slot_to_logical)
+        return group_count >= max(0, int(_MAX_REDUNDANT_COPY_GROUPS_PER_LAYER))
+
     def _select_fast_slot_ops(self, layer: ExpertLayerState) -> list[_SlotOpCandidate] | None:
         if not _USE_FAST_SLOT_OP_SELECTOR:
             return None
+        if self._redundant_copy_group_budget_exhausted(layer):
+            return []
 
         with _full_timing_range("hiermoe_slot_op_fast_counts"):
             route_counts_by_rank = self._slot_route_counts_by_ep_rank(layer)
@@ -2381,6 +2604,8 @@ class ExpertSwapManager:
             return committed
 
         for _round_idx in range(self.max_slot_op_search_rounds):
+            if self._redundant_copy_group_budget_exhausted(layer, layout):
+                break
             op = self._select_fast_slot_cover_candidate(layer, layout, route_counts_by_rank)
             if op is None:
                 break
@@ -2407,6 +2632,8 @@ class ExpertSwapManager:
             return []
         if layer.latest_selected_experts is None or layer.latest_selected_experts.numel() == 0:
             return []
+        if self._redundant_copy_group_budget_exhausted(layer):
+            return []
 
         fast_ops = self._select_fast_slot_ops(layer)
         if fast_ops is not None:
@@ -2415,6 +2642,8 @@ class ExpertSwapManager:
         committed: list[_SlotOpCandidate] = []
         layout = layer.slot_to_logical.detach().cpu().clone()
         for _round_idx in range(self.max_slot_op_search_rounds):
+            if self._redundant_copy_group_budget_exhausted(layer, layout):
+                break
             candidates = self._enumerate_slot_ops(layer, layout)
             if not candidates:
                 break
@@ -2496,6 +2725,16 @@ class ExpertSwapManager:
         layer.refresh_identity()
         layer.invalidate_cache()
 
+    @staticmethod
+    def _layer_has_accumulated_grad(layer: ExpertLayerState) -> bool:
+        for param in (layer.gate_up_proj, layer.down_proj):
+            grad = getattr(param, "grad", None)
+            if torch.is_tensor(grad) and tuple(_local_tensor_view(grad).shape) == tuple(
+                _local_tensor_view(param).shape
+            ):
+                return True
+        return False
+
     @torch.no_grad()
     def _commit_layer_slot_ops(
         self,
@@ -2547,11 +2786,8 @@ class ExpertSwapManager:
             list[tuple[torch.Tensor, tuple[int, ...], torch.Size, int, torch.Tensor]],
         ] = defaultdict(list)
         for param in params:
-            grad = getattr(param, "grad", None)
-            if not torch.is_tensor(grad):
-                continue
-            local_grad = _local_tensor_view(grad)
-            if tuple(local_grad.shape) != tuple(_local_tensor_view(param).shape):
+            local_grad = self._local_grad_for_redundant_sync(param)
+            if local_grad is None:
                 continue
             local_sum = local_grad.detach()[local_slots[0]].clone()
             for local_slot in local_slots[1:]:
@@ -2663,16 +2899,99 @@ class ExpertSwapManager:
                 self._unpack_redundant_grad_bucket(recv_buffer, bucket)
 
     @torch.no_grad()
+    def _sync_redundant_grads_for_params_blocking(
+        self,
+        params: Iterable[torch.nn.Parameter],
+        layer: ExpertLayerState,
+        slots: list[int],
+    ) -> None:
+        owner_rank = min(int(slot) // layer.num_local_experts for slot in slots)
+        local_slots = [
+            int(slot) % layer.num_local_experts
+            for slot in slots
+            if int(slot) // layer.num_local_experts == self.ep_rank
+        ]
+        if not local_slots:
+            return
+
+        buckets: dict[
+            tuple[torch.device, torch.dtype],
+            list[tuple[torch.Tensor, tuple[int, ...], torch.Size, int, torch.Tensor]],
+        ] = defaultdict(list)
+        for param in params:
+            local_grad = self._local_grad_for_redundant_sync(param)
+            if local_grad is None:
+                continue
+            local_sum = local_grad.detach()[local_slots[0]].clone()
+            for local_slot in local_slots[1:]:
+                local_sum.add_(local_grad.detach()[local_slot])
+            flat_sum = local_sum.contiguous().view(-1)
+            buckets[(flat_sum.device, flat_sum.dtype)].append(
+                (local_grad, tuple(local_slots), local_sum.shape, int(flat_sum.numel()), flat_sum)
+            )
+        if not buckets:
+            return
+
+        def _unpack_synced(
+            buffer: torch.Tensor,
+            bucket: list[tuple[torch.Tensor, tuple[int, ...], torch.Size, int, torch.Tensor]],
+        ) -> None:
+            offset = 0
+            for local_grad, bucket_local_slots, shape, numel, _flat_sum in bucket:
+                synced = buffer[offset : offset + numel].view(shape)
+                for local_slot in bucket_local_slots:
+                    local_grad.detach()[local_slot].copy_(synced)
+                offset += numel
+
+        if self.ep_group is None or self.ep_size <= 1:
+            for bucket in buckets.values():
+                send_buffer = torch.cat([item[4] for item in bucket], dim=0) if len(bucket) > 1 else bucket[0][4]
+                _unpack_synced(send_buffer, bucket)
+            return
+
+        copy_ranks = sorted({int(slot) // layer.num_local_experts for slot in slots})
+        owner_global_rank = _ep_global_rank(self.ep_group, owner_rank)
+        for bucket in buckets.values():
+            send_buffer = torch.cat([item[4] for item in bucket], dim=0) if len(bucket) > 1 else bucket[0][4]
+            if self.ep_rank == owner_rank:
+                accum = send_buffer.clone()
+                for src_rank in copy_ranks:
+                    if src_rank == owner_rank:
+                        continue
+                    recv_buffer = torch.empty_like(accum)
+                    dist.recv(recv_buffer, src=_ep_global_rank(self.ep_group, src_rank))
+                    accum.add_(recv_buffer)
+                for dst_rank in copy_ranks:
+                    if dst_rank == owner_rank:
+                        continue
+                    dist.send(accum, dst=_ep_global_rank(self.ep_group, dst_rank))
+                _unpack_synced(accum, bucket)
+            else:
+                dist.send(send_buffer, dst=owner_global_rank)
+                synced = torch.empty_like(send_buffer)
+                dist.recv(synced, src=owner_global_rank)
+                _unpack_synced(synced, bucket)
+
+    @torch.no_grad()
     def sync_redundant_gradients(self) -> None:
         with _full_timing_range("hiermoe_redundant_grad_sync"):
+            self._zero_inactive_slot_grads()
+            self._debug_log_redundant_copy_stats("before_grad_sync", include_grads=True)
             for layer in self.layers.values():
                 if layer.slot_to_logical is None:
                     continue
                 for _logical_expert, slots in layer.redundant_copy_groups():
-                    buckets = self._redundant_grad_buckets_for_group(
-                        (layer.gate_up_proj, layer.down_proj), layer, list(slots)
-                    )
-                    self._sync_redundant_grad_bucket_wave(buckets)
+                    if _USE_BATCHED_REDUNDANT_GRAD_SYNC:
+                        buckets = self._redundant_grad_buckets_for_group(
+                            (layer.gate_up_proj, layer.down_proj), layer, list(slots)
+                        )
+                        self._sync_redundant_grad_bucket_wave(buckets)
+                    else:
+                        self._sync_redundant_grads_for_params_blocking(
+                            (layer.gate_up_proj, layer.down_proj), layer, list(slots)
+                        )
+            self._debug_log_redundant_copy_stats("after_grad_sync", include_grads=True)
+            self._clear_accumulated_token_counts()
 
     @torch.no_grad()
     def maybe_swap(self, step: int) -> str:
@@ -3365,6 +3684,17 @@ class ExpertSwapManager:
             return self.latest_pair
 
         if layer.slot_layout_enabled:
+            self._debug_log_redundant_copy_stats(
+                f"pre_layer_forward_step_{int(step)}",
+                layer_key=layer_key,
+                layer=layer,
+            )
+            if self._layer_has_accumulated_grad(layer):
+                # COVER changes the set of physical copies for a logical expert. During
+                # gradient accumulation, mutating that layout would either duplicate or
+                # drop gradients from earlier micro-batches in the same optimizer step.
+                self.latest_pair = "none"
+                return self.latest_pair
             with _full_timing_range("hiermoe_layer_slot_op_select"):
                 slot_ops = self._select_layer_slot_ops(layer)
             with _full_timing_range("hiermoe_layer_slot_op_commit"):

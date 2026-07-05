@@ -1672,7 +1672,7 @@ def rank_dedup_dispatch(
     hierarchical3d_sizes = _hierarchical3d_sizes(ep_size, selected_dim)
     if hierarchical3d_sizes is not None:
         intra_size, mid_size = hierarchical3d_sizes
-        return _hierarchical3d_dedup_dispatch(
+        result = _hierarchical3d_dedup_dispatch(
             hidden_states=hidden_states,
             selected_experts=selected_experts,
             routing_weights=routing_weights,
@@ -1686,10 +1686,13 @@ def rank_dedup_dispatch(
             mid_size=mid_size,
             physical_experts=physical_experts,
         )
+        if state is not None and state.expert_swap_manager is not None and layer_key is not None:
+            state.expert_swap_manager.record_local_expert_token_counts(layer_key, result[2])
+        return result
 
     intra_size = _hierarchical_intra_size(ep_size, selected_dim)
     if intra_size is not None:
-        return _hierarchical_dedup_dispatch(
+        result = _hierarchical_dedup_dispatch(
             hidden_states=hidden_states,
             selected_experts=selected_experts,
             routing_weights=routing_weights,
@@ -1702,6 +1705,9 @@ def rank_dedup_dispatch(
             intra_size=intra_size,
             physical_experts=physical_experts,
         )
+        if state is not None and state.expert_swap_manager is not None and layer_key is not None:
+            state.expert_swap_manager.record_local_expert_token_counts(layer_key, result[2])
+        return result
 
     (
         send_hidden,
@@ -1780,6 +1786,8 @@ def rank_dedup_dispatch(
         dedup_ratio_dispatch=dedup_ratio,
         dedup_ratio_combine=dedup_ratio,
     )
+    if state is not None and state.expert_swap_manager is not None and layer_key is not None:
+        state.expert_swap_manager.record_local_expert_token_counts(layer_key, tokens_per_local_expert)
     return permuted_tokens, ctx, tokens_per_local_expert
 
 
