@@ -1008,6 +1008,39 @@ def test_fast_slot_cover_candidate_from_local_counts_skips_weak_local_demand(mon
     assert op is None
 
 
+def test_fast_slot_cover_candidate_payload_uses_device_static_cache(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_ROUTE_SCORE_FACTOR", 4.0)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    assert layer.slot_to_logical is not None
+    layer.latest_selected_experts = torch.tensor([[3, 3], [0, 3]], dtype=torch.long)
+
+    payload = manager._local_slot_cover_candidate_payload(layer, layer.slot_to_logical, use_static_cache=True)
+
+    assert payload[0].item() > 0.0
+    assert int(payload[1].item()) == 4
+    assert int(payload[2].item()) == 4
+    assert int(payload[3].item()) == 2
+    assert int(payload[4].item()) == 3
+    assert layer._device_local_slot_cover_static_cache
+
+    layer.invalidate_cache()
+    assert not layer._device_local_slot_cover_static_cache
+
+
 def test_fast_slot_selector_skips_global_verifier_by_default(monkeypatch):
     monkeypatch.setattr(expert_swap_module, "_USE_FAST_SLOT_OP_SELECTOR", True)
     monkeypatch.setattr(expert_swap_module, "_VERIFY_FAST_SLOT_OP_SELECTOR", False)

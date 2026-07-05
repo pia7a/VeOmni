@@ -187,6 +187,9 @@ class ExpertLayerState:
     _local_slot_cover_static_cache: dict[int, tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]] = field(
         default_factory=dict
     )
+    _device_local_slot_cover_static_cache: dict[
+        tuple[torch.device, int], tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]
+    ] = field(default_factory=dict)
 
     def invalidate_cache(self) -> None:
         self._device_mapping_cache.clear()
@@ -194,6 +197,7 @@ class ExpertLayerState:
         self._device_redundant_groups_cache.clear()
         self._redundant_copy_groups_cache = None
         self._local_slot_cover_static_cache.clear()
+        self._device_local_slot_cover_static_cache.clear()
 
     def refresh_identity(self) -> None:
         if self.slot_to_logical is not None:
@@ -2613,16 +2617,17 @@ class ExpertSwapManager:
         payload[1] = local_counts.sum()
 
         local_rank = min(max(int(self.ep_rank), 0), max(int(self.ep_size) - 1, 0))
-        dst_slot, source_slots, rank_has_expert, nearest_copy_distance = self._local_slot_cover_static(
+        dst_slot, source_slots, rank_has_expert, nearest_copy_distance = self._local_slot_cover_static_for_device(
             layer,
             slot_to_logical,
             local_rank=local_rank,
+            device=payload_device,
             use_cache=use_static_cache,
         )
         if dst_slot < 0:
             return payload
 
-        counts = local_counts.detach().cpu()
+        counts = local_counts
         scores = counts * nearest_copy_distance
         scores = scores.masked_fill(~torch.isfinite(scores), 0.0)
         scores = scores.masked_fill(nearest_copy_distance <= 0.0, 0.0)
@@ -2630,17 +2635,14 @@ class ExpertSwapManager:
         scores = scores.masked_fill(rank_has_expert, 0.0)
         scores = scores.masked_fill(source_slots < 0, 0.0)
 
-        best_score = float(scores.max().item())
-        if not (best_score > 0.0):
-            return payload
-        logical_expert = int(torch.argmax(scores).item())
-        src_slot = int(source_slots[logical_expert].item())
-        if src_slot < 0 or dst_slot < 0:
-            return payload
-        payload[0] = best_score
-        payload[2] = float(src_slot)
-        payload[3] = float(dst_slot)
-        payload[4] = float(logical_expert)
+        best_score, logical_expert = torch.max(scores, dim=0)
+        src_slot = source_slots.index_select(0, logical_expert.view(1))[0]
+        valid = (best_score > 0.0) & (src_slot >= 0)
+        zero = torch.zeros((), dtype=payload.dtype, device=payload.device)
+        payload[0] = torch.where(valid, best_score.to(dtype=payload.dtype), zero)
+        payload[2] = torch.where(valid, src_slot.to(dtype=payload.dtype), zero)
+        payload[3] = torch.where(valid, torch.full_like(zero, float(dst_slot)), zero)
+        payload[4] = torch.where(valid, logical_expert.to(dtype=payload.dtype), zero)
         return payload
 
     def _local_slot_cover_static(
@@ -2701,6 +2703,37 @@ class ExpertSwapManager:
             layer._local_slot_cover_static_cache[int(local_rank)] = static
         return static
 
+    def _local_slot_cover_static_for_device(
+        self,
+        layer: ExpertLayerState,
+        slot_to_logical: torch.Tensor,
+        *,
+        local_rank: int,
+        device: torch.device,
+        use_cache: bool,
+    ) -> tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]:
+        cache_key = (device, int(local_rank))
+        if use_cache:
+            cached = layer._device_local_slot_cover_static_cache.get(cache_key)
+            if cached is not None:
+                return cached
+
+        dst_slot, source_slots, rank_has_expert, nearest_copy_distance = self._local_slot_cover_static(
+            layer,
+            slot_to_logical,
+            local_rank=local_rank,
+            use_cache=use_cache,
+        )
+        static = (
+            dst_slot,
+            source_slots.to(device=device, non_blocking=True),
+            rank_has_expert.to(device=device, non_blocking=True),
+            nearest_copy_distance.to(device=device, non_blocking=True),
+        )
+        if use_cache:
+            layer._device_local_slot_cover_static_cache[cache_key] = static
+        return static
+
     def _select_fast_slot_cover_candidate_from_local_counts(
         self,
         layer: ExpertLayerState,
@@ -2720,25 +2753,24 @@ class ExpertSwapManager:
         else:
             gathered = payload.view(1, payload.numel())
 
-        gathered_cpu = gathered.detach().cpu()
-        total_routes = float(gathered_cpu[:, 1].sum().item())
-        min_score = float(_SLOT_OP_MIN_ROUTE_SCORE)
+        scores = gathered[:, 0]
+        min_score = torch.full((), float(_SLOT_OP_MIN_ROUTE_SCORE), dtype=gathered.dtype, device=gathered.device)
         if _SLOT_OP_MIN_ROUTE_SCORE_FACTOR > 0.0 and layer.num_experts > 0:
-            mean_routes = total_routes / float(max(1, int(self.ep_size) * int(layer.num_experts)))
-            min_score = max(min_score, float(_SLOT_OP_MIN_ROUTE_SCORE_FACTOR) * mean_routes)
+            denom = float(max(1, int(self.ep_size) * int(layer.num_experts)))
+            mean_routes = gathered[:, 1].sum() / denom
+            min_score = torch.maximum(
+                min_score,
+                mean_routes * float(_SLOT_OP_MIN_ROUTE_SCORE_FACTOR),
+            )
 
-        best: tuple[tuple[float, int, int], int, int, int] | None = None
-        for rank, row in enumerate(gathered_cpu):
-            score = float(row[0].item())
-            logical_expert = int(row[4].item())
-            if score < min_score or not (score > 0.0):
-                continue
-            key = (-score, rank, logical_expert)
-            if best is None or key < best[0]:
-                best = (key, int(row[2].item()), int(row[3].item()), logical_expert)
-        if best is None:
+        neg_inf = torch.full_like(scores, float("-inf"))
+        valid_scores = torch.where((scores > 0.0) & (scores >= min_score), scores, neg_inf)
+        best_score, best_rank = torch.max(valid_scores, dim=0)
+        if not bool(torch.isfinite(best_score).detach().cpu().item()):
             return None
-        _key, src_slot, dst_slot, _logical_expert = best
+        row = gathered.index_select(0, best_rank.view(1))[0].detach().cpu()
+        src_slot = int(row[2].item())
+        dst_slot = int(row[3].item())
         if src_slot < 0 or dst_slot < 0:
             return None
         return _SlotOpCandidate("cover", src_slot, dst_slot)
