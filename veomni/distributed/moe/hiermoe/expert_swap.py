@@ -84,6 +84,7 @@ _MAX_SLOT_OP_CANDIDATES = _env_int("VEOMNI_HIERMOE_SLOT_OP_MAX_CANDIDATES", 512)
 _SLOT_OP_REPLACE_PENALTY = float(os.environ.get("VEOMNI_HIERMOE_SLOT_OP_REPLACE_PENALTY", "0.25"))
 _SLOT_OP_MIN_ROUTE_SCORE = _env_float("VEOMNI_HIERMOE_SLOT_OP_MIN_ROUTE_SCORE", 0.0)
 _SLOT_OP_MIN_ROUTE_SCORE_FACTOR = _env_float("VEOMNI_HIERMOE_SLOT_OP_MIN_ROUTE_SCORE_FACTOR", 16.0)
+_SLOT_OP_MISS_COOLDOWN_FORWARDS = _env_int("VEOMNI_HIERMOE_SLOT_OP_MISS_COOLDOWN_FORWARDS", 1, minimum=0)
 
 
 def _env_flag(name: str) -> bool:
@@ -191,6 +192,7 @@ class ExpertLayerState:
     _device_local_slot_cover_static_cache: dict[
         tuple[torch.device, int], tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]
     ] = field(default_factory=dict)
+    slot_op_miss_cooldown_remaining: int = 0
 
     def invalidate_cache(self) -> None:
         self._device_mapping_cache.clear()
@@ -2977,6 +2979,18 @@ class ExpertSwapManager:
             layout = self._apply_slot_op_to_layout(layout, best_op)
         return committed
 
+    @staticmethod
+    def _consume_slot_op_miss_cooldown(layer: ExpertLayerState) -> bool:
+        remaining = max(0, int(layer.slot_op_miss_cooldown_remaining))
+        if remaining <= 0:
+            return False
+        layer.slot_op_miss_cooldown_remaining = remaining - 1
+        return True
+
+    @staticmethod
+    def _arm_slot_op_miss_cooldown(layer: ExpertLayerState) -> None:
+        layer.slot_op_miss_cooldown_remaining = max(0, int(_SLOT_OP_MISS_COOLDOWN_FORWARDS))
+
     def _slot_op_cover_entries(self, layer: ExpertLayerState, src_slot: int, dst_slot: int) -> list[_CoverTensorEntry]:
         src_local = int(src_slot) % layer.num_local_experts
         dst_local = int(dst_slot) % layer.num_local_experts
@@ -3035,6 +3049,7 @@ class ExpertSwapManager:
         layer.logical_to_physical = mapping
         layer.refresh_identity()
         layer.invalidate_cache()
+        layer.slot_op_miss_cooldown_remaining = 0
 
     @staticmethod
     def _layer_has_accumulated_grad(layer: ExpertLayerState) -> bool:
@@ -4006,10 +4021,15 @@ class ExpertSwapManager:
                 # drop gradients from earlier micro-batches in the same optimizer step.
                 self.latest_pair = "none"
                 return self.latest_pair
+            if self._redundant_copy_group_budget_exhausted(layer) or self._consume_slot_op_miss_cooldown(layer):
+                self.latest_pair = "none"
+                return self.latest_pair
             with _full_timing_range("hiermoe_layer_slot_op_select"):
                 slot_ops = self._select_layer_slot_ops(layer)
             with _full_timing_range("hiermoe_layer_slot_op_commit"):
                 committed = self._commit_layer_slot_ops(layer_key, slot_ops, force_collective=True)
+            if not committed:
+                self._arm_slot_op_miss_cooldown(layer)
             self.latest_pair = ",".join(committed) if committed else "none"
             return self.latest_pair
 

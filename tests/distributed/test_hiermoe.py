@@ -1198,6 +1198,96 @@ def test_layer_slot_op_skips_commit_when_gradients_are_accumulated(monkeypatch):
     torch.testing.assert_close(layer.slot_to_logical, initial_layout)
 
 
+def test_layer_slot_op_skips_search_when_copy_group_budget_is_exhausted(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_MAX_REDUNDANT_COPY_GROUPS_PER_LAYER", 1)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    manager._commit_layer_slot_ops("layers.0.mlp.experts", [expert_swap_module._SlotOpCandidate("cover", 4, 2)])
+
+    def _unexpected_selector(_layer):
+        raise AssertionError("budget-exhausted layer should not search slot ops")
+
+    monkeypatch.setattr(manager, "_select_layer_slot_ops", _unexpected_selector)
+    result = manager.maybe_swap_layer_on_routing(
+        layer_key="layers.0.mlp.experts",
+        selected_experts=torch.tensor([[3, 3]], dtype=torch.long),
+        hidden_size=2,
+        bytes_per_element=2,
+        step=1,
+    )
+
+    assert result == "none"
+    assert layer.slot_op_miss_cooldown_remaining == 0
+
+
+def test_layer_slot_op_noop_decision_arms_short_cooldown(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MISS_COOLDOWN_FORWARDS", 1)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    calls = 0
+
+    def _empty_selector(_layer):
+        nonlocal calls
+        calls += 1
+        return []
+
+    monkeypatch.setattr(manager, "_select_layer_slot_ops", _empty_selector)
+    selected = torch.tensor([[0, 0]], dtype=torch.long)
+
+    for step in (1, 2):
+        assert (
+            manager.maybe_swap_layer_on_routing(
+                layer_key="layers.0.mlp.experts",
+                selected_experts=selected,
+                hidden_size=2,
+                bytes_per_element=2,
+                step=step,
+            )
+            == "none"
+        )
+
+    assert calls == 1
+    assert layer.slot_op_miss_cooldown_remaining == 0
+
+    assert (
+        manager.maybe_swap_layer_on_routing(
+            layer_key="layers.0.mlp.experts",
+            selected_experts=selected,
+            hidden_size=2,
+            bytes_per_element=2,
+            step=3,
+        )
+        == "none"
+    )
+    assert calls == 2
+
+
 def test_redundant_slot_padding_is_scoped_to_ep_expert_params():
     tensor_shape = torch.Size((128, 2048, 768))
     target_shape = torch.Size((9, 2048, 768))
