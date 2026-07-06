@@ -98,6 +98,7 @@ _USE_LOCAL_CANDIDATE_COUNTS = _env_flag("VEOMNI_HIERMOE_SWAP_LOCAL_CANDIDATES")
 _SWAP_CANDIDATE_SHARDS = _env_candidate_shards("VEOMNI_HIERMOE_SWAP_CANDIDATE_SHARDS")
 _USE_FAST_SLOT_OP_SELECTOR = not _env_flag("VEOMNI_HIERMOE_SLOT_OP_DISABLE_FAST")
 _VERIFY_FAST_SLOT_OP_SELECTOR = _env_flag("VEOMNI_HIERMOE_SLOT_OP_FAST_VERIFY")
+_USE_DEDUP_AWARE_TOKEN_SPLITTING = not _env_flag("VEOMNI_HIERMOE_TOKEN_SPLIT_DISABLE_DEDUP_AWARE")
 _USE_BATCHED_REDUNDANT_GRAD_SYNC = _env_flag("VEOMNI_HIERMOE_REDUNDANT_GRAD_SYNC_BATCH_P2P")
 _MAX_REDUNDANT_COPY_GROUPS_PER_LAYER = _env_int(
     "VEOMNI_HIERMOE_MAX_REDUNDANT_COPY_GROUPS_PER_LAYER",
@@ -2124,12 +2125,24 @@ class ExpertSwapManager:
             selected = selected.unsqueeze(-1)
 
         mapping = layer.mapping_for_device(selected.device)
-        num_tokens, top_k = selected.shape
         chosen = mapping.index_select(0, selected.reshape(-1)).view_as(selected)
         redundant_groups = layer.redundant_copy_groups_for_device(selected.device)
         if not redundant_groups:
             return chosen.squeeze(-1) if original_ndim == 1 else chosen
 
+        if not _USE_DEDUP_AWARE_TOKEN_SPLITTING:
+            return self._map_logical_to_slot_legacy(layer, selected, chosen, redundant_groups, original_ndim)
+        return self._map_logical_to_slot_dedup_aware(layer, selected, chosen, redundant_groups, original_ndim)
+
+    def _map_logical_to_slot_legacy(
+        self,
+        layer: ExpertLayerState,
+        selected: torch.Tensor,
+        chosen: torch.Tensor,
+        redundant_groups: tuple[tuple[int, torch.Tensor], ...],
+        original_ndim: int,
+    ) -> torch.Tensor:
+        num_tokens, top_k = selected.shape
         for top_idx in range(top_k):
             selected_top = selected[:, top_idx]
             prev_ranks = None
@@ -2158,6 +2171,61 @@ class ExpertSwapManager:
                         score = score + (~group_seen).to(torch.float32) * (1.0 / float(level + 1))
 
                 best = torch.argmin(score, dim=1)
+                replacement = slots.index_select(0, best)
+                chosen[:, top_idx] = torch.where(needs_choice, replacement, chosen[:, top_idx])
+
+        return chosen.squeeze(-1) if original_ndim == 1 else chosen
+
+    def _token_split_locality_score(self, ranks: torch.Tensor, num_tokens: int) -> torch.Tensor:
+        rank_diff = ranks != int(self.ep_rank)
+        score = rank_diff.to(torch.float32)
+        for group_size in self.hierarchy.group_sizes:
+            group_size = max(1, int(group_size))
+            local_group = int(self.ep_rank) // group_size
+            group_diff = torch.div(ranks, group_size, rounding_mode="floor") != local_group
+            score = score + (rank_diff & group_diff).to(torch.float32)
+        return score.view(1, int(ranks.numel())).expand(int(num_tokens), int(ranks.numel())).clone()
+
+    def _map_logical_to_slot_dedup_aware(
+        self,
+        layer: ExpertLayerState,
+        selected: torch.Tensor,
+        chosen: torch.Tensor,
+        redundant_groups: tuple[tuple[int, torch.Tensor], ...],
+        original_ndim: int,
+    ) -> torch.Tensor:
+        num_tokens, top_k = selected.shape
+
+        for top_idx in range(top_k):
+            selected_top = selected[:, top_idx]
+            prev_ranks = None
+            if top_idx > 0:
+                prev = chosen[:, :top_idx]
+                prev_ranks = torch.div(prev, layer.num_local_experts, rounding_mode="floor")
+
+            for logical_expert, slots in redundant_groups:
+                slot_count = int(slots.numel())
+                if slot_count <= 1:
+                    continue
+
+                ranks = torch.div(slots, layer.num_local_experts, rounding_mode="floor")
+                score = self._token_split_locality_score(ranks, num_tokens)
+                if prev_ranks is not None:
+                    candidate_ranks = ranks.view(1, slot_count)
+                    rank_seen = (prev_ranks.unsqueeze(-1) == candidate_ranks.unsqueeze(1)).any(dim=1)
+                    score = score + (~rank_seen).to(torch.float32)
+                    for level, group_size in enumerate(self.hierarchy.group_sizes, start=1):
+                        group_size = max(1, int(group_size))
+                        groups = torch.div(candidate_ranks, group_size, rounding_mode="floor")
+                        prev_groups = torch.div(prev_ranks, group_size, rounding_mode="floor")
+                        group_seen = (prev_groups.unsqueeze(-1) == groups.unsqueeze(1)).any(dim=1)
+                        score = score + (~group_seen).to(torch.float32) * (1.0 / float(level + 1))
+
+                slot_ord = torch.arange(slot_count, device=selected.device, dtype=torch.long).view(1, slot_count)
+                needs_choice = selected_top == int(logical_expert)
+                match_ord = needs_choice.to(torch.long).cumsum(dim=0).sub_(1).clamp_(min=0).view(num_tokens, 1)
+                tie_break = torch.remainder(match_ord + slot_ord, slot_count).to(torch.float32) * 1.0e-4
+                best = torch.argmin(score + tie_break, dim=1)
                 replacement = slots.index_select(0, best)
                 chosen[:, top_idx] = torch.where(needs_choice, replacement, chosen[:, top_idx])
 
