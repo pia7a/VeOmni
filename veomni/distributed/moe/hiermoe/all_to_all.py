@@ -102,7 +102,19 @@ def _env_flag(name: str) -> bool:
     return raw is not None and raw.lower() in {"1", "true", "yes", "on", "y"}
 
 
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
 _HIERMOE_INTERNAL_TIMING = _env_flag("VEOMNI_HIERMOE_INTERNAL_TIMING")
+_COMBINE_ACCUM_DTYPE = os.environ.get("VEOMNI_HIERMOE_COMBINE_ACCUM_DTYPE", "auto").strip().lower()
+_COMBINE_ACCUM_CHUNK_TOKENS = max(0, _env_int("VEOMNI_HIERMOE_COMBINE_ACCUM_CHUNK_TOKENS", 8192))
 
 
 def _begin_internal_span(section: str) -> tuple[dict, str, object] | None:
@@ -130,6 +142,30 @@ def _end_internal_span(token: tuple[dict, str, object] | None) -> None:
         start_event=start_event,
         end_event=end_event,
     )
+
+
+def _combine_accum_dtype(reference: torch.Tensor) -> torch.dtype:
+    if _COMBINE_ACCUM_DTYPE in {"fp32", "float32"}:
+        return torch.float32
+    if _COMBINE_ACCUM_DTYPE in {"output", "input", "native"}:
+        return reference.dtype
+    if reference.dtype in {torch.float16, torch.bfloat16}:
+        return reference.dtype
+    return torch.float32
+
+
+def _combine_accum_source(source: torch.Tensor, accum_dtype: torch.dtype) -> torch.Tensor:
+    return source if source.dtype == accum_dtype else source.to(accum_dtype)
+
+
+def _weighted_index_add_dim0(
+    output: torch.Tensor,
+    index: torch.Tensor,
+    source: torch.Tensor,
+    weights: torch.Tensor,
+    accum_dtype: torch.dtype,
+) -> torch.Tensor:
+    return _WeightedIndexAddDim0.apply(output, index, source, weights, accum_dtype)
 
 
 def _get_ep_global_ranks(group: dist.ProcessGroup | None, ep_size: int) -> tuple[int, ...]:
@@ -675,6 +711,65 @@ def _index_add_dim0(output: torch.Tensor, index: torch.Tensor, source: torch.Ten
         return _NpuIndexAddDim0.apply(output, index, source)
     output.index_add_(0, index, source)
     return output
+
+
+def _index_add_dim0_no_autograd(output: torch.Tensor, index: torch.Tensor, source: torch.Tensor) -> torch.Tensor:
+    if output.device.type == "npu" and is_torch_npu_available():
+        import torch_npu
+
+        return torch_npu._npu_index_add_(output, index, source)
+    output.index_add_(0, index, source)
+    return output
+
+
+class _WeightedIndexAddDim0(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        output: torch.Tensor,
+        index: torch.Tensor,
+        source: torch.Tensor,
+        weights: torch.Tensor,
+        accum_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        ctx.save_for_backward(index, source, weights)
+        ctx.source_dtype = source.dtype
+        ctx.weights_dtype = weights.dtype
+
+        if source.numel() == 0:
+            return output
+
+        chunk_tokens = int(_COMBINE_ACCUM_CHUNK_TOKENS)
+        if chunk_tokens <= 0:
+            chunk_tokens = int(source.shape[0])
+
+        for start in range(0, int(source.shape[0]), chunk_tokens):
+            end = min(start + chunk_tokens, int(source.shape[0]))
+            source_chunk = source[start:end]
+            weight_chunk = weights[start:end]
+            if source.dtype in {torch.float16, torch.bfloat16}:
+                weighted = _combine_accum_source(source_chunk, accum_dtype) * weight_chunk.to(accum_dtype)
+            else:
+                weighted = (source_chunk * weight_chunk.to(source.dtype)).to(accum_dtype)
+            output = _index_add_dim0_no_autograd(output, index[start:end], weighted)
+        return output
+
+    @staticmethod
+    def backward(
+        ctx,
+        grad_output: torch.Tensor,
+    ) -> tuple[torch.Tensor, None, torch.Tensor, torch.Tensor, None]:
+        index, source, weights = ctx.saved_tensors
+        grad_selected = grad_output.index_select(0, index.to(torch.long))
+        grad_source = grad_selected * weights.to(grad_selected.dtype)
+        grad_weights = (grad_selected.to(source.dtype) * source).sum(dim=-1, keepdim=True)
+        return (
+            grad_output,
+            None,
+            grad_source.to(ctx.source_dtype),
+            grad_weights.to(ctx.weights_dtype),
+            None,
+        )
 
 
 def _sort_flat_assignments_by_rank_token(
@@ -1814,27 +1909,34 @@ def _aggregate_weighted_outputs(
     unique_keys, inverse = torch.unique_consecutive(combine_keys, return_inverse=True)
     unique_source_ranks = torch.div(unique_keys, key_stride, rounding_mode="floor")
     output_splits = _split_tensor_to_list(torch.bincount(unique_source_ranks, minlength=len(split_sizes)))
+    accum_dtype = _combine_accum_dtype(weighted_outputs)
     accum = torch.zeros(
         (unique_keys.numel(), weighted_outputs.shape[-1]),
-        dtype=torch.float32,
+        dtype=accum_dtype,
         device=weighted_outputs.device,
     )
-    accum = _index_add_dim0(accum, inverse, weighted_outputs.float())
+    accum = _index_add_dim0(accum, inverse, _combine_accum_source(weighted_outputs, accum_dtype))
     return accum.to(weighted_outputs.dtype), output_splits
 
 
 def _hierarchical_dedup_combine(expert_outputs: torch.Tensor, ctx: RankDedupDispatchContext) -> torch.Tensor:
     span = _begin_internal_span("hiermoe_combine_stage2_accum")
     try:
-        weighted_outputs = expert_outputs * ctx.recv_assignment_weights.to(expert_outputs.dtype)
         stage2_recv_count = sum(ctx.stage2_unique_recv_splits or [])
+        stage2_accum_dtype = _combine_accum_dtype(expert_outputs)
         stage2_accum = torch.zeros(
             (stage2_recv_count, ctx.hidden_size),
-            dtype=torch.float32,
-            device=weighted_outputs.device,
+            dtype=stage2_accum_dtype,
+            device=expert_outputs.device,
         )
-        if weighted_outputs.numel() > 0 and ctx.recv_unique_indices is not None:
-            stage2_accum = _index_add_dim0(stage2_accum, ctx.recv_unique_indices, weighted_outputs.float())
+        if expert_outputs.numel() > 0 and ctx.recv_unique_indices is not None:
+            stage2_accum = _weighted_index_add_dim0(
+                stage2_accum,
+                ctx.recv_unique_indices,
+                expert_outputs,
+                ctx.recv_assignment_weights,
+                stage2_accum_dtype,
+            )
     finally:
         _end_internal_span(span)
     relay_partials = _call_all_to_all(
@@ -1847,13 +1949,18 @@ def _hierarchical_dedup_combine(expert_outputs: torch.Tensor, ctx: RankDedupDisp
     span = _begin_internal_span("hiermoe_combine_stage1_accum")
     try:
         stage1_recv_count = sum(ctx.stage1_unique_recv_splits or [])
+        stage1_accum_dtype = _combine_accum_dtype(relay_partials)
         stage1_accum = torch.zeros(
             (stage1_recv_count, ctx.hidden_size),
-            dtype=torch.float32,
+            dtype=stage1_accum_dtype,
             device=relay_partials.device,
         )
         if relay_partials.numel() > 0 and ctx.stage2_send_stage1_unique_indices is not None:
-            stage1_accum = _index_add_dim0(stage1_accum, ctx.stage2_send_stage1_unique_indices, relay_partials.float())
+            stage1_accum = _index_add_dim0(
+                stage1_accum,
+                ctx.stage2_send_stage1_unique_indices,
+                _combine_accum_source(relay_partials, stage1_accum_dtype),
+            )
     finally:
         _end_internal_span(span)
 
@@ -1865,14 +1972,17 @@ def _hierarchical_dedup_combine(expert_outputs: torch.Tensor, ctx: RankDedupDisp
     )
     span = _begin_internal_span("hiermoe_combine_final_accum")
     try:
+        final_accum_dtype = _combine_accum_dtype(partial_outputs)
         final_hidden_states = torch.zeros(
             (ctx.num_local_tokens, ctx.hidden_size),
-            dtype=torch.float32,
+            dtype=final_accum_dtype,
             device=partial_outputs.device,
         )
         if partial_outputs.numel() > 0:
             final_hidden_states = _index_add_dim0(
-                final_hidden_states, ctx.local_unique_token_indices, partial_outputs.float()
+                final_hidden_states,
+                ctx.local_unique_token_indices,
+                _combine_accum_source(partial_outputs, final_accum_dtype),
             )
     finally:
         _end_internal_span(span)
@@ -1882,15 +1992,21 @@ def _hierarchical_dedup_combine(expert_outputs: torch.Tensor, ctx: RankDedupDisp
 def _hierarchical3d_dedup_combine(expert_outputs: torch.Tensor, ctx: RankDedupDispatchContext) -> torch.Tensor:
     span = _begin_internal_span("hiermoe_combine_stage3_3d_accum")
     try:
-        weighted_outputs = expert_outputs * ctx.recv_assignment_weights.to(expert_outputs.dtype)
         stage3_recv_count = sum(ctx.stage3_unique_recv_splits or [])
+        stage3_accum_dtype = _combine_accum_dtype(expert_outputs)
         stage3_accum = torch.zeros(
             (stage3_recv_count, ctx.hidden_size),
-            dtype=torch.float32,
-            device=weighted_outputs.device,
+            dtype=stage3_accum_dtype,
+            device=expert_outputs.device,
         )
-        if weighted_outputs.numel() > 0 and ctx.recv_unique_indices is not None:
-            stage3_accum = _index_add_dim0(stage3_accum, ctx.recv_unique_indices, weighted_outputs.float())
+        if expert_outputs.numel() > 0 and ctx.recv_unique_indices is not None:
+            stage3_accum = _weighted_index_add_dim0(
+                stage3_accum,
+                ctx.recv_unique_indices,
+                expert_outputs,
+                ctx.recv_assignment_weights,
+                stage3_accum_dtype,
+            )
     finally:
         _end_internal_span(span)
     stage3_partials = _call_all_to_all(
@@ -1903,16 +2019,17 @@ def _hierarchical3d_dedup_combine(expert_outputs: torch.Tensor, ctx: RankDedupDi
     span = _begin_internal_span("hiermoe_combine_stage2_3d_accum")
     try:
         stage2_recv_count = sum(ctx.stage2_unique_recv_splits or [])
+        stage2_accum_dtype = _combine_accum_dtype(stage3_partials)
         stage2_accum = torch.zeros(
             (stage2_recv_count, ctx.hidden_size),
-            dtype=torch.float32,
+            dtype=stage2_accum_dtype,
             device=stage3_partials.device,
         )
         if stage3_partials.numel() > 0 and ctx.stage3_send_stage2_unique_indices is not None:
             stage2_accum = _index_add_dim0(
                 stage2_accum,
                 ctx.stage3_send_stage2_unique_indices,
-                stage3_partials.float(),
+                _combine_accum_source(stage3_partials, stage2_accum_dtype),
             )
     finally:
         _end_internal_span(span)
@@ -1926,16 +2043,17 @@ def _hierarchical3d_dedup_combine(expert_outputs: torch.Tensor, ctx: RankDedupDi
     span = _begin_internal_span("hiermoe_combine_stage1_3d_accum")
     try:
         stage1_recv_count = sum(ctx.stage1_unique_recv_splits or [])
+        stage1_accum_dtype = _combine_accum_dtype(stage2_partials)
         stage1_accum = torch.zeros(
             (stage1_recv_count, ctx.hidden_size),
-            dtype=torch.float32,
+            dtype=stage1_accum_dtype,
             device=stage2_partials.device,
         )
         if stage2_partials.numel() > 0 and ctx.stage2_send_stage1_unique_indices is not None:
             stage1_accum = _index_add_dim0(
                 stage1_accum,
                 ctx.stage2_send_stage1_unique_indices,
-                stage2_partials.float(),
+                _combine_accum_source(stage2_partials, stage1_accum_dtype),
             )
     finally:
         _end_internal_span(span)
@@ -1948,16 +2066,17 @@ def _hierarchical3d_dedup_combine(expert_outputs: torch.Tensor, ctx: RankDedupDi
 
     span = _begin_internal_span("hiermoe_combine_final_3d_accum")
     try:
+        final_accum_dtype = _combine_accum_dtype(partial_outputs)
         final_hidden_states = torch.zeros(
             (ctx.num_local_tokens, ctx.hidden_size),
-            dtype=torch.float32,
+            dtype=final_accum_dtype,
             device=partial_outputs.device,
         )
         if partial_outputs.numel() > 0:
             final_hidden_states = _index_add_dim0(
                 final_hidden_states,
                 ctx.local_unique_token_indices,
-                partial_outputs.float(),
+                _combine_accum_source(partial_outputs, final_accum_dtype),
             )
     finally:
         _end_internal_span(span)
@@ -1984,15 +2103,16 @@ def rank_dedup_combine(expert_outputs: torch.Tensor, ctx: RankDedupDispatchConte
     )
     partial_outputs = _call_all_to_all(ctx.ep_group, combine_input, ctx.unique_send_splits, combine_input_splits)
 
+    final_accum_dtype = _combine_accum_dtype(partial_outputs)
     final_hidden_states = torch.zeros(
         (ctx.num_local_tokens, ctx.hidden_size),
-        dtype=torch.float32,
+        dtype=final_accum_dtype,
         device=partial_outputs.device,
     )
     if partial_outputs.numel() > 0:
         final_hidden_states = _index_add_dim0(
             final_hidden_states,
             ctx.local_unique_token_indices,
-            partial_outputs.float(),
+            _combine_accum_source(partial_outputs, final_accum_dtype),
         )
     return final_hidden_states.to(partial_outputs.dtype)

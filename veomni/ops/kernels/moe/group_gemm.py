@@ -780,6 +780,8 @@ def group_gemm_fused_moe_forward(
                     metrics["combine_wall_ms"] = float(combine_ms or 0.0)
                     metrics["local_expert_compute_wall_ms"] = float(expert_ms or 0.0)
                     metrics["baseline_original_all_to_all_ms"] = float(baseline_original_all_to_all_ms or 0.0)
+                if state.expert_swap_manager is not None:
+                    metrics.update(state.expert_swap_manager.consume_slot_op_metrics())
                 record_hiermoe_metrics(metrics)
             _finish_moe_timing(timing_record)
             return final_hidden_states

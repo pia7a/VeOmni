@@ -503,6 +503,42 @@ class HierMoEConfig:
         default=10,
         metadata={"help": "Smooth-max gamma for Expert Swap cost estimation."},
     )
+    relibra_compute_cost_per_token: float = field(
+        default=0.0,
+        metadata={
+            "help": (
+                "Per-token compute-cost term for ReLibra-aware HierMoE slot-layout scoring and redundant-copy "
+                "token splitting. 0 keeps the communication-only Expert Swap objective and locality-first splitting."
+            )
+        },
+    )
+    max_redundant_copy_groups_per_layer: Optional[int] = field(
+        default=None,
+        metadata={
+            "help": (
+                "Maximum logical expert copy groups per MoE layer for HierMoE redundant slots. None uses the "
+                "VEOMNI_HIERMOE_MAX_REDUNDANT_COPY_GROUPS_PER_LAYER environment/default; -1 disables this cap."
+            )
+        },
+    )
+    redundant_copy_group_ramp_interval_steps: Optional[int] = field(
+        default=None,
+        metadata={
+            "help": (
+                "If set and positive, ramp the active redundant-copy group cap from 1 toward "
+                "max_redundant_copy_groups_per_layer every N training steps."
+            )
+        },
+    )
+    redundant_copy_group_ramp_start_step: Optional[int] = field(
+        default=None,
+        metadata={
+            "help": (
+                "Training step where redundant-copy group ramping starts. None uses the "
+                "VEOMNI_HIERMOE_REDUNDANT_COPY_GROUP_RAMP_START_STEP environment/default."
+            )
+        },
+    )
     log_interval: int = field(
         default=10,
         metadata={"help": "Number of steps between rank0 HierMoE metric logs."},
@@ -527,6 +563,23 @@ class HierMoEConfig:
             raise ValueError("train.hiermoe.use_from_step must be 0 for step-0 HierMoE activation.")
         if self.smooth_max_gamma <= 0:
             raise ValueError("train.hiermoe.smooth_max_gamma must be positive.")
+        if self.relibra_compute_cost_per_token < 0:
+            raise ValueError("train.hiermoe.relibra_compute_cost_per_token must be non-negative.")
+        if (
+            self.max_redundant_copy_groups_per_layer is not None
+            and self.max_redundant_copy_groups_per_layer < -1
+        ):
+            raise ValueError("train.hiermoe.max_redundant_copy_groups_per_layer must be >= -1 or None.")
+        if (
+            self.redundant_copy_group_ramp_interval_steps is not None
+            and self.redundant_copy_group_ramp_interval_steps < 0
+        ):
+            raise ValueError("train.hiermoe.redundant_copy_group_ramp_interval_steps must be non-negative or None.")
+        if (
+            self.redundant_copy_group_ramp_start_step is not None
+            and self.redundant_copy_group_ramp_start_step < 0
+        ):
+            raise ValueError("train.hiermoe.redundant_copy_group_ramp_start_step must be non-negative or None.")
         if self.log_interval < 1:
             raise ValueError("train.hiermoe.log_interval must be >= 1.")
         if any(size <= 0 for size in self.hierarchy_group_sizes):

@@ -12,14 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import torch.distributed as dist
 
 from ....utils import logging
 from .expert_swap import ExpertSwapManager, expand_redundant_expert_slots
-from .metrics import peek_hiermoe_metrics
+from .metrics import peek_hiermoe_metrics, record_hiermoe_metrics
 from .perf_model import HierMoEPerfModel
 from .topology import Hierarchy, infer_hierarchy
 
@@ -46,6 +49,10 @@ class HierMoEState:
     expert_swap_manager: ExpertSwapManager | None = None
     expert_swap_pair: str = "not_implemented"
     layer_swap_forward_enabled: bool = False
+    relibra_compute_cost_per_token: float = 0.0
+    max_redundant_copy_groups_per_layer: int | None = None
+    redundant_copy_group_ramp_interval_steps: int | None = None
+    redundant_copy_group_ramp_start_step: int | None = None
 
 
 _STATE: HierMoEState | None = None
@@ -95,6 +102,10 @@ def configure_hiermoe(
             redundant_slot_increment_per_device=int(config.redundant_slot_increment_per_device),
             max_slot_op_search_rounds=int(config.max_slot_op_search_rounds),
             smooth_max_gamma=float(config.smooth_max_gamma),
+            relibra_compute_cost_per_token=float(config.relibra_compute_cost_per_token),
+            max_redundant_copy_groups_per_layer=config.max_redundant_copy_groups_per_layer,
+            redundant_copy_group_ramp_interval_steps=config.redundant_copy_group_ramp_interval_steps,
+            redundant_copy_group_ramp_start_step=config.redundant_copy_group_ramp_start_step,
             hierarchy=hierarchy,
             perf_model=perf_model,
         )
@@ -115,12 +126,18 @@ def configure_hiermoe(
         perf_model=perf_model,
         active=active,
         expert_swap_manager=expert_swap_manager,
+        relibra_compute_cost_per_token=max(0.0, float(config.relibra_compute_cost_per_token)),
+        max_redundant_copy_groups_per_layer=config.max_redundant_copy_groups_per_layer,
+        redundant_copy_group_ramp_interval_steps=config.redundant_copy_group_ramp_interval_steps,
+        redundant_copy_group_ramp_start_step=config.redundant_copy_group_ramp_start_step,
     )
     if config.enable:
         logger.info_rank0(
             "HierMoE configured: active=%s ep_size=%s hierarchy=%s perf_model_source=%s expert_swap=%s "
             "expert_swap_max_pairs_per_layer=%s expert_swap_mode=%s redundant_slot_increment_per_device=%s "
-            "max_slot_op_search_rounds=%s",
+            "max_slot_op_search_rounds=%s relibra_compute_cost_per_token=%s "
+            "max_redundant_copy_groups_per_layer=%s redundant_copy_group_ramp_interval_steps=%s "
+            "redundant_copy_group_ramp_start_step=%s",
             active,
             ep_size,
             hierarchy.group_sizes,
@@ -130,6 +147,10 @@ def configure_hiermoe(
             config.expert_swap_mode,
             config.redundant_slot_increment_per_device,
             config.max_slot_op_search_rounds,
+            config.relibra_compute_cost_per_token,
+            config.max_redundant_copy_groups_per_layer,
+            config.redundant_copy_group_ramp_interval_steps,
+            config.redundant_copy_group_ramp_start_step,
         )
     return _STATE
 
@@ -202,14 +223,45 @@ def get_hiermoe_expert_layer_key_from_params(*params: Any) -> str | None:
     return state.expert_swap_manager.get_layer_key_from_params(*params)
 
 
+def stage_hiermoe_relibra_layer_routing(
+    *,
+    layer_key: str,
+    selected_experts: Any,
+    hidden_size: int,
+    bytes_per_element: int,
+    step: int | None = None,
+) -> bool:
+    state = _STATE
+    if state is None or state.expert_swap_manager is None:
+        return False
+    planned_step = state.current_step if step is None else int(step)
+    return state.expert_swap_manager.stage_relibra_layer_routing(
+        layer_key=layer_key,
+        selected_experts=selected_experts,
+        hidden_size=hidden_size,
+        bytes_per_element=bytes_per_element,
+        step=planned_step,
+    )
+
+
 def maybe_run_hiermoe_expert_swap(step: int) -> str | None:
     state = _STATE
     if state is None or state.expert_swap_manager is None:
         return None
     if state.expert_swap_mode == "layer":
+        _record_pending_hiermoe_manager_metrics(state)
         return state.expert_swap_pair
     state.expert_swap_pair = state.expert_swap_manager.maybe_swap(step)
+    _record_pending_hiermoe_manager_metrics(state)
     return state.expert_swap_pair
+
+
+def _record_pending_hiermoe_manager_metrics(state: HierMoEState) -> None:
+    if state.expert_swap_manager is None:
+        return
+    pending = state.expert_swap_manager.consume_slot_op_metrics()
+    if pending:
+        record_hiermoe_metrics({"enable": True, **pending})
 
 
 def maybe_log_hiermoe_metrics(step: int) -> None:
@@ -217,10 +269,17 @@ def maybe_log_hiermoe_metrics(step: int) -> None:
     if state is None or not state.active or int(step) % state.log_interval != 0:
         return
 
+    _record_pending_hiermoe_manager_metrics(state)
     metrics = peek_hiermoe_metrics()
     if not metrics:
         return
     metrics["hiermoe/expert_swap_pair"] = state.expert_swap_pair
+    metrics["hiermoe/metric_row_mode"] = "delta"
+    if state.expert_swap_manager is not None:
+        metrics.update(
+            {f"hiermoe/{key}": value for key, value in state.expert_swap_manager.placement_metrics().items()}
+        )
+    _write_hiermoe_metrics_payload(step, metrics)
 
     formatted = []
     for key in sorted(metrics):
@@ -230,6 +289,22 @@ def maybe_log_hiermoe_metrics(step: int) -> None:
         else:
             formatted.append(f"{key}={value}")
     logger.info_rank0("HierMoE metrics step=%s %s", step, " ".join(formatted))
+
+
+def _write_hiermoe_metrics_payload(step: int, metrics: dict[str, float | int | str]) -> None:
+    metrics_dir = os.environ.get("VEOMNI_HIERMOE_METRICS_DIR")
+    if not metrics_dir:
+        return
+    try:
+        rank = dist.get_rank() if dist.is_initialized() else 0
+        payload: dict[str, float | int | str] = {"step": int(step), "rank": int(rank)}
+        payload.update(metrics)
+        output_dir = Path(metrics_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        with (output_dir / f"hiermoe_metrics_rank{rank}.jsonl").open("a", encoding="utf-8") as writer:
+            writer.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    except Exception as exc:
+        logger.warning_rank0(f"Failed to write HierMoE metrics payload: {exc}")
 
 
 def hiermoe_state_dict() -> dict[str, Any]:

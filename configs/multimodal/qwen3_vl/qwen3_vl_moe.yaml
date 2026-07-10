@@ -51,6 +51,7 @@ train:
     fit_perf_model_on_startup: false
     perf_model_path: null
     smooth_max_gamma: 10
+    relibra_compute_cost_per_token: 0.0
     log_interval: 10
     debug_validate: false
   profile:

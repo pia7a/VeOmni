@@ -14,6 +14,7 @@
 
 from .all_to_all import RankDedupDispatchContext, rank_dedup_combine, rank_dedup_dispatch
 from .metrics import flush_hiermoe_metrics, peek_hiermoe_metrics, record_hiermoe_metrics
+from .relibra import HierMoERelibraReplayAdapter
 from .state import (
     assert_hiermoe_trainable_only_checkpoint_safe,
     bind_hiermoe_model,
@@ -31,12 +32,14 @@ from .state import (
     maybe_run_hiermoe_expert_swap,
     set_hiermoe_layer_swap_forward_enabled,
     set_hiermoe_step,
+    stage_hiermoe_relibra_layer_routing,
     sync_hiermoe_redundant_gradients,
 )
 
 
 __all__ = [
     "RankDedupDispatchContext",
+    "HierMoERelibraReplayAdapter",
     "assert_hiermoe_trainable_only_checkpoint_safe",
     "bind_hiermoe_model",
     "bind_hiermoe_optimizer",
@@ -58,5 +61,6 @@ __all__ = [
     "record_hiermoe_metrics",
     "set_hiermoe_layer_swap_forward_enabled",
     "set_hiermoe_step",
+    "stage_hiermoe_relibra_layer_routing",
     "sync_hiermoe_redundant_gradients",
 ]

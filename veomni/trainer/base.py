@@ -559,11 +559,14 @@ class BaseTrainer(Stateful, ABC):
 
     def run_hiermoe_expert_swap(self) -> None:
         hiermoe_config = self.args.train.hiermoe
-        if hiermoe_config.expert_swap_mode != "step":
-            return
         with self._full_profile_range("hiermoe_expert_swap"):
             if hiermoe_config.enable and hiermoe_config.expert_swap:
-                maybe_run_hiermoe_expert_swap(self.state.global_step)
+                step = (
+                    max(0, self.state.global_step - 1)
+                    if hiermoe_config.expert_swap_mode == "layer"
+                    else self.state.global_step
+                )
+                maybe_run_hiermoe_expert_swap(step)
 
     def sync_hiermoe_redundant_gradients(self) -> None:
         hiermoe_config = self.args.train.hiermoe

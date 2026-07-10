@@ -195,6 +195,16 @@ class MoERouterMonitorCallback(Callback):
                 "fsdp_size": int(ps.fsdp_size),
             }
         )
+        step_env_metrics = getattr(self.trainer, "step_env_metrics", {})
+        if isinstance(step_env_metrics, dict):
+            payload.update({key: value for key, value in step_env_metrics.items() if str(key).startswith("hiermoe/")})
+        try:
+            from ...distributed.moe.hiermoe import peek_hiermoe_metrics
+
+            for key, value in peek_hiermoe_metrics().items():
+                payload.setdefault(key, value)
+        except Exception as exc:
+            logger.warning_rank0(f"Failed to peek HierMoE monitor metrics: {exc}")
         self.monitor_jsonl_path.parent.mkdir(parents=True, exist_ok=True)
         with self.monitor_jsonl_path.open("a", encoding="utf-8") as writer:
             writer.write(json.dumps(payload, ensure_ascii=False) + "\n")

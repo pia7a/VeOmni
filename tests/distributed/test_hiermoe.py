@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import sys
 
 import pytest
@@ -21,16 +22,19 @@ from torch.distributed._tensor import Shard
 
 from tests.tools.launch_utils import torchrun
 from veomni.arguments import HierMoEConfig, TrainingArguments, VeOmniArguments, parse_args
-from veomni.distributed.moe.hiermoe import all_to_all as hiermoe_all_to_all
 from veomni.distributed.moe.hiermoe import (
+    HierMoERelibraReplayAdapter,
     assert_hiermoe_trainable_only_checkpoint_safe,
     hiermoe_has_non_identity_placement,
     hiermoe_state_dict,
     load_hiermoe_state_dict,
+    stage_hiermoe_relibra_layer_routing,
 )
+from veomni.distributed.moe.hiermoe import all_to_all as hiermoe_all_to_all
 from veomni.distributed.moe.hiermoe import expert_swap as expert_swap_module
 from veomni.distributed.moe.hiermoe import state as hiermoe_state_module
 from veomni.distributed.moe.hiermoe.all_to_all import rank_dedup_combine, rank_dedup_dispatch
+from veomni.distributed.moe.hiermoe.metrics import flush_hiermoe_metrics, record_hiermoe_metrics
 from veomni.distributed.moe.hiermoe.perf_model import HierMoEPerfModel, LinkCost
 from veomni.distributed.moe.hiermoe.routing import duplicate_free_counts_by_expert_group
 from veomni.distributed.moe.hiermoe.state import HierMoEState, configure_hiermoe, get_hiermoe_state
@@ -47,6 +51,7 @@ def test_hiermoe_config_defaults_and_cli_override(tmp_path, monkeypatch):
     assert TrainingArguments().hiermoe.redundant_slot_increment_per_device == 0
     assert TrainingArguments().hiermoe.max_slot_op_search_rounds == 1
     assert TrainingArguments().hiermoe.expert_swap_mode == "step"
+    assert TrainingArguments().hiermoe.relibra_compute_cost_per_token == 0.0
 
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
@@ -87,6 +92,8 @@ data:
             "3",
             "--train.hiermoe.expert_swap_mode",
             "layer",
+            "--train.hiermoe.relibra_compute_cost_per_token",
+            "1.25",
         ],
     )
     args = parse_args(VeOmniArguments)
@@ -96,6 +103,354 @@ data:
     assert args.train.hiermoe.redundant_slot_increment_per_device == 1
     assert args.train.hiermoe.max_slot_op_search_rounds == 3
     assert args.train.hiermoe.expert_swap_mode == "layer"
+    assert args.train.hiermoe.relibra_compute_cost_per_token == 1.25
+
+
+def test_hiermoe_config_rejects_negative_relibra_compute_cost():
+    with pytest.raises(ValueError, match="relibra_compute_cost_per_token must be non-negative"):
+        HierMoEConfig(relibra_compute_cost_per_token=-1.0)
+
+
+def test_hiermoe_metrics_reports_non_none_slot_decisions():
+    flush_hiermoe_metrics()
+    record_hiermoe_metrics({"expert_swap_pair": "none", "enable": True})
+    record_hiermoe_metrics({"expert_swap_pair": "layers.0.mlp.experts:COVER(4->2)[1:1,0:2]", "enable": True})
+    record_hiermoe_metrics({"expert_swap_pair": "not_implemented", "enable": True})
+    record_hiermoe_metrics({"expert_swap_pair": "layers.1.mlp.experts:COVER(5->3)[1:2,0:3]", "enable": True})
+
+    payload = flush_hiermoe_metrics()
+
+    assert payload["hiermoe/expert_swap_non_none_count"] == 2
+    assert "layers.0.mlp.experts:COVER(4->2)[1:1,0:2]" in payload["hiermoe/expert_swap_pair_samples"]
+    assert "layers.1.mlp.experts:COVER(5->3)[1:2,0:3]" in payload["hiermoe/expert_swap_pair_samples"]
+    flush_hiermoe_metrics()
+
+
+def test_hiermoe_metrics_reports_slot_op_global_gain_counters():
+    flush_hiermoe_metrics()
+    record_hiermoe_metrics(
+        {
+            "enable": True,
+            "slot_op_global_gain_checks": 2,
+            "slot_op_global_gain_accepts": 1,
+            "slot_op_global_gain_rejects": 1,
+            "slot_op_global_gain_sum": 14.0,
+            "slot_op_global_gain_accept_sum": 11.0,
+            "slot_op_global_gain_reject_sum": 3.0,
+            "slot_op_global_gain_max": 11.0,
+            "slot_op_min_global_gain": 5.0,
+            "slot_op_min_global_gain_ratio": 0.1,
+        }
+    )
+
+    payload = flush_hiermoe_metrics()
+
+    assert payload["hiermoe/slot_op_global_gain_checks"] == 2
+    assert payload["hiermoe/slot_op_global_gain_accepts"] == 1
+    assert payload["hiermoe/slot_op_global_gain_rejects"] == 1
+    assert payload["hiermoe/slot_op_global_gain_avg"] == 7.0
+    assert payload["hiermoe/slot_op_global_gain_accept_avg"] == 11.0
+    assert payload["hiermoe/slot_op_global_gain_reject_avg"] == 3.0
+    assert payload["hiermoe/slot_op_global_gain_max"] == 11.0
+    assert payload["hiermoe/slot_op_min_global_gain"] == 5.0
+    assert payload["hiermoe/slot_op_min_global_gain_ratio"] == 0.1
+    flush_hiermoe_metrics()
+
+
+def test_hiermoe_metrics_preserves_negative_slot_op_global_gain_max():
+    flush_hiermoe_metrics()
+    record_hiermoe_metrics(
+        {
+            "enable": True,
+            "slot_op_global_gain_checks": 1,
+            "slot_op_global_gain_accepts": 0,
+            "slot_op_global_gain_rejects": 1,
+            "slot_op_global_gain_sum": -3.0,
+            "slot_op_global_gain_accept_sum": 0.0,
+            "slot_op_global_gain_reject_sum": -3.0,
+            "slot_op_global_gain_max": -3.0,
+        }
+    )
+
+    payload = flush_hiermoe_metrics()
+
+    assert payload["hiermoe/slot_op_global_gain_max"] == -3.0
+    assert payload["hiermoe/slot_op_global_gain_avg"] == -3.0
+    assert payload["hiermoe/slot_op_global_gain_reject_avg"] == -3.0
+    flush_hiermoe_metrics()
+
+
+def test_hiermoe_metrics_reports_slot_op_probe_capacity():
+    flush_hiermoe_metrics()
+    record_hiermoe_metrics(
+        {
+            "enable": True,
+            "slot_op_probe_layers": 2,
+            "slot_op_probe_candidate_count": 10,
+            "slot_op_probe_total_candidate_count": 20,
+            "slot_op_probe_round_count": 4,
+            "slot_op_probe_selected_ops": 3,
+            "slot_op_probe_max_candidates": 8,
+            "slot_op_probe_max_layers_per_step": 4,
+            "slot_op_probe_max_rounds": 2,
+            "slot_op_probe_max_copy_groups": 2,
+            "slot_op_probe_cost_scope": "local",
+            "slot_op_probe_positive_layers": 1,
+            "slot_op_probe_best_gain_sum": 12.0,
+            "slot_op_probe_best_gain_max": 9.0,
+            "slot_op_probe_best_comm_gain_sum": 8.0,
+            "slot_op_probe_best_comm_gain_max": 6.0,
+            "slot_op_probe_current_comm_cost_sum": 100.0,
+        }
+    )
+
+    payload = flush_hiermoe_metrics()
+
+    assert payload["hiermoe/slot_op_probe_layers"] == 2
+    assert payload["hiermoe/slot_op_probe_candidate_count"] == 10
+    assert payload["hiermoe/slot_op_probe_total_candidate_count"] == 20
+    assert payload["hiermoe/slot_op_probe_round_count"] == 4
+    assert payload["hiermoe/slot_op_probe_selected_ops"] == 3
+    assert payload["hiermoe/slot_op_probe_max_candidates"] == 8
+    assert payload["hiermoe/slot_op_probe_max_layers_per_step"] == 4
+    assert payload["hiermoe/slot_op_probe_max_rounds"] == 2
+    assert payload["hiermoe/slot_op_probe_max_copy_groups"] == 2
+    assert payload["hiermoe/slot_op_probe_cost_scope"] == "local"
+    assert payload["hiermoe/slot_op_probe_positive_layers"] == 1
+    assert payload["hiermoe/slot_op_probe_best_gain_avg"] == 6.0
+    assert payload["hiermoe/slot_op_probe_best_gain_max"] == 9.0
+    assert payload["hiermoe/slot_op_probe_best_comm_gain_avg"] == 4.0
+    assert payload["hiermoe/slot_op_probe_best_comm_gain_max"] == 6.0
+    assert payload["hiermoe/slot_op_probe_positive_layer_ratio"] == 0.5
+    assert payload["hiermoe/slot_op_probe_rounds_per_layer"] == 2.0
+    assert payload["hiermoe/slot_op_probe_selected_ops_per_layer"] == 1.5
+    assert payload["hiermoe/slot_op_probe_candidates_per_layer"] == 5.0
+    assert payload["hiermoe/slot_op_probe_total_candidates_per_layer"] == 10.0
+    assert payload["hiermoe/slot_op_probe_evaluated_candidate_ratio"] == 0.5
+    assert payload["hiermoe/slot_op_probe_best_comm_gain_ratio"] == 0.08
+    flush_hiermoe_metrics()
+
+
+def test_hiermoe_metrics_reports_slot_op_dupfree_capacity():
+    flush_hiermoe_metrics()
+    record_hiermoe_metrics(
+        {
+            "enable": True,
+            "slot_op_dupfree_layers": 2,
+            "slot_op_dupfree_round_count": 3,
+            "slot_op_dupfree_layers_with_accept": 1,
+            "slot_op_dupfree_candidate_count": 12,
+            "slot_op_dupfree_total_candidate_count": 24,
+            "slot_op_dupfree_max_candidates": 8,
+            "slot_op_dupfree_accepts": 1,
+            "slot_op_dupfree_rejects": 1,
+            "slot_op_dupfree_best_gain_sum": 15.0,
+            "slot_op_dupfree_best_gain_max": 11.0,
+            "slot_op_dupfree_current_cost_sum": 100.0,
+        }
+    )
+
+    payload = flush_hiermoe_metrics()
+
+    assert payload["hiermoe/slot_op_dupfree_layers"] == 2
+    assert payload["hiermoe/slot_op_dupfree_round_count"] == 3
+    assert payload["hiermoe/slot_op_dupfree_layers_with_accept"] == 1
+    assert payload["hiermoe/slot_op_dupfree_candidate_count"] == 12
+    assert payload["hiermoe/slot_op_dupfree_total_candidate_count"] == 24
+    assert payload["hiermoe/slot_op_dupfree_max_candidates"] == 8
+    assert payload["hiermoe/slot_op_dupfree_accepts"] == 1
+    assert payload["hiermoe/slot_op_dupfree_rejects"] == 1
+    assert payload["hiermoe/slot_op_dupfree_accept_ratio"] == 1 / 3
+    assert payload["hiermoe/slot_op_dupfree_layer_accept_ratio"] == 0.5
+    assert payload["hiermoe/slot_op_dupfree_candidates_per_layer"] == 6.0
+    assert payload["hiermoe/slot_op_dupfree_candidates_per_round"] == 4.0
+    assert payload["hiermoe/slot_op_dupfree_total_candidates_per_layer"] == 12.0
+    assert payload["hiermoe/slot_op_dupfree_total_candidates_per_round"] == 8.0
+    assert payload["hiermoe/slot_op_dupfree_evaluated_candidate_ratio"] == 0.5
+    assert payload["hiermoe/slot_op_dupfree_best_gain_avg"] == 7.5
+    assert payload["hiermoe/slot_op_dupfree_best_gain_max"] == 11.0
+    assert payload["hiermoe/slot_op_dupfree_best_gain_ratio"] == 0.15
+    flush_hiermoe_metrics()
+
+
+def test_hiermoe_metrics_reports_committed_swap_and_slot_counts():
+    flush_hiermoe_metrics()
+    record_hiermoe_metrics(
+        {
+            "enable": True,
+            "slot_op_committed_layers": 1,
+            "slot_op_committed_ops": 2,
+            "slot_op_committed_covers": 1,
+            "slot_op_committed_swaps": 1,
+            "slot_op_committed_retargets": 1,
+            "expert_swap_committed_layers": 1,
+            "expert_swap_committed_pairs": 1,
+        }
+    )
+    record_hiermoe_metrics(
+        {
+            "enable": True,
+            "slot_op_committed_layers": 1,
+            "slot_op_committed_ops": 1,
+            "slot_op_committed_covers": 1,
+            "slot_op_committed_swaps": 0,
+            "slot_op_committed_retargets": 0,
+        }
+    )
+
+    payload = flush_hiermoe_metrics()
+
+    assert payload["hiermoe/slot_op_committed_layers"] == 2
+    assert payload["hiermoe/slot_op_committed_ops"] == 3
+    assert payload["hiermoe/slot_op_committed_covers"] == 2
+    assert payload["hiermoe/slot_op_committed_swaps"] == 1
+    assert payload["hiermoe/slot_op_committed_retargets"] == 1
+    assert payload["hiermoe/slot_op_committed_ops_per_layer"] == 1.5
+    assert payload["hiermoe/slot_op_committed_cover_ratio"] == 2 / 3
+    assert payload["hiermoe/slot_op_committed_retarget_ratio"] == 0.5
+    assert payload["hiermoe/expert_swap_committed_layers"] == 1
+    assert payload["hiermoe/expert_swap_committed_pairs"] == 1
+    assert payload["hiermoe/expert_swap_committed_pairs_per_layer"] == 1.0
+    flush_hiermoe_metrics()
+
+
+def test_maybe_log_hiermoe_metrics_writes_jsonl_without_flushing(tmp_path, monkeypatch):
+    flush_hiermoe_metrics()
+    prior = hiermoe_state_module.get_hiermoe_state()
+    monkeypatch.setenv("VEOMNI_HIERMOE_METRICS_DIR", str(tmp_path))
+    monkeypatch.setattr(hiermoe_state_module.dist, "is_initialized", lambda: False)
+    try:
+        hiermoe_state_module._STATE = HierMoEState(
+            enable=True,
+            token_dedup=True,
+            expert_swap=True,
+            expert_swap_interval=1,
+            expert_swap_max_pairs_per_layer=1,
+            redundant_slot_increment_per_device=1,
+            max_slot_op_search_rounds=1,
+            expert_swap_mode="layer",
+            debug_validate=False,
+            current_step=0,
+            log_interval=1,
+            hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+            perf_model=HierMoEPerfModel.default(),
+            active=True,
+            expert_swap_pair="none",
+        )
+        record_hiermoe_metrics(
+            {
+                "enable": True,
+                "slot_op_probe_layers": 1,
+                "slot_op_probe_candidate_count": 2,
+                "slot_op_probe_total_candidate_count": 2,
+                "slot_op_probe_cost_scope": "local",
+                "slot_op_probe_positive_layers": 1,
+                "slot_op_probe_best_gain_sum": 7.0,
+                "slot_op_probe_best_gain_max": 7.0,
+                "slot_op_probe_best_comm_gain_sum": 3.0,
+                "slot_op_probe_best_comm_gain_max": 3.0,
+                "slot_op_probe_current_comm_cost_sum": 30.0,
+            }
+        )
+
+        hiermoe_state_module.maybe_log_hiermoe_metrics(2)
+
+        payload_path = tmp_path / "hiermoe_metrics_rank0.jsonl"
+        payload = json.loads(payload_path.read_text(encoding="utf-8").strip())
+        assert payload["step"] == 2
+        assert payload["rank"] == 0
+        assert payload["hiermoe/metric_row_mode"] == "delta"
+        assert payload["hiermoe/slot_op_probe_layers"] == 1
+        assert payload["hiermoe/slot_op_probe_best_comm_gain_ratio"] == 0.1
+
+        flushed = flush_hiermoe_metrics()
+        assert flushed["hiermoe/slot_op_probe_layers"] == 1
+    finally:
+        hiermoe_state_module._STATE = prior
+        flush_hiermoe_metrics()
+
+
+def test_maybe_log_hiermoe_metrics_records_pending_manager_counters(tmp_path, monkeypatch):
+    flush_hiermoe_metrics()
+    prior = hiermoe_state_module.get_hiermoe_state()
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    manager._commit_layer_slot_ops("layers.0.mlp.experts", [expert_swap_module._SlotOpCandidate("cover", 4, 2)])
+    monkeypatch.setenv("VEOMNI_HIERMOE_METRICS_DIR", str(tmp_path))
+    monkeypatch.setattr(hiermoe_state_module.dist, "is_initialized", lambda: False)
+    try:
+        hiermoe_state_module._STATE = HierMoEState(
+            enable=True,
+            token_dedup=True,
+            expert_swap=True,
+            expert_swap_interval=1,
+            expert_swap_max_pairs_per_layer=1,
+            redundant_slot_increment_per_device=1,
+            max_slot_op_search_rounds=1,
+            expert_swap_mode="global",
+            debug_validate=False,
+            current_step=0,
+            log_interval=1,
+            hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+            perf_model=HierMoEPerfModel.default(),
+            active=True,
+            expert_swap_manager=manager,
+            expert_swap_pair="layers.0.mlp.experts:COVER(4->2)[1:1,0:2]",
+        )
+
+        hiermoe_state_module.maybe_log_hiermoe_metrics(1)
+
+        payload = json.loads((tmp_path / "hiermoe_metrics_rank0.jsonl").read_text(encoding="utf-8").strip())
+        assert payload["hiermoe/slot_op_committed_layers"] == 1
+        assert payload["hiermoe/slot_op_committed_ops"] == 1
+        assert payload["hiermoe/slot_op_committed_covers"] == 1
+        assert payload["hiermoe/slot_op_active_redundant_copy_groups"] == 1
+
+        flushed = flush_hiermoe_metrics()
+        assert flushed["hiermoe/slot_op_committed_ops"] == 1
+        assert manager.consume_slot_op_metrics() == {}
+    finally:
+        hiermoe_state_module._STATE = prior
+        flush_hiermoe_metrics()
+
+
+def test_configure_hiermoe_passes_relibra_compute_cost_to_manager(monkeypatch):
+    class _FakeGroup:
+        pass
+
+    fake_group = _FakeGroup()
+    prior = hiermoe_state_module.get_hiermoe_state()
+    monkeypatch.setattr(hiermoe_state_module.dist, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(hiermoe_state_module.dist, "get_rank", lambda group: 0)
+    try:
+        state = configure_hiermoe(
+            HierMoEConfig(
+                enable=True,
+                token_dedup=True,
+                expert_swap=True,
+                hierarchy_group_sizes=[2],
+                relibra_compute_cost_per_token=3.5,
+            ),
+            fake_group,
+        )
+    finally:
+        hiermoe_state_module._STATE = prior
+
+    assert state.relibra_compute_cost_per_token == 3.5
+    assert state.expert_swap_manager is not None
+    assert state.expert_swap_manager.relibra_compute_cost_per_token == 3.5
 
 
 def test_hiermoe_env_int_allows_negative_minimum(monkeypatch):
@@ -105,6 +460,71 @@ def test_hiermoe_env_int_allows_negative_minimum(monkeypatch):
     assert expert_swap_module._env_int("VEOMNI_TEST_ENV_INT", 1, minimum=-1) == 0
     monkeypatch.setenv("VEOMNI_TEST_ENV_INT", "3")
     assert expert_swap_module._env_int("VEOMNI_TEST_ENV_INT", 1, minimum=-1) == 3
+
+
+def test_stage_hiermoe_relibra_layer_routing_noops_without_manager():
+    prior = hiermoe_state_module.get_hiermoe_state()
+    try:
+        hiermoe_state_module._STATE = None
+
+        assert not stage_hiermoe_relibra_layer_routing(
+            layer_key="layers.0.mlp.experts",
+            selected_experts=torch.tensor([[0, 1]], dtype=torch.long),
+            hidden_size=2,
+            bytes_per_element=2,
+        )
+    finally:
+        hiermoe_state_module._STATE = prior
+
+
+def test_stage_hiermoe_relibra_layer_routing_forwards_to_manager():
+    prior = hiermoe_state_module.get_hiermoe_state()
+
+    class _FakeManager:
+        def __init__(self):
+            self.calls = []
+
+        def stage_relibra_layer_routing(self, **kwargs):
+            self.calls.append(kwargs)
+            return True
+
+    manager = _FakeManager()
+    selected = torch.tensor([[3, 3], [0, 3]], dtype=torch.long)
+    try:
+        hiermoe_state_module._STATE = HierMoEState(
+            enable=True,
+            token_dedup=True,
+            expert_swap=True,
+            expert_swap_interval=1,
+            expert_swap_max_pairs_per_layer=1,
+            redundant_slot_increment_per_device=1,
+            max_slot_op_search_rounds=1,
+            expert_swap_mode="layer",
+            debug_validate=False,
+            current_step=0,
+            log_interval=1,
+            hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+            perf_model=HierMoEPerfModel.default(),
+            active=True,
+            expert_swap_manager=manager,
+        )
+
+        assert stage_hiermoe_relibra_layer_routing(
+            layer_key="layers.0.mlp.experts",
+            selected_experts=selected,
+            hidden_size=2,
+            bytes_per_element=2,
+        )
+    finally:
+        hiermoe_state_module._STATE = prior
+
+    assert len(manager.calls) == 1
+    call = manager.calls[0]
+    assert call["layer_key"] == "layers.0.mlp.experts"
+    assert call["selected_experts"] is selected
+    assert call["hidden_size"] == 2
+    assert call["bytes_per_element"] == 2
+    assert call["step"] == 0
 
 
 def _eager_linear_moe(hidden_states, selected_experts, routing_weights, expert_weight):
@@ -207,6 +627,14 @@ def _rank_dedup_3d_worker():
     configure_hiermoe(
         HierMoEConfig(enable=True, token_dedup=True, expert_swap=False, hierarchy_group_sizes=[2, 4, world_size]),
         dist.group.WORLD,
+    )
+    state = get_hiermoe_state()
+    assert state is not None
+    state.perf_model = HierMoEPerfModel(
+        a2a=LinkCost(alpha=1000.0, beta=1000.0),
+        inter=(LinkCost(alpha=0.0, beta=0.001), LinkCost(alpha=0.0, beta=0.001)),
+        intra=LinkCost(alpha=0.0, beta=10.0),
+        source="test-force-3d",
     )
     torch.manual_seed(2345 + rank)
     num_experts = 16
@@ -777,6 +1205,105 @@ def test_dimension_selection_prefers_expected_dimension():
     assert fast_a2a.select_dimension(selected_experts, 4, 8, 2, hierarchy) == 1
 
 
+def test_duplicate_free_cost_estimator_matches_existing_communication_cost():
+    physical_experts = torch.tensor(
+        [
+            [[0, 3], [1, 4], [5, 7]],
+            [[2, 6], [0, 4], [3, 7]],
+        ],
+        dtype=torch.long,
+    )
+    hierarchy = Hierarchy(ep_size=4, group_sizes=(2, 4), source="test")
+    perf_model = HierMoEPerfModel(
+        a2a=LinkCost(alpha=1.0, beta=10.0),
+        inter=(LinkCost(alpha=0.1, beta=0.2),),
+        intra=LinkCost(alpha=0.3, beta=0.4),
+        source="test",
+    )
+
+    estimate = expert_swap_module._estimate_duplicate_free_cost(
+        physical_experts,
+        num_experts=8,
+        hidden_size=8,
+        bytes_per_element=2,
+        hierarchy=hierarchy,
+        perf_model=perf_model,
+        gamma=10.0,
+    )
+    communication = expert_swap_module._estimate_physical_costs(
+        physical_experts,
+        8,
+        8,
+        2,
+        hierarchy,
+        perf_model,
+        10.0,
+    )
+
+    torch.testing.assert_close(estimate.communication, communication)
+    torch.testing.assert_close(estimate.compute, torch.zeros_like(communication))
+    torch.testing.assert_close(estimate.reconfiguration, torch.zeros_like(communication))
+    torch.testing.assert_close(estimate.total, communication)
+
+
+def test_duplicate_free_cost_estimator_adds_compute_and_reconfiguration_terms():
+    physical_experts = torch.tensor(
+        [
+            [[0, 1], [2, 3]],
+            [[0, 2], [2, 2]],
+        ],
+        dtype=torch.long,
+    )
+    hierarchy = Hierarchy(ep_size=2, group_sizes=(2,), source="test")
+    perf_model = HierMoEPerfModel.default()
+
+    estimate = expert_swap_module._estimate_duplicate_free_cost(
+        physical_experts,
+        num_experts=4,
+        hidden_size=4,
+        bytes_per_element=2,
+        hierarchy=hierarchy,
+        perf_model=perf_model,
+        gamma=10.0,
+        compute_cost_per_token=torch.tensor([0.5, 1.0]),
+        reconfiguration_overhead=torch.tensor([1.0, 2.0]),
+    )
+
+    torch.testing.assert_close(estimate.compute, torch.tensor([1.0, 3.0]))
+    torch.testing.assert_close(estimate.reconfiguration, torch.tensor([1.0, 2.0]))
+    torch.testing.assert_close(estimate.total, estimate.communication + estimate.compute + estimate.reconfiguration)
+
+
+def test_duplicate_free_cost_estimator_rejects_invalid_physical_rank():
+    hierarchy = Hierarchy(ep_size=2, group_sizes=(2,), source="test")
+
+    with pytest.raises(ValueError, match="invalid expert-parallel rank"):
+        expert_swap_module._estimate_duplicate_free_cost(
+            torch.tensor([[0, 4]], dtype=torch.long),
+            num_experts=4,
+            hidden_size=4,
+            bytes_per_element=2,
+            hierarchy=hierarchy,
+            perf_model=HierMoEPerfModel.default(),
+            gamma=10.0,
+        )
+
+
+def test_duplicate_free_cost_estimator_rejects_uneven_rank_ownership():
+    hierarchy = Hierarchy(ep_size=2, group_sizes=(2,), source="test")
+
+    with pytest.raises(ValueError, match="divisible by expert-parallel size"):
+        expert_swap_module._estimate_duplicate_free_cost(
+            torch.tensor([[0, 1]], dtype=torch.long),
+            num_experts=5,
+            hidden_size=4,
+            bytes_per_element=2,
+            hierarchy=hierarchy,
+            perf_model=HierMoEPerfModel.default(),
+            gamma=10.0,
+        )
+
+
 class _FakeExperts(torch.nn.Module):
     def __init__(self, num_experts, local_start, local_experts, hidden_size):
         super().__init__()
@@ -791,6 +1318,103 @@ class _FakeExperts(torch.nn.Module):
             expert_id = local_start + local_idx
             self.gate_up_proj[local_idx].fill_(float(expert_id + 1))
             self.down_proj[local_idx].fill_(float(expert_id + 101))
+
+
+class _FakeSparseMoeBlock(torch.nn.Module):
+    def __init__(self, *, num_experts: int, local_start: int, local_experts: int, hidden_size: int):
+        super().__init__()
+        self.gate = torch.nn.Linear(hidden_size, num_experts, bias=False)
+        self.experts = _FakeExperts(
+            num_experts=num_experts,
+            local_start=local_start,
+            local_experts=local_experts,
+            hidden_size=hidden_size,
+        )
+
+
+class _FakeMoeModel(torch.nn.Module):
+    def __init__(self, block: torch.nn.Module):
+        super().__init__()
+        self.layers = torch.nn.ModuleList([block])
+
+
+def test_register_model_maps_router_gate_to_expert_layer_key():
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    block = _FakeSparseMoeBlock(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+
+    manager.register_model(_FakeMoeModel(block))
+
+    assert manager.get_layer_key(block.experts) == "layers.0.experts"
+    assert manager.get_layer_key(block.gate) == "layers.0.experts"
+
+
+def test_relibra_replay_adapter_stages_delegate_indices_for_hiermoe():
+    prior = hiermoe_state_module.get_hiermoe_state()
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    block = _FakeSparseMoeBlock(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_model(_FakeMoeModel(block))
+
+    native = torch.tensor([[0, 1], [1, 0]], dtype=torch.long)
+    planned = torch.tensor([[3, 3], [0, 3]], dtype=torch.long)
+
+    class _Delegate:
+        def on_router_forward(self, module, routing_scores, top_indices):
+            assert module is block.gate
+            assert top_indices is native
+            return planned
+
+    try:
+        hiermoe_state_module._STATE = HierMoEState(
+            enable=True,
+            token_dedup=True,
+            expert_swap=True,
+            expert_swap_interval=1,
+            expert_swap_max_pairs_per_layer=1,
+            redundant_slot_increment_per_device=1,
+            max_slot_op_search_rounds=1,
+            expert_swap_mode="layer",
+            debug_validate=False,
+            current_step=0,
+            log_interval=1,
+            hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+            perf_model=HierMoEPerfModel.default(),
+            active=True,
+            expert_swap_manager=manager,
+        )
+        adapter = HierMoERelibraReplayAdapter(delegate=_Delegate(), bytes_per_element=2, step_getter=lambda: 7)
+
+        out = adapter.on_router_forward(block.gate, torch.ones((2, 4), dtype=torch.float32), native)
+    finally:
+        hiermoe_state_module._STATE = prior
+
+    assert out is planned
+    layer = manager.layers["layers.0.experts"]
+    torch.testing.assert_close(layer.relibra_planned_selected_experts, planned)
+    assert layer.relibra_planned_hidden_size == 2
+    assert layer.relibra_planned_bytes_per_element == 2
+    assert layer.relibra_planned_step == 7
 
 
 def test_redundant_slot_expansion_preserves_existing_experts_and_zeros_tail():
@@ -840,6 +1464,115 @@ def test_redundant_slot_identity_layout_uses_compact_dispatch_until_copy_exists(
     assert manager.num_physical_slots("layers.0.mlp.experts", 4) == 6
     mapped_with_copy = manager.map_logical_to_physical("layers.0.mlp.experts", selected)
     torch.testing.assert_close(mapped_with_copy, torch.tensor([[0, 3], [1, 2]], dtype=torch.long))
+
+
+def test_slot_commit_metrics_count_covers_retargets_swaps_and_replicas():
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+
+    committed = manager._commit_layer_slot_ops(
+        "layers.0.mlp.experts",
+        [expert_swap_module._SlotOpCandidate("cover", 4, 2)],
+    )
+
+    assert len(committed) == 1
+    metrics = manager.consume_slot_op_metrics()
+    assert metrics["slot_op_committed_layers"] == 1
+    assert metrics["slot_op_committed_ops"] == 1
+    assert metrics["slot_op_committed_covers"] == 1
+    assert metrics["slot_op_committed_swaps"] == 0
+    assert metrics["slot_op_committed_retargets"] == 0
+    assert manager.placement_metrics()["slot_op_active_redundant_copy_groups"] == 1
+    assert manager.placement_metrics()["slot_op_active_redundant_copy_slots"] == 1
+
+    manager._commit_layer_slot_ops(
+        "layers.0.mlp.experts",
+        [expert_swap_module._SlotOpCandidate("cover", 0, 2)],
+    )
+    metrics = manager.consume_slot_op_metrics()
+    assert metrics["slot_op_committed_covers"] == 1
+    assert metrics["slot_op_committed_retargets"] == 1
+
+    manager._commit_layer_slot_ops(
+        "layers.0.mlp.experts",
+        [expert_swap_module._SlotOpCandidate("swap", 0, 1)],
+    )
+    metrics = manager.consume_slot_op_metrics()
+    assert metrics["slot_op_committed_swaps"] == 1
+    assert metrics["slot_op_committed_covers"] == 0
+
+    placement = manager.placement_metrics()
+    assert placement["slot_op_slot_layout_layers"] == 1
+    assert placement["slot_op_non_identity_layers"] == 1
+    assert placement["slot_op_active_physical_slots"] == 5
+    assert placement["slot_op_empty_physical_slots"] == 1
+
+
+def test_maybe_log_hiermoe_metrics_includes_current_replica_layout(tmp_path, monkeypatch):
+    flush_hiermoe_metrics()
+    prior = hiermoe_state_module.get_hiermoe_state()
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    manager._commit_layer_slot_ops("layers.0.mlp.experts", [expert_swap_module._SlotOpCandidate("cover", 4, 2)])
+    manager.consume_slot_op_metrics()
+    monkeypatch.setenv("VEOMNI_HIERMOE_METRICS_DIR", str(tmp_path))
+    monkeypatch.setattr(hiermoe_state_module.dist, "is_initialized", lambda: False)
+    try:
+        hiermoe_state_module._STATE = HierMoEState(
+            enable=True,
+            token_dedup=True,
+            expert_swap=True,
+            expert_swap_interval=1,
+            expert_swap_max_pairs_per_layer=1,
+            redundant_slot_increment_per_device=1,
+            max_slot_op_search_rounds=1,
+            expert_swap_mode="layer",
+            debug_validate=False,
+            current_step=0,
+            log_interval=1,
+            hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+            perf_model=HierMoEPerfModel.default(),
+            active=True,
+            expert_swap_manager=manager,
+        )
+        record_hiermoe_metrics({"enable": True, "dispatch_wall_ms": 1.0})
+
+        hiermoe_state_module.maybe_log_hiermoe_metrics(1)
+
+        payload_path = tmp_path / "hiermoe_metrics_rank0.jsonl"
+        payload = json.loads(payload_path.read_text(encoding="utf-8").strip())
+        assert payload["hiermoe/metric_row_mode"] == "delta"
+        assert payload["hiermoe/slot_op_slot_layout_layers"] == 1
+        assert payload["hiermoe/slot_op_active_redundant_copy_groups"] == 1
+        assert payload["hiermoe/slot_op_active_redundant_copy_slots"] == 1
+        assert payload["hiermoe/slot_op_non_identity_layers"] == 1
+    finally:
+        hiermoe_state_module._STATE = prior
+        flush_hiermoe_metrics()
 
 
 def test_redundant_slot_mapping_prefers_duplicate_copy_that_reuses_token_groups():
@@ -897,6 +1630,452 @@ def test_redundant_slot_mapping_resolves_copies_in_topk_order():
     mapped = manager.map_logical_to_physical("layers.0.mlp.experts", torch.tensor([[3, 0]], dtype=torch.long))
 
     torch.testing.assert_close(mapped, torch.tensor([[2, 0]], dtype=torch.long))
+
+
+def test_redundant_slot_mapping_splits_equal_dedup_signatures(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_USE_DEDUP_AWARE_TOKEN_SPLITTING", True)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=4,
+        ep_rank=2,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=4, group_sizes=(2, 4), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=8, local_start=4, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    assert layer.slot_to_logical is not None
+
+    layer.slot_to_logical[2] = 3
+    manager._refresh_layer_mapping_from_slots(layer)
+    selected = torch.tensor([[0, 2, 3], [0, 2, 3], [0, 2, 3], [0, 2, 3]], dtype=torch.long)
+
+    mapped = manager.map_logical_to_physical("layers.0.mlp.experts", selected)
+
+    torch.testing.assert_close(mapped[:, :2], torch.tensor([[0, 3], [0, 3], [0, 3], [0, 3]]))
+    torch.testing.assert_close(mapped[:, 2], torch.tensor([2, 4, 2, 4]))
+
+
+def test_redundant_slot_mapping_splits_sparse_matching_tokens(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_USE_DEDUP_AWARE_TOKEN_SPLITTING", True)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=4,
+        ep_rank=2,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=4, group_sizes=(2, 4), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=8, local_start=4, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    assert layer.slot_to_logical is not None
+
+    layer.slot_to_logical[2] = 3
+    manager._refresh_layer_mapping_from_slots(layer)
+    selected = torch.tensor(
+        [[0, 2, 3], [0, 2, 1], [0, 2, 3], [0, 2, 1], [0, 2, 3], [0, 2, 1]],
+        dtype=torch.long,
+    )
+
+    mapped = manager.map_logical_to_physical("layers.0.mlp.experts", selected)
+
+    torch.testing.assert_close(mapped[:, :2], torch.tensor([[0, 3], [0, 3], [0, 3], [0, 3], [0, 3], [0, 3]]))
+    torch.testing.assert_close(mapped[::2, 2], torch.tensor([2, 4, 2]))
+
+
+def test_redundant_slot_mapping_relibra_load_penalty_preserves_better_communication_copy(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_USE_DEDUP_AWARE_TOKEN_SPLITTING", True)
+    monkeypatch.setattr(expert_swap_module, "_TOKEN_SPLIT_LOAD_RELAX_COMM", False)
+    monkeypatch.setattr(expert_swap_module, "_TOKEN_SPLIT_LOAD_SCALE", 1.0)
+    monkeypatch.setattr(expert_swap_module, "_TOKEN_SPLIT_LOAD_MAX_BIAS", 1.0)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+        relibra_compute_cost_per_token=1.0,
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    assert layer.slot_to_logical is not None
+
+    layer.slot_to_logical[5] = 0
+    manager._refresh_layer_mapping_from_slots(layer)
+    selected = torch.zeros((6, 1), dtype=torch.long)
+
+    mapped = manager.map_logical_to_physical("layers.0.mlp.experts", selected)
+
+    torch.testing.assert_close(mapped.flatten(), torch.tensor([0, 0, 0, 0, 0, 0]))
+    resolved_logical = layer.slot_to_logical.index_select(0, mapped.flatten()).view_as(mapped)
+    torch.testing.assert_close(resolved_logical, selected)
+
+
+def test_redundant_slot_mapping_relibra_relaxed_load_splits_overloaded_local_copy(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_USE_DEDUP_AWARE_TOKEN_SPLITTING", True)
+    monkeypatch.setattr(expert_swap_module, "_TOKEN_SPLIT_LOAD_RELAX_COMM", True)
+    monkeypatch.setattr(expert_swap_module, "_TOKEN_SPLIT_LOAD_SCALE", 1.0)
+    monkeypatch.setattr(expert_swap_module, "_TOKEN_SPLIT_LOAD_MAX_BIAS", 1.0)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+        relibra_compute_cost_per_token=1.0,
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    assert layer.slot_to_logical is not None
+
+    layer.slot_to_logical[5] = 0
+    manager._refresh_layer_mapping_from_slots(layer)
+    selected = torch.zeros((4, 1), dtype=torch.long)
+
+    mapped = manager.map_logical_to_physical("layers.0.mlp.experts", selected)
+
+    torch.testing.assert_close(mapped.flatten(), torch.tensor([0, 5, 0, 5]))
+    resolved_logical = layer.slot_to_logical.index_select(0, mapped.flatten()).view_as(mapped)
+    torch.testing.assert_close(resolved_logical, selected)
+
+
+def test_redundant_slot_mapping_relibra_load_penalty_breaks_equivalent_copy_ties(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_USE_DEDUP_AWARE_TOKEN_SPLITTING", True)
+    monkeypatch.setattr(expert_swap_module, "_TOKEN_SPLIT_LOAD_RELAX_COMM", False)
+    monkeypatch.setattr(expert_swap_module, "_TOKEN_SPLIT_LOAD_SCALE", 1.0)
+    monkeypatch.setattr(expert_swap_module, "_TOKEN_SPLIT_LOAD_MAX_BIAS", 1.0)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=4,
+        ep_rank=2,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=4, group_sizes=(2, 4), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+        relibra_compute_cost_per_token=1.0,
+    )
+    module = _FakeExperts(num_experts=8, local_start=4, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    assert layer.slot_to_logical is not None
+
+    layer.slot_to_logical[2] = 3
+    manager._refresh_layer_mapping_from_slots(layer)
+    selected = torch.tensor([[0, 2, 3], [0, 2, 3], [0, 2, 3], [0, 2, 3]], dtype=torch.long)
+
+    mapped = manager.map_logical_to_physical("layers.0.mlp.experts", selected)
+
+    torch.testing.assert_close(mapped[:, :2], torch.tensor([[0, 3], [0, 3], [0, 3], [0, 3]]))
+    torch.testing.assert_close(mapped[:, 2], torch.tensor([2, 2, 2, 2]))
+    resolved_logical = layer.slot_to_logical.index_select(0, mapped.flatten()).view_as(mapped)
+    torch.testing.assert_close(resolved_logical, selected)
+
+
+def test_slot_layout_cost_restores_miss_cooldown_after_temporary_mapping():
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    assert layer.slot_to_logical is not None
+    original_mapping = layer.logical_to_physical.clone()
+    layer.latest_selected_experts = torch.tensor([[0, 3], [3, 0]], dtype=torch.long)
+    layer.latest_hidden_size = 2
+    layer.latest_bytes_per_element = 4
+    layer.slot_op_miss_cooldown_remaining = 5
+
+    manager._slot_layout_cost(
+        layer,
+        torch.tensor([0, 1, 3, 2, 3, -1], dtype=torch.long),
+        reduce=False,
+    )
+
+    assert layer.slot_op_miss_cooldown_remaining == 5
+    torch.testing.assert_close(layer.logical_to_physical, original_mapping)
+
+
+def test_slot_layout_cost_estimate_keeps_zero_compute_scalar_reduce(monkeypatch):
+    fake_group = object()
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=fake_group,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    assert layer.slot_to_logical is not None
+    layer.latest_selected_experts = torch.tensor([[0, 0], [0, 1]], dtype=torch.long)
+    layer.latest_hidden_size = 2
+    layer.latest_bytes_per_element = 4
+
+    def _fake_all_reduce(tensor, op=None, group=None):
+        assert group is fake_group
+        assert tensor.ndim == 0
+
+    monkeypatch.setattr(expert_swap_module.dist, "all_reduce", _fake_all_reduce)
+
+    estimate = manager._slot_layout_cost_estimate(layer, layer.slot_to_logical, reduce=True)
+
+    torch.testing.assert_close(estimate.compute, torch.zeros_like(estimate.compute))
+    torch.testing.assert_close(estimate.total, estimate.communication)
+
+
+def test_slot_layout_cost_estimate_includes_relibra_compute_term():
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+        relibra_compute_cost_per_token=2.0,
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    assert layer.slot_to_logical is not None
+    layer.latest_selected_experts = torch.tensor([[0, 2], [0, 2], [0, 3]], dtype=torch.long)
+    layer.latest_hidden_size = 2
+    layer.latest_bytes_per_element = 4
+
+    estimate = manager._slot_layout_cost_estimate(layer, layer.slot_to_logical, reduce=False)
+    cost = manager._slot_layout_cost(layer, layer.slot_to_logical, reduce=False)
+
+    torch.testing.assert_close(estimate.compute, torch.tensor([6.0]))
+    torch.testing.assert_close(estimate.reconfiguration, torch.zeros_like(estimate.compute))
+    torch.testing.assert_close(estimate.total, estimate.communication + estimate.compute + estimate.reconfiguration)
+    torch.testing.assert_close(cost, estimate.total[0])
+
+
+def test_slot_layout_cost_estimate_reduces_rank_counts_before_compute(monkeypatch):
+    fake_group = object()
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=fake_group,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+        relibra_compute_cost_per_token=2.0,
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    assert layer.slot_to_logical is not None
+    layer.latest_selected_experts = torch.tensor([[0, 0], [0, 1]], dtype=torch.long)
+    layer.latest_hidden_size = 2
+    layer.latest_bytes_per_element = 4
+
+    def _fake_all_reduce(tensor, op=None, group=None):
+        assert group is fake_group
+        if tuple(tensor.shape) == (1, 2):
+            tensor.add_(torch.tensor([[0.0, 5.0]], dtype=tensor.dtype, device=tensor.device))
+            return
+        if tuple(tensor.shape) == (2,):
+            return
+        raise AssertionError(f"unexpected all_reduce tensor shape {tuple(tensor.shape)}")
+
+    monkeypatch.setattr(expert_swap_module.dist, "all_reduce", _fake_all_reduce)
+
+    estimate = manager._slot_layout_cost_estimate(layer, layer.slot_to_logical, reduce=True)
+
+    torch.testing.assert_close(estimate.compute, torch.tensor([10.0]))
+    torch.testing.assert_close(estimate.total, estimate.communication + estimate.compute + estimate.reconfiguration)
+
+
+def test_slot_layout_costs_reduce_rank_counts_per_candidate_before_compute(monkeypatch):
+    fake_group = object()
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=fake_group,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+        relibra_compute_cost_per_token=2.0,
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    assert layer.slot_to_logical is not None
+    layer.latest_selected_experts = torch.tensor([[0, 0], [0, 1]], dtype=torch.long)
+    layer.latest_hidden_size = 2
+    layer.latest_bytes_per_element = 4
+
+    def _fake_all_reduce(tensor, op=None, group=None):
+        assert group is fake_group
+        if tuple(tensor.shape) == (3, 2):
+            tensor.copy_(torch.tensor([[1.0, 5.0], [2.0, 1.0], [3.0, 0.0]], device=tensor.device))
+            return
+        if tuple(tensor.shape) == (2, 3):
+            tensor.zero_()
+            return
+        raise AssertionError(f"unexpected all_reduce tensor shape {tuple(tensor.shape)}")
+
+    monkeypatch.setattr(expert_swap_module.dist, "all_reduce", _fake_all_reduce)
+
+    costs = manager._slot_layout_costs(
+        layer,
+        [layer.slot_to_logical, layer.slot_to_logical, layer.slot_to_logical],
+        reduce=True,
+    )
+
+    torch.testing.assert_close(costs, torch.tensor([10.0, 4.0, 6.0]))
+
+
+def test_checkpoint_slot_layout_restores_canonical_physical_slots():
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+
+    manager.load_state_dict(
+        {
+            "version": 1,
+            "ep_size": 2,
+            "layers": {
+                "layers.0.mlp.experts": {
+                    "num_experts": 4,
+                    "logical_to_physical": [4, 1, 3, 0],
+                    "slot_to_logical": [3, 1, -1, 2, 0, -1],
+                }
+            },
+        }
+    )
+
+    assert layer.canonical_physical_slots is not None
+    torch.testing.assert_close(layer.canonical_physical_slots, torch.tensor([4, 1, 3, 0], dtype=torch.long))
+    torch.testing.assert_close(layer.logical_to_physical, torch.tensor([4, 1, 3, 0], dtype=torch.long))
+
+
+def test_checkpoint_slot_layout_rejects_mismatched_logical_to_physical():
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+
+    with pytest.raises(ValueError, match="does not match its slot layout"):
+        manager.load_state_dict(
+            {
+                "version": 1,
+                "ep_size": 2,
+                "layers": {
+                    "layers.0.mlp.experts": {
+                        "num_experts": 4,
+                        "logical_to_physical": [0, 1, 3, 4],
+                        "slot_to_logical": [3, 1, -1, 2, 0, -1],
+                    }
+                },
+            }
+        )
+
+
+def test_checkpoint_slot_layout_rejects_wrong_sized_logical_to_physical():
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+
+    with pytest.raises(ValueError, match="has 3 entries"):
+        manager.load_state_dict(
+            {
+                "version": 1,
+                "ep_size": 2,
+                "layers": {
+                    "layers.0.mlp.experts": {
+                        "num_experts": 4,
+                        "logical_to_physical": [4, 1, 3],
+                        "slot_to_logical": [3, 1, -1, 2, 0, -1],
+                    }
+                },
+            }
+        )
 
 
 def test_redundant_copy_groups_cache_invalidates_with_layout():
@@ -1008,6 +2187,679 @@ def test_fast_slot_cover_candidate_from_local_counts_skips_weak_local_demand(mon
     assert op is None
 
 
+def test_fast_slot_cover_candidate_retarget_penalizes_victim_demand_on_other_ranks(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_USE_REDUNDANT_SLOT_RETARGET", True)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_ROUTE_SCORE", 0.0)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_ROUTE_SCORE_FACTOR", 0.0)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_RETARGET_REPLACE_SCORE_FACTOR", 1.25)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=4,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=4, group_sizes=(2, 4), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=8, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    assert layer.slot_to_logical is not None
+    layer.slot_to_logical = torch.tensor([0, 1, 5, 2, 3, -1, 4, 5, -1, 6, 7, -1], dtype=torch.long)
+    manager._refresh_layer_mapping_from_slots(layer)
+    route_counts_by_rank = torch.tensor(
+        [
+            [0.0, 0.0, 8.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 16.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=torch.float32,
+    )
+
+    op = manager._select_fast_slot_cover_candidate(
+        layer,
+        layer.slot_to_logical,
+        route_counts_by_rank,
+        allow_new_copy=False,
+        allow_retarget=True,
+    )
+
+    assert op is None
+
+
+def test_fast_slot_selector_relibra_score_uses_duplicate_free_rank_gain(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_USE_FAST_SLOT_OP_SELECTOR", True)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_ROUTE_SCORE_FACTOR", 4.0)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+        relibra_compute_cost_per_token=1.0,
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    layer.latest_selected_experts = torch.tensor([[3, 3], [0, 3]], dtype=torch.long)
+
+    assert manager._select_fast_slot_ops(layer) == []
+
+
+def test_fast_slot_selector_relibra_score_keeps_true_duplicate_free_gain(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_USE_FAST_SLOT_OP_SELECTOR", True)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_ROUTE_SCORE_FACTOR", 4.0)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+        relibra_compute_cost_per_token=1.0,
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    layer.latest_selected_experts = torch.tensor([[0, 3], [1, 3], [0, 3], [1, 3]], dtype=torch.long)
+    monkeypatch.setattr(manager, "_slot_op_has_positive_global_gain", lambda *_args, **_kwargs: True)
+
+    assert manager._select_fast_slot_ops(layer) == [expert_swap_module._SlotOpCandidate("cover", 4, 2)]
+
+
+def test_fast_slot_selector_relibra_gate_can_use_duplicate_free_scale(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_USE_FAST_SLOT_OP_SELECTOR", True)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_ROUTE_SCORE_FACTOR", 16.0)
+    monkeypatch.setattr(expert_swap_module, "_RELIBRA_SLOT_OP_MIN_ROUTE_SCORE_FACTOR", 4.0)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+        relibra_compute_cost_per_token=1.0,
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    layer.latest_selected_experts = torch.tensor([[0, 3], [1, 3], [0, 3], [1, 3]], dtype=torch.long)
+    monkeypatch.setattr(manager, "_slot_op_has_positive_global_gain", lambda *_args, **_kwargs: True)
+
+    assert manager._select_fast_slot_ops(layer) == [expert_swap_module._SlotOpCandidate("cover", 4, 2)]
+
+
+def test_relibra_slot_cover_candidate_targets_bottleneck_expert_and_least_loaded_rank(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_ROUTE_SCORE", 0.0)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_ROUTE_SCORE_FACTOR", 16.0)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=3,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=3, group_sizes=(3,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+        relibra_compute_cost_per_token=10.0,
+    )
+    module = _FakeExperts(num_experts=6, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    assert layer.slot_to_logical is not None
+
+    route_counts_by_rank = torch.tensor(
+        [
+            [60.0, 0.0, 40.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 40.0, 20.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=torch.float32,
+    )
+
+    op = manager._select_relibra_slot_cover_candidate_from_route_counts(
+        layer,
+        layer.slot_to_logical,
+        route_counts_by_rank,
+    )
+
+    assert op == expert_swap_module._SlotOpCandidate("cover", 3, 8)
+
+
+def test_fast_slot_selector_verifies_relibra_candidate(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_USE_FAST_SLOT_OP_SELECTOR", True)
+    monkeypatch.setattr(expert_swap_module, "_VERIFY_FAST_SLOT_OP_SELECTOR", False)
+    monkeypatch.setattr(expert_swap_module, "_USE_RELIBRA_GLOBAL_SLOT_SELECTOR", True)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+        relibra_compute_cost_per_token=1.0,
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    layer.latest_selected_experts = torch.tensor([[3, 3], [0, 3]], dtype=torch.long)
+    candidate = expert_swap_module._SlotOpCandidate("cover", 4, 2)
+    calls = []
+
+    monkeypatch.setattr(manager, "_gather_route_counts_by_rank", lambda _layer: torch.ones((2, 4)))
+    monkeypatch.setattr(
+        manager,
+        "_select_relibra_slot_cover_candidate_from_route_counts",
+        lambda *_args, **_kwargs: candidate,
+    )
+
+    def _reject_relibra_candidate(*args, **kwargs):
+        calls.append((args, kwargs))
+        return False
+
+    monkeypatch.setattr(manager, "_slot_op_has_positive_global_gain", _reject_relibra_candidate)
+
+    assert manager._select_fast_slot_ops(layer) == []
+    assert len(calls) == 1
+
+
+def test_fast_slot_selector_verifies_relibra_duplicate_free_cover(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_USE_FAST_SLOT_OP_SELECTOR", True)
+    monkeypatch.setattr(expert_swap_module, "_VERIFY_FAST_SLOT_OP_SELECTOR", False)
+    monkeypatch.setattr(expert_swap_module, "_USE_RELIBRA_GLOBAL_SLOT_SELECTOR", False)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_ROUTE_SCORE_FACTOR", 16.0)
+    monkeypatch.setattr(expert_swap_module, "_RELIBRA_SLOT_OP_MIN_ROUTE_SCORE_FACTOR", 4.0)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+        relibra_compute_cost_per_token=1.0,
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    layer.latest_selected_experts = torch.tensor([[0, 3], [1, 3], [0, 3], [1, 3]], dtype=torch.long)
+    calls = []
+
+    def _reject_cover(*args, **kwargs):
+        calls.append((args, kwargs))
+        return False
+
+    monkeypatch.setattr(manager, "_slot_op_has_positive_global_gain", _reject_cover)
+
+    assert manager._select_fast_slot_ops(layer) == []
+    assert len(calls) == 1
+
+
+def test_slot_op_global_gain_gate_requires_absolute_or_relative_threshold(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_GLOBAL_GAIN", 5.0)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_GLOBAL_GAIN_RATIO", 0.1)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+        relibra_compute_cost_per_token=1.0,
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    assert layer.slot_to_logical is not None
+    op = expert_swap_module._SlotOpCandidate("cover", 4, 2)
+
+    monkeypatch.setattr(
+        manager,
+        "_slot_op_global_gain",
+        lambda *_args, **_kwargs: (torch.tensor(6.0), torch.tensor(100.0)),
+    )
+    assert not manager._slot_op_has_positive_global_gain(layer, layer.slot_to_logical, op)
+
+    reject_metrics = manager.consume_slot_op_metrics()
+    assert reject_metrics["slot_op_global_gain_checks"] == 1
+    assert reject_metrics["slot_op_global_gain_rejects"] == 1
+    assert reject_metrics["slot_op_global_gain_reject_sum"] == 6.0
+    assert reject_metrics["slot_op_min_global_gain"] == 5.0
+    assert reject_metrics["slot_op_min_global_gain_ratio"] == 0.1
+
+    monkeypatch.setattr(
+        manager,
+        "_slot_op_global_gain",
+        lambda *_args, **_kwargs: (torch.tensor(11.0), torch.tensor(100.0)),
+    )
+    assert manager._slot_op_has_positive_global_gain(layer, layer.slot_to_logical, op)
+
+    accept_metrics = manager.consume_slot_op_metrics()
+    assert accept_metrics["slot_op_global_gain_checks"] == 1
+    assert accept_metrics["slot_op_global_gain_accepts"] == 1
+    assert accept_metrics["slot_op_global_gain_accept_sum"] == 11.0
+
+    monkeypatch.setattr(
+        manager,
+        "_slot_op_global_gain",
+        lambda *_args, **_kwargs: (torch.tensor(-2.0), torch.tensor(100.0)),
+    )
+    assert not manager._slot_op_has_positive_global_gain(layer, layer.slot_to_logical, op)
+
+    negative_metrics = manager.consume_slot_op_metrics()
+    assert negative_metrics["slot_op_global_gain_checks"] == 1
+    assert negative_metrics["slot_op_global_gain_rejects"] == 1
+    assert negative_metrics["slot_op_global_gain_reject_sum"] == -2.0
+    assert negative_metrics["slot_op_global_gain_max"] == -2.0
+
+
+def test_slot_op_probe_records_best_total_and_communication_gain(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_PROBE_BEST_GAIN", True)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_PROBE_MAX_CANDIDATES", 1)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+        relibra_compute_cost_per_token=1.0,
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    assert layer.slot_to_logical is not None
+    layer.latest_selected_experts = torch.tensor([[0, 3], [1, 3]], dtype=torch.long)
+    candidates = [
+        expert_swap_module._SlotOpCandidate("cover", 4, 2),
+        expert_swap_module._SlotOpCandidate("cover", 5, 2),
+    ]
+
+    monkeypatch.setattr(manager, "_enumerate_slot_ops", lambda *_args, **_kwargs: list(candidates))
+    monkeypatch.setattr(manager, "_prioritize_slot_ops", lambda _layer, _layout, ops: ops)
+
+    def _fake_layout_costs(_layer, layouts, *, reduce=True):
+        del reduce
+        layout_count = len(list(layouts))
+        if manager.relibra_compute_cost_per_token == 0.0:
+            return torch.tensor([50.0, 45.0, 55.0], dtype=torch.float32)[:layout_count]
+        return torch.tensor([100.0, 80.0, 110.0], dtype=torch.float32)[:layout_count]
+
+    monkeypatch.setattr(manager, "_slot_layout_costs", _fake_layout_costs)
+
+    manager._probe_best_slot_cover_gain(layer)
+
+    metrics = manager.consume_slot_op_metrics()
+    assert metrics["slot_op_probe_layers"] == 1
+    assert metrics["slot_op_probe_candidate_count"] == 1
+    assert metrics["slot_op_probe_total_candidate_count"] == 2
+    assert metrics["slot_op_probe_round_count"] == 1
+    assert metrics["slot_op_probe_selected_ops"] == 1
+    assert metrics["slot_op_probe_max_rounds"] == 1
+    assert metrics["slot_op_probe_max_copy_groups"] == -2
+    assert metrics["slot_op_probe_cost_scope"] == "local"
+    assert metrics["slot_op_probe_positive_layers"] == 1
+    assert metrics["slot_op_probe_best_gain_sum"] == 20.0
+    assert metrics["slot_op_probe_best_gain_max"] == 20.0
+    assert metrics["slot_op_probe_best_comm_gain_sum"] == 5.0
+    assert metrics["slot_op_probe_best_comm_gain_max"] == 5.0
+    assert metrics["slot_op_probe_current_comm_cost_sum"] == 50.0
+    assert manager.relibra_compute_cost_per_token == 1.0
+
+
+def test_slot_op_probe_can_simulate_larger_copy_group_budget(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_PROBE_BEST_GAIN", True)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_PROBE_MAX_CANDIDATES", 2)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_PROBE_MAX_ROUNDS", 2)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_PROBE_MAX_COPY_GROUPS", 2)
+    monkeypatch.setattr(expert_swap_module, "_MAX_REDUNDANT_COPY_GROUPS_PER_LAYER", 1)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+        relibra_compute_cost_per_token=1.0,
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    assert layer.slot_to_logical is not None
+    layer.latest_selected_experts = torch.tensor([[0, 3], [1, 2]], dtype=torch.long)
+
+    def _enumerate(_layer, layout):
+        if int(layout[2].item()) < 0:
+            return [expert_swap_module._SlotOpCandidate("cover", 4, 2)]
+        if int(layout[5].item()) < 0:
+            return [expert_swap_module._SlotOpCandidate("cover", 3, 5)]
+        return []
+
+    monkeypatch.setattr(manager, "_enumerate_slot_ops", _enumerate)
+    monkeypatch.setattr(manager, "_prioritize_slot_ops", lambda _layer, _layout, ops: ops)
+
+    def _fake_layout_costs(_layer, layouts, *, reduce=True):
+        del reduce
+        costs = []
+        for candidate_layout in layouts:
+            group_count = manager._redundant_copy_group_count_for_layout(layer, candidate_layout)
+            costs.append(100.0 - 20.0 * group_count)
+        return torch.tensor(costs, dtype=torch.float32)
+
+    monkeypatch.setattr(manager, "_slot_layout_costs", _fake_layout_costs)
+
+    manager._probe_best_slot_cover_gain(layer)
+
+    assert len(layer.redundant_copy_groups()) == 0
+    metrics = manager.consume_slot_op_metrics()
+    assert metrics["slot_op_probe_layers"] == 1
+    assert metrics["slot_op_probe_candidate_count"] == 2
+    assert metrics["slot_op_probe_total_candidate_count"] == 2
+    assert metrics["slot_op_probe_round_count"] == 2
+    assert metrics["slot_op_probe_selected_ops"] == 2
+    assert metrics["slot_op_probe_max_rounds"] == 2
+    assert metrics["slot_op_probe_max_copy_groups"] == 2
+    assert metrics["slot_op_probe_best_gain_sum"] == 40.0
+    assert metrics["slot_op_probe_best_comm_gain_sum"] == 40.0
+    assert metrics["slot_op_probe_current_comm_cost_sum"] == 100.0
+
+
+def test_slot_op_probe_budget_limits_recorded_layers_per_step(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_PROBE_BEST_GAIN", True)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_PROBE_MAX_CANDIDATES", 1)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_PROBE_MAX_LAYERS_PER_STEP", 1)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+        relibra_compute_cost_per_token=1.0,
+    )
+    for idx in range(2):
+        module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+        manager.register_layer(f"layers.{idx}.mlp.experts", module)
+        layer = manager.layers[f"layers.{idx}.mlp.experts"]
+        layer.latest_selected_experts = torch.tensor([[0, 3], [1, 3]], dtype=torch.long)
+
+    monkeypatch.setattr(
+        manager,
+        "_enumerate_slot_ops",
+        lambda *_args, **_kwargs: [expert_swap_module._SlotOpCandidate("cover", 4, 2)],
+    )
+    monkeypatch.setattr(manager, "_prioritize_slot_ops", lambda _layer, _layout, ops: ops)
+    monkeypatch.setattr(
+        manager,
+        "_slot_layout_costs",
+        lambda _layer, layouts, *, reduce=True: torch.tensor([100.0, 80.0], dtype=torch.float32)[: len(list(layouts))],
+    )
+
+    manager._probe_best_slot_cover_gain(manager.layers["layers.0.mlp.experts"], step=7)
+    manager._probe_best_slot_cover_gain(manager.layers["layers.1.mlp.experts"], step=7)
+    manager._probe_best_slot_cover_gain(manager.layers["layers.1.mlp.experts"], step=8)
+
+    metrics = manager.consume_slot_op_metrics()
+    assert metrics["slot_op_probe_layers"] == 2
+    assert metrics["slot_op_probe_max_layers_per_step"] == 1
+
+
+def test_duplicate_free_slot_selector_uses_best_replayed_cost(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_USE_DUPFREE_SLOT_OP_SELECTOR", True)
+    monkeypatch.setattr(expert_swap_module, "_DUPFREE_SLOT_OP_MAX_CANDIDATES", 2)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_GLOBAL_GAIN", 0.0)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_GLOBAL_GAIN_RATIO", 0.0)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+        relibra_compute_cost_per_token=1.0,
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    assert layer.slot_to_logical is not None
+    layer.latest_selected_experts = torch.tensor([[0, 3], [1, 3]], dtype=torch.long)
+    first = expert_swap_module._SlotOpCandidate("cover", 4, 2)
+    second = expert_swap_module._SlotOpCandidate("cover", 3, 5)
+
+    monkeypatch.setattr(manager, "_enumerate_slot_ops", lambda *_args, **_kwargs: [first, second])
+    monkeypatch.setattr(manager, "_prioritize_slot_ops", lambda _layer, _layout, ops: ops)
+
+    def _fake_layout_costs(_layer, layouts, *, reduce=True):
+        assert reduce is True
+        return torch.tensor([100.0, 95.0, 80.0], dtype=torch.float32)[: len(list(layouts))]
+
+    monkeypatch.setattr(manager, "_slot_layout_costs", _fake_layout_costs)
+
+    def _unexpected_fast_selector(_layer):
+        raise AssertionError("duplicate-free selector should run before fast selector")
+
+    monkeypatch.setattr(manager, "_select_fast_slot_ops", _unexpected_fast_selector)
+
+    assert manager._select_layer_slot_ops(layer) == [second]
+    metrics = manager.consume_slot_op_metrics()
+    assert metrics["slot_op_global_gain_checks"] == 1
+    assert metrics["slot_op_global_gain_accepts"] == 1
+    assert metrics["slot_op_global_gain_accept_sum"] == 20.0
+    assert metrics["slot_op_dupfree_layers"] == 1
+    assert metrics["slot_op_dupfree_round_count"] == 1
+    assert metrics["slot_op_dupfree_layers_with_accept"] == 1
+    assert metrics["slot_op_dupfree_candidate_count"] == 2
+    assert metrics["slot_op_dupfree_total_candidate_count"] == 2
+    assert metrics["slot_op_dupfree_max_candidates"] == 2
+    assert metrics["slot_op_dupfree_accepts"] == 1
+    assert metrics["slot_op_dupfree_rejects"] == 0
+    assert metrics["slot_op_dupfree_best_gain_sum"] == 20.0
+    assert metrics["slot_op_dupfree_best_gain_max"] == 20.0
+    assert metrics["slot_op_dupfree_current_cost_sum"] == 100.0
+
+
+def test_duplicate_free_slot_selector_counts_layer_once_across_rounds(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_USE_DUPFREE_SLOT_OP_SELECTOR", True)
+    monkeypatch.setattr(expert_swap_module, "_DUPFREE_SLOT_OP_MAX_CANDIDATES", 1)
+    monkeypatch.setattr(expert_swap_module, "_MAX_REDUNDANT_COPY_GROUPS_PER_LAYER", 2)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_GLOBAL_GAIN", 0.0)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_GLOBAL_GAIN_RATIO", 0.0)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=2,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+        relibra_compute_cost_per_token=1.0,
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    assert layer.slot_to_logical is not None
+    layer.latest_selected_experts = torch.tensor([[0, 3], [1, 2]], dtype=torch.long)
+    first = expert_swap_module._SlotOpCandidate("cover", 4, 2)
+    second = expert_swap_module._SlotOpCandidate("cover", 3, 5)
+
+    def _enumerate(_layer, layout):
+        if int(layout[2].item()) < 0:
+            return [first]
+        if int(layout[5].item()) < 0:
+            return [second]
+        return []
+
+    monkeypatch.setattr(manager, "_enumerate_slot_ops", _enumerate)
+    monkeypatch.setattr(manager, "_prioritize_slot_ops", lambda _layer, _layout, ops: ops)
+
+    def _fake_layout_costs(_layer, layouts, *, reduce=True):
+        assert reduce is True
+        costs = []
+        for candidate_layout in layouts:
+            group_count = manager._redundant_copy_group_count_for_layout(layer, candidate_layout)
+            costs.append(100.0 - 20.0 * group_count)
+        return torch.tensor(costs, dtype=torch.float32)
+
+    monkeypatch.setattr(manager, "_slot_layout_costs", _fake_layout_costs)
+
+    assert manager._select_layer_slot_ops(layer) == [first, second]
+    metrics = manager.consume_slot_op_metrics()
+    assert metrics["slot_op_global_gain_checks"] == 2
+    assert metrics["slot_op_global_gain_accepts"] == 2
+    assert metrics["slot_op_global_gain_accept_sum"] == 40.0
+    assert metrics["slot_op_dupfree_layers"] == 1
+    assert metrics["slot_op_dupfree_round_count"] == 2
+    assert metrics["slot_op_dupfree_layers_with_accept"] == 1
+    assert metrics["slot_op_dupfree_candidate_count"] == 2
+    assert metrics["slot_op_dupfree_total_candidate_count"] == 2
+    assert metrics["slot_op_dupfree_accepts"] == 2
+    assert metrics["slot_op_dupfree_rejects"] == 0
+    assert metrics["slot_op_dupfree_best_gain_sum"] == 40.0
+    assert metrics["slot_op_dupfree_best_gain_max"] == 20.0
+    assert metrics["slot_op_dupfree_current_cost_sum"] == 180.0
+
+
+def test_duplicate_free_slot_selector_respects_candidate_cap(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_USE_DUPFREE_SLOT_OP_SELECTOR", True)
+    monkeypatch.setattr(expert_swap_module, "_DUPFREE_SLOT_OP_MAX_CANDIDATES", 1)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+        relibra_compute_cost_per_token=1.0,
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    assert layer.slot_to_logical is not None
+    layer.latest_selected_experts = torch.tensor([[0, 3], [1, 3]], dtype=torch.long)
+    first = expert_swap_module._SlotOpCandidate("cover", 4, 2)
+    second = expert_swap_module._SlotOpCandidate("cover", 3, 5)
+
+    monkeypatch.setattr(manager, "_enumerate_slot_ops", lambda *_args, **_kwargs: [first, second])
+    monkeypatch.setattr(manager, "_prioritize_slot_ops", lambda _layer, _layout, ops: ops)
+
+    def _fake_layout_costs(_layer, layouts, *, reduce=True):
+        assert reduce is True
+        return torch.tensor([100.0, 95.0], dtype=torch.float32)[: len(list(layouts))]
+
+    monkeypatch.setattr(manager, "_slot_layout_costs", _fake_layout_costs)
+
+    assert manager._select_layer_slot_ops(layer) == [first]
+    metrics = manager.consume_slot_op_metrics()
+    assert metrics["slot_op_global_gain_accept_sum"] == 5.0
+    assert metrics["slot_op_dupfree_layers"] == 1
+    assert metrics["slot_op_dupfree_round_count"] == 1
+    assert metrics["slot_op_dupfree_layers_with_accept"] == 1
+    assert metrics["slot_op_dupfree_candidate_count"] == 1
+    assert metrics["slot_op_dupfree_total_candidate_count"] == 2
+    assert metrics["slot_op_dupfree_max_candidates"] == 1
+    assert metrics["slot_op_dupfree_accepts"] == 1
+
+
+def test_duplicate_free_slot_selector_rejects_below_gain_threshold(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_USE_DUPFREE_SLOT_OP_SELECTOR", True)
+    monkeypatch.setattr(expert_swap_module, "_DUPFREE_SLOT_OP_MAX_CANDIDATES", 2)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_GLOBAL_GAIN", 25.0)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_GLOBAL_GAIN_RATIO", 0.0)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+        relibra_compute_cost_per_token=1.0,
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    assert layer.slot_to_logical is not None
+    layer.latest_selected_experts = torch.tensor([[0, 3], [1, 3]], dtype=torch.long)
+    candidate = expert_swap_module._SlotOpCandidate("cover", 4, 2)
+
+    monkeypatch.setattr(manager, "_enumerate_slot_ops", lambda *_args, **_kwargs: [candidate])
+    monkeypatch.setattr(manager, "_prioritize_slot_ops", lambda _layer, _layout, ops: ops)
+    monkeypatch.setattr(
+        manager,
+        "_slot_layout_costs",
+        lambda _layer, layouts, *, reduce=True: torch.tensor([100.0, 80.0], dtype=torch.float32)[: len(list(layouts))],
+    )
+
+    assert manager._select_layer_slot_ops(layer) == []
+    metrics = manager.consume_slot_op_metrics()
+    assert metrics["slot_op_global_gain_checks"] == 1
+    assert metrics["slot_op_global_gain_rejects"] == 1
+    assert metrics["slot_op_global_gain_reject_sum"] == 20.0
+    assert metrics["slot_op_min_global_gain"] == 25.0
+    assert metrics["slot_op_dupfree_layers"] == 1
+    assert metrics["slot_op_dupfree_round_count"] == 1
+    assert metrics["slot_op_dupfree_layers_with_accept"] == 0
+    assert metrics["slot_op_dupfree_accepts"] == 0
+    assert metrics["slot_op_dupfree_rejects"] == 1
+    assert metrics["slot_op_dupfree_best_gain_sum"] == 20.0
+
+
 def test_fast_slot_cover_candidate_payload_uses_device_static_cache(monkeypatch):
     monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_ROUTE_SCORE_FACTOR", 4.0)
     manager = expert_swap_module.ExpertSwapManager(
@@ -1098,6 +2950,346 @@ def test_slot_selector_stops_at_redundant_copy_group_budget(monkeypatch):
     assert manager._select_layer_slot_ops(layer) == []
 
 
+def test_fast_slot_selector_retargets_saturated_copy_when_new_demand_is_hot(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_MAX_REDUNDANT_COPY_GROUPS_PER_LAYER", 1)
+    monkeypatch.setattr(expert_swap_module, "_USE_FAST_SLOT_OP_SELECTOR", True)
+    monkeypatch.setattr(expert_swap_module, "_USE_REDUNDANT_SLOT_RETARGET", True)
+    monkeypatch.setattr(expert_swap_module, "_VERIFY_FAST_SLOT_OP_SELECTOR", False)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_ROUTE_SCORE_FACTOR", 0.0)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_RETARGET_REPLACE_SCORE_FACTOR", 1.25)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=3,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    manager._commit_layer_slot_ops("layers.0.mlp.experts", [expert_swap_module._SlotOpCandidate("cover", 4, 2)])
+    layer.latest_selected_experts = torch.tensor([[2, 2], [2, 2], [2, 3]], dtype=torch.long)
+    monkeypatch.setattr(manager, "_slot_op_has_positive_global_gain", lambda *_args, **_kwargs: True)
+
+    assert manager._select_fast_slot_ops(layer) == [expert_swap_module._SlotOpCandidate("cover", 3, 2)]
+
+    committed = manager._commit_layer_slot_ops(
+        "layers.0.mlp.experts",
+        [expert_swap_module._SlotOpCandidate("cover", 3, 2)],
+    )
+    assert committed
+    torch.testing.assert_close(layer.slot_to_logical, torch.tensor([0, 1, 2, 2, 3, -1], dtype=torch.long))
+
+
+def test_fast_slot_selector_keeps_saturated_copy_when_retarget_gain_is_weak(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_MAX_REDUNDANT_COPY_GROUPS_PER_LAYER", 1)
+    monkeypatch.setattr(expert_swap_module, "_USE_FAST_SLOT_OP_SELECTOR", True)
+    monkeypatch.setattr(expert_swap_module, "_USE_REDUNDANT_SLOT_RETARGET", True)
+    monkeypatch.setattr(expert_swap_module, "_VERIFY_FAST_SLOT_OP_SELECTOR", False)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_ROUTE_SCORE_FACTOR", 0.0)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_RETARGET_REPLACE_SCORE_FACTOR", 1.25)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=3,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    manager._commit_layer_slot_ops("layers.0.mlp.experts", [expert_swap_module._SlotOpCandidate("cover", 4, 2)])
+    layer.latest_selected_experts = torch.tensor([[2, 2], [3, 3], [3, 3]], dtype=torch.long)
+
+    assert manager._select_fast_slot_ops(layer) == []
+    torch.testing.assert_close(layer.slot_to_logical, torch.tensor([0, 1, 3, 2, 3, -1], dtype=torch.long))
+
+
+def test_fast_slot_selector_verifies_retarget_global_gain_by_default(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_MAX_REDUNDANT_COPY_GROUPS_PER_LAYER", 1)
+    monkeypatch.setattr(expert_swap_module, "_USE_FAST_SLOT_OP_SELECTOR", True)
+    monkeypatch.setattr(expert_swap_module, "_USE_REDUNDANT_SLOT_RETARGET", True)
+    monkeypatch.setattr(expert_swap_module, "_VERIFY_FAST_SLOT_OP_SELECTOR", False)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_ROUTE_SCORE_FACTOR", 0.0)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=3,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    manager._commit_layer_slot_ops("layers.0.mlp.experts", [expert_swap_module._SlotOpCandidate("cover", 4, 2)])
+    layer.latest_selected_experts = torch.tensor([[2, 2], [2, 2], [2, 3]], dtype=torch.long)
+
+    calls = 0
+
+    def _reject_retarget(_layer, _layout, _op):
+        nonlocal calls
+        calls += 1
+        return False
+
+    monkeypatch.setattr(manager, "_slot_op_has_positive_global_gain", _reject_retarget)
+
+    assert manager._select_fast_slot_ops(layer) == []
+    assert calls == 1
+    torch.testing.assert_close(layer.slot_to_logical, torch.tensor([0, 1, 3, 2, 3, -1], dtype=torch.long))
+
+
+def test_slot_selector_leaves_saturated_layout_unchanged_when_fast_selector_is_disabled(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_MAX_REDUNDANT_COPY_GROUPS_PER_LAYER", 1)
+    monkeypatch.setattr(expert_swap_module, "_USE_FAST_SLOT_OP_SELECTOR", False)
+    monkeypatch.setattr(expert_swap_module, "_USE_REDUNDANT_SLOT_RETARGET", True)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_ROUTE_SCORE_FACTOR", 0.0)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=3,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    manager._commit_layer_slot_ops("layers.0.mlp.experts", [expert_swap_module._SlotOpCandidate("cover", 4, 2)])
+    layer.latest_selected_experts = torch.tensor([[2, 2], [2, 2], [2, 3]], dtype=torch.long)
+
+    assert manager._select_layer_slot_ops(layer) == []
+    torch.testing.assert_close(layer.slot_to_logical, torch.tensor([0, 1, 3, 2, 3, -1], dtype=torch.long))
+
+
+def test_layer_slot_op_retargets_when_copy_group_budget_is_exhausted(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_MAX_REDUNDANT_COPY_GROUPS_PER_LAYER", 1)
+    monkeypatch.setattr(expert_swap_module, "_USE_FAST_SLOT_OP_SELECTOR", True)
+    monkeypatch.setattr(expert_swap_module, "_USE_REDUNDANT_SLOT_RETARGET", True)
+    monkeypatch.setattr(expert_swap_module, "_VERIFY_FAST_SLOT_OP_SELECTOR", False)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_ROUTE_SCORE_FACTOR", 0.0)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_RETARGET_REPLACE_SCORE_FACTOR", 1.25)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    manager._commit_layer_slot_ops("layers.0.mlp.experts", [expert_swap_module._SlotOpCandidate("cover", 4, 2)])
+    monkeypatch.setattr(manager, "_slot_op_has_positive_global_gain", lambda *_args, **_kwargs: True)
+
+    result = manager.maybe_swap_layer_on_routing(
+        layer_key="layers.0.mlp.experts",
+        selected_experts=torch.tensor([[2, 2], [2, 2], [2, 3]], dtype=torch.long),
+        hidden_size=2,
+        bytes_per_element=2,
+        step=1,
+    )
+
+    assert "COVER(3->2)" in result
+    torch.testing.assert_close(layer.slot_to_logical, torch.tensor([0, 1, 2, 2, 3, -1], dtype=torch.long))
+
+
+def test_layer_slot_op_uses_staged_relibra_routing_once(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_USE_FAST_SLOT_OP_SELECTOR", True)
+    monkeypatch.setattr(expert_swap_module, "_VERIFY_FAST_SLOT_OP_SELECTOR", False)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_ROUTE_SCORE_FACTOR", 0.0)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    actual_selected = torch.tensor([[0, 0], [0, 0]], dtype=torch.long)
+    planned_selected = torch.tensor([[3, 3], [0, 3]], dtype=torch.long)
+
+    assert manager.stage_relibra_layer_routing(
+        layer_key="layers.0.mlp.experts",
+        selected_experts=planned_selected,
+        hidden_size=2,
+        bytes_per_element=2,
+        step=1,
+    )
+
+    result = manager.maybe_swap_layer_on_routing(
+        layer_key="layers.0.mlp.experts",
+        selected_experts=actual_selected,
+        hidden_size=2,
+        bytes_per_element=2,
+        step=1,
+    )
+
+    assert "COVER(4->2)" in result
+    torch.testing.assert_close(layer.slot_to_logical, torch.tensor([0, 1, 3, 2, 3, -1], dtype=torch.long))
+    torch.testing.assert_close(layer.latest_selected_experts, actual_selected)
+    assert layer.relibra_planned_selected_experts is None
+
+    result = manager.maybe_swap_layer_on_routing(
+        layer_key="layers.0.mlp.experts",
+        selected_experts=actual_selected,
+        hidden_size=2,
+        bytes_per_element=2,
+        step=2,
+    )
+
+    assert result == "none"
+
+
+def test_layer_slot_op_discards_stale_staged_relibra_routing(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_USE_FAST_SLOT_OP_SELECTOR", True)
+    monkeypatch.setattr(expert_swap_module, "_VERIFY_FAST_SLOT_OP_SELECTOR", False)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_ROUTE_SCORE_FACTOR", 0.0)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+
+    assert manager.stage_relibra_layer_routing(
+        layer_key="layers.0.mlp.experts",
+        selected_experts=torch.tensor([[3, 3], [0, 3]], dtype=torch.long),
+        hidden_size=2,
+        bytes_per_element=2,
+        step=1,
+    )
+
+    result = manager.maybe_swap_layer_on_routing(
+        layer_key="layers.0.mlp.experts",
+        selected_experts=torch.tensor([[0, 0], [0, 0]], dtype=torch.long),
+        hidden_size=2,
+        bytes_per_element=2,
+        step=2,
+    )
+
+    assert result == "none"
+    assert layer.relibra_planned_selected_experts is None
+    torch.testing.assert_close(layer.slot_to_logical, torch.tensor([0, 1, -1, 2, 3, -1], dtype=torch.long))
+
+
+def test_layer_slot_op_clears_staged_relibra_routing_on_skipped_interval():
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=2,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+
+    assert manager.stage_relibra_layer_routing(
+        layer_key="layers.0.mlp.experts",
+        selected_experts=torch.tensor([[3, 3], [0, 3]], dtype=torch.long),
+        hidden_size=2,
+        bytes_per_element=2,
+        step=1,
+    )
+
+    manager.maybe_swap_layer_on_routing(
+        layer_key="layers.0.mlp.experts",
+        selected_experts=torch.tensor([[0, 0], [0, 0]], dtype=torch.long),
+        hidden_size=2,
+        bytes_per_element=2,
+        step=1,
+    )
+
+    assert layer.relibra_planned_selected_experts is None
+
+
+def test_layer_slot_op_discards_mismatched_staged_relibra_routing(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_USE_FAST_SLOT_OP_SELECTOR", True)
+    monkeypatch.setattr(expert_swap_module, "_VERIFY_FAST_SLOT_OP_SELECTOR", False)
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MIN_ROUTE_SCORE_FACTOR", 0.0)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    initial_layout = layer.slot_to_logical.clone()
+
+    assert manager.stage_relibra_layer_routing(
+        layer_key="layers.0.mlp.experts",
+        selected_experts=torch.tensor([[3, 3], [0, 3]], dtype=torch.long),
+        hidden_size=2,
+        bytes_per_element=2,
+        step=1,
+    )
+
+    result = manager.maybe_swap_layer_on_routing(
+        layer_key="layers.0.mlp.experts",
+        selected_experts=torch.tensor([[0, 0]], dtype=torch.long),
+        hidden_size=2,
+        bytes_per_element=2,
+        step=1,
+    )
+
+    assert result == "none"
+    torch.testing.assert_close(layer.slot_to_logical, initial_layout)
+    assert layer.relibra_planned_selected_experts is None
+
+
 def test_layer_slot_op_skips_commit_when_gradients_are_accumulated(monkeypatch):
     monkeypatch.setattr(expert_swap_module, "_USE_FAST_SLOT_OP_SELECTOR", True)
     monkeypatch.setattr(expert_swap_module, "_VERIFY_FAST_SLOT_OP_SELECTOR", False)
@@ -1135,6 +3327,286 @@ def test_layer_slot_op_skips_commit_when_gradients_are_accumulated(monkeypatch):
 
     assert result == "none"
     torch.testing.assert_close(layer.slot_to_logical, initial_layout)
+
+
+def test_layer_slot_op_skips_search_when_copy_group_budget_is_exhausted(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_MAX_REDUNDANT_COPY_GROUPS_PER_LAYER", 1)
+    monkeypatch.setattr(expert_swap_module, "_USE_REDUNDANT_SLOT_RETARGET", False)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    manager._commit_layer_slot_ops("layers.0.mlp.experts", [expert_swap_module._SlotOpCandidate("cover", 4, 2)])
+
+    def _unexpected_selector(_layer, *, step=None):
+        del step
+        raise AssertionError("budget-exhausted layer should not search slot ops")
+
+    monkeypatch.setattr(manager, "_select_layer_slot_ops", _unexpected_selector)
+    result = manager.maybe_swap_layer_on_routing(
+        layer_key="layers.0.mlp.experts",
+        selected_experts=torch.tensor([[3, 3]], dtype=torch.long),
+        hidden_size=2,
+        bytes_per_element=2,
+        step=1,
+    )
+
+    assert result == "none"
+    assert layer.slot_op_miss_cooldown_remaining == 0
+
+
+def test_layer_slot_op_noop_decision_arms_short_cooldown(monkeypatch):
+    assert expert_swap_module._SLOT_OP_MISS_COOLDOWN_FORWARDS == 1
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    calls = 0
+
+    def _empty_selector(_layer, *, step=None):
+        del step
+        nonlocal calls
+        calls += 1
+        return []
+
+    monkeypatch.setattr(manager, "_select_layer_slot_ops", _empty_selector)
+    selected = torch.tensor([[0, 0]], dtype=torch.long)
+
+    for step in (1, 2):
+        assert (
+            manager.maybe_swap_layer_on_routing(
+                layer_key="layers.0.mlp.experts",
+                selected_experts=selected,
+                hidden_size=2,
+                bytes_per_element=2,
+                step=step,
+            )
+            == "none"
+        )
+
+    assert calls == 1
+    assert layer.slot_op_miss_cooldown_remaining == 0
+
+    assert (
+        manager.maybe_swap_layer_on_routing(
+            layer_key="layers.0.mlp.experts",
+            selected_experts=selected,
+            hidden_size=2,
+            bytes_per_element=2,
+            step=3,
+        )
+        == "none"
+    )
+    assert calls == 2
+
+
+def test_layer_slot_op_noop_decision_can_disable_cooldown(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MISS_COOLDOWN_FORWARDS", 0)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    calls = 0
+
+    def _empty_selector(_layer, *, step=None):
+        del step
+        nonlocal calls
+        calls += 1
+        return []
+
+    monkeypatch.setattr(manager, "_select_layer_slot_ops", _empty_selector)
+    selected = torch.tensor([[0, 0]], dtype=torch.long)
+
+    for step in (1, 2):
+        assert (
+            manager.maybe_swap_layer_on_routing(
+                layer_key="layers.0.mlp.experts",
+                selected_experts=selected,
+                hidden_size=2,
+                bytes_per_element=2,
+                step=step,
+            )
+            == "none"
+        )
+
+    assert calls == 2
+
+
+def test_layer_slot_op_success_decision_can_arm_cooldown(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_SUCCESS_COOLDOWN_FORWARDS", 2)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+    manager.register_layer("layers.0.mlp.experts", module)
+    layer = manager.layers["layers.0.mlp.experts"]
+    calls = 0
+
+    def _cover_once(_layer, *, step=None):
+        del step
+        nonlocal calls
+        calls += 1
+        return [expert_swap_module._SlotOpCandidate("cover", 4, 2)]
+
+    monkeypatch.setattr(manager, "_select_layer_slot_ops", _cover_once)
+    selected = torch.tensor([[3, 3]], dtype=torch.long)
+
+    assert (
+        manager.maybe_swap_layer_on_routing(
+            layer_key="layers.0.mlp.experts",
+            selected_experts=selected,
+            hidden_size=2,
+            bytes_per_element=2,
+            step=1,
+        )
+        != "none"
+    )
+    assert calls == 1
+    assert layer.slot_op_miss_cooldown_remaining == 2
+
+    for step, expected_remaining in ((2, 1), (3, 0)):
+        assert (
+            manager.maybe_swap_layer_on_routing(
+                layer_key="layers.0.mlp.experts",
+                selected_experts=selected,
+                hidden_size=2,
+                bytes_per_element=2,
+                step=step,
+            )
+            == "none"
+        )
+        assert layer.slot_op_miss_cooldown_remaining == expected_remaining
+    assert calls == 1
+
+
+def test_layer_slot_op_commit_budget_limits_layer_mode_search(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MAX_LAYER_COMMITS_PER_STEP", 1)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    for idx in range(2):
+        module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+        manager.register_layer(f"layers.{idx}.mlp.experts", module)
+    calls: list[str] = []
+
+    def _cover_once(layer, *, step=None):
+        del step
+        calls.append(layer.key)
+        return [expert_swap_module._SlotOpCandidate("cover", 4, 2)]
+
+    monkeypatch.setattr(manager, "_select_layer_slot_ops", _cover_once)
+    selected = torch.tensor([[3, 3]], dtype=torch.long)
+
+    assert (
+        manager.maybe_swap_layer_on_routing(
+            layer_key="layers.0.mlp.experts",
+            selected_experts=selected,
+            hidden_size=2,
+            bytes_per_element=2,
+            step=1,
+        )
+        != "none"
+    )
+    assert (
+        manager.maybe_swap_layer_on_routing(
+            layer_key="layers.1.mlp.experts",
+            selected_experts=selected,
+            hidden_size=2,
+            bytes_per_element=2,
+            step=1,
+        )
+        == "none"
+    )
+    assert calls == ["layers.0.mlp.experts"]
+
+
+def test_step_slot_op_commit_budget_limits_selection(monkeypatch):
+    monkeypatch.setattr(expert_swap_module, "_SLOT_OP_MAX_LAYER_COMMITS_PER_STEP", 1)
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=1,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    for idx in range(2):
+        module = _FakeExperts(num_experts=4, local_start=0, local_experts=3, hidden_size=2)
+        manager.register_layer(f"layers.{idx}.mlp.experts", module)
+        layer = manager.layers[f"layers.{idx}.mlp.experts"]
+        layer.latest_selected_experts = torch.tensor([[3, 3]], dtype=torch.long)
+        layer.latest_hidden_size = 2
+        layer.latest_bytes_per_element = 2
+    calls: list[str] = []
+
+    def _cover_once(layer, *, step=None):
+        del step
+        calls.append(layer.key)
+        return [expert_swap_module._SlotOpCandidate("cover", 4, 2)]
+
+    monkeypatch.setattr(manager, "_select_layer_slot_ops", _cover_once)
+
+    result = manager.maybe_swap(1)
+
+    assert result.startswith("layers.0.mlp.experts:COVER")
+    assert calls == ["layers.0.mlp.experts"]
+
+    assert manager.maybe_swap(1) == "none"
+    assert calls == ["layers.0.mlp.experts"]
 
 
 def test_redundant_slot_padding_is_scoped_to_ep_expert_params():
