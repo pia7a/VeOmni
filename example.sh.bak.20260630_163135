@@ -1,0 +1,41 @@
+cd /workspace/task3/VeOmni-0.1.11 # path in docker
+
+export RUN_NAME=qwen3vl_short_ep64_mb4_gbs256_6step_test # your EXP name
+export MASTER_ADDR=192.168.0.63
+export MASTER_PORT=29500
+
+export NNODES=8
+export NPROC_PER_NODE=8
+export MAX_STEPS=6
+export MICRO_BATCH_SIZE=8 # per NPU
+export GLOBAL_BATCH_SIZE=512 # 4*64=256
+export MAX_SEQ_LEN=4096
+
+export MODEL_PATH=/workspace/model/Qwen3-VL-30B-A3B-Instruct
+export DATA_PATH=/workspace/task3/VeOmni-0.1.11/pretrain_runs/data/sharegpt4v_instruct_gpt4-vision_cap100k_coco_abs_share_full.json
+
+export DP_REPLICATE_SIZE=1
+export DP_SHARD_SIZE=64 # FSDP size
+export EP_SIZE=64
+export MOE_IMPL=fused_npu # for kernel
+export ATTN_IMPL=flash_attention_2
+
+export VEOMNI_FULL_PROFILE_ENABLE=1
+export VEOMNI_FULL_PROFILE_START_STEP=3
+export VEOMNI_FULL_PROFILE_EVERY_N=1
+export VEOMNI_FULL_PROFILE_RANKS=0
+export VEOMNI_TORCH_PROFILE_ENABLE=0
+export VEOMNI_MOE_TIMING_SYNC_EVENTS=0
+
+export HIERMOE_ENABLE=true
+export HIERMOE_TOKEN_DEDUP=true
+export HIERMOE_EXPERT_SWAP=true
+export HIERMOE_EXPERT_SWAP_MAX_PAIRS_PER_LAYER=4
+export HIERMOE_EXPERT_SWAP_INTERVAL=1
+export HIERMOE_LOG_INTERVAL=1
+export HIERMOE_HIERARCHY_GROUP_SIZES=8,64 # 2D
+
+
+export NODE_RANK=0 # change this for other ranks
+mkdir -p pretrain_runs/${RUN_NAME}
+bash scripts/profile/run_qwen3_vl_30b_full_ep32_4node_light_profile_100step_npu.sh 2>&1 | tee pretrain_runs/${RUN_NAME}/rank0.log

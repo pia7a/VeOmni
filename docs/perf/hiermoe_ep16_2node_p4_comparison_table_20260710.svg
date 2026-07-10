@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1664" height="552" viewBox="0 0 1664 552">
+<rect width="1664" height="552" fill="#FFFFFF"/>
+<rect x="12" y="12" width="225" height="108" fill="#3F9DD5"/>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="22" font-weight="700" fill="#FFFFFF"><tspan x="124.5" y="66.0">Setting</tspan></text>
+<rect x="237" y="12" width="390" height="108" fill="#3F9DD5"/>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="22" font-weight="700" fill="#FFFFFF"><tspan x="432.0" y="66.0">方法</tspan></text>
+<rect x="627" y="12" width="270" height="108" fill="#3F9DD5"/>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="22" font-weight="700" fill="#FFFFFF"><tspan x="762.0" y="51.1">端到端(s)</tspan><tspan x="762.0" y="80.8">(含 swap)</tspan></text>
+<rect x="897" y="12" width="250" height="108" fill="#3F9DD5"/>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="22" font-weight="700" fill="#FFFFFF"><tspan x="1022.0" y="66.0">all-to-all(s)</tspan></text>
+<rect x="1147" y="12" width="175" height="108" fill="#3F9DD5"/>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="22" font-weight="700" fill="#FFFFFF"><tspan x="1234.5" y="51.1">all-to-all</tspan><tspan x="1234.5" y="80.8">占比</tspan></text>
+<rect x="1322" y="12" width="155" height="108" fill="#3F9DD5"/>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="22" font-weight="700" fill="#FFFFFF"><tspan x="1399.5" y="51.1">专家计算</tspan><tspan x="1399.5" y="80.8">(s)</tspan></text>
+<rect x="1477" y="12" width="175" height="108" fill="#3F9DD5"/>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="22" font-weight="700" fill="#FFFFFF"><tspan x="1564.5" y="51.1">交换开销</tspan><tspan x="1564.5" y="80.8">(s)</tspan></text>
+<rect x="12" y="120" width="225" height="420" fill="#FFFFFF"/>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="20" font-weight="400" fill="#111827"><tspan x="124.5" y="316.5">EP16 mbs4</tspan><tspan x="124.5" y="343.5">4k gbs64</tspan></text>
+<rect x="237" y="120" width="1415" height="105" fill="#FFFFFF"/>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="20" font-weight="400" fill="#111827"><tspan x="432.0" y="172.5">baseline</tspan></text>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="20" font-weight="400" fill="#111827"><tspan x="762.0" y="172.5">23.64s (1.00x)</tspan></text>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="20" font-weight="400" fill="#111827"><tspan x="1022.0" y="172.5">11.11s (1.00x)</tspan></text>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="20" font-weight="400" fill="#111827"><tspan x="1234.5" y="172.5">47.0%</tspan></text>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="20" font-weight="400" fill="#111827"><tspan x="1399.5" y="172.5">-</tspan></text>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="20" font-weight="400" fill="#111827"><tspan x="1564.5" y="172.5">-</tspan></text>
+<rect x="237" y="225" width="1415" height="105" fill="#EAF3FA"/>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="20" font-weight="400" fill="#111827"><tspan x="432.0" y="264.0">HierMoE (current)</tspan><tspan x="432.0" y="291.0">+ expert swap p4</tspan></text>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="20" font-weight="400" fill="#111827"><tspan x="762.0" y="277.5">14.63s (1.62x)</tspan></text>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="20" font-weight="400" fill="#111827"><tspan x="1022.0" y="277.5">3.56s (3.12x)</tspan></text>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="20" font-weight="400" fill="#111827"><tspan x="1234.5" y="277.5">24.4%</tspan></text>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="20" font-weight="400" fill="#111827"><tspan x="1399.5" y="277.5">0.89</tspan></text>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="20" font-weight="400" fill="#111827"><tspan x="1564.5" y="277.5">0.63</tspan></text>
+<rect x="237" y="330" width="1415" height="105" fill="#FFFFFF"/>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="20" font-weight="400" fill="#111827"><tspan x="432.0" y="369.0">HierMoE</tspan><tspan x="432.0" y="396.0">+ expert swap p4</tspan></text>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="20" font-weight="700" fill="#111827"><tspan x="762.0" y="382.5">14.04s (1.68x)</tspan></text>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="20" font-weight="700" fill="#111827"><tspan x="1022.0" y="382.5">3.48s (3.19x)</tspan></text>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="20" font-weight="400" fill="#111827"><tspan x="1234.5" y="382.5">24.8%</tspan></text>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="20" font-weight="400" fill="#111827"><tspan x="1399.5" y="382.5">0.89</tspan></text>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="20" font-weight="400" fill="#111827"><tspan x="1564.5" y="382.5">0.43</tspan></text>
+<rect x="237" y="435" width="1415" height="105" fill="#EAF3FA"/>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="20" font-weight="400" fill="#111827"><tspan x="432.0" y="474.0">HierMoE (current)</tspan><tspan x="432.0" y="501.0">+ layer replica p1</tspan></text>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="20" font-weight="400" fill="#111827"><tspan x="762.0" y="487.5">15.15s (1.56x)</tspan></text>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="20" font-weight="400" fill="#111827"><tspan x="1022.0" y="487.5">4.49s (2.47x)</tspan></text>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="20" font-weight="400" fill="#111827"><tspan x="1234.5" y="487.5">29.6%</tspan></text>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="20" font-weight="400" fill="#111827"><tspan x="1399.5" y="487.5">0.90</tspan></text>
+<text text-anchor="middle" dominant-baseline="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="20" font-weight="400" fill="#111827"><tspan x="1564.5" y="487.5">0.00</tspan></text>
+<line x1="12" y1="12" x2="12" y2="540" stroke="#A9D2EC"/>
+<line x1="237" y1="12" x2="237" y2="540" stroke="#A9D2EC"/>
+<line x1="627" y1="12" x2="627" y2="540" stroke="#A9D2EC"/>
+<line x1="897" y1="12" x2="897" y2="540" stroke="#A9D2EC"/>
+<line x1="1147" y1="12" x2="1147" y2="540" stroke="#A9D2EC"/>
+<line x1="1322" y1="12" x2="1322" y2="540" stroke="#A9D2EC"/>
+<line x1="1477" y1="12" x2="1477" y2="540" stroke="#A9D2EC"/>
+<line x1="1652" y1="12" x2="1652" y2="540" stroke="#A9D2EC"/>
+<line x1="12" y1="12" x2="1652" y2="12" stroke="#A9D2EC"/>
+<line x1="12" y1="120" x2="1652" y2="120" stroke="#A9D2EC"/>
+<line x1="12" y1="540" x2="1652" y2="540" stroke="#A9D2EC"/>
+<line x1="237" y1="225" x2="1652" y2="225" stroke="#A9D2EC"/>
+<line x1="237" y1="330" x2="1652" y2="330" stroke="#A9D2EC"/>
+<line x1="237" y1="435" x2="1652" y2="435" stroke="#A9D2EC"/>
+</svg>

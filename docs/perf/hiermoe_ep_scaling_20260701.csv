@@ -1,0 +1,9 @@
+ep,scope,method,run_name,nodes,cards,ep_fsdp_size,micro_batch_size,global_batch_size,valid,reason,total_s_per_step,all_to_all_s_per_step,a2a_share,expert_compute_s_per_step,expert_swap_s_per_step,others_s_per_step,e2e_speedup,all_to_all_speedup
+16,all8,Baseline,qwen3vl_baseline_ep16_mb4_gbs256_6step_all8_20260701_111752,8,64,4,4,256,false,run initialized ep_fsdp_size=4 but produced no valid step timing before termination,,,,,,,,
+16,all8,HierMoE,not_run_after_ep16_baseline_hang,8,64,4,4,256,false,pending rerun after EP16 baseline has valid timing; expert_swap auto-disabled for ep_fsdp_size>1,,,,,,,,
+32,all8,Baseline,not_run_yet,8,64,2,4,256,false,no all8 EP32 run found in current profile/pretrain logs,,,,,,,,
+32,all8,HierMoE,not_run_yet,8,64,2,4,256,false,no all8 EP32 run found; expert_swap auto-disabled for ep_fsdp_size>1,,,,,,,,
+32,new4_reference,Baseline,qwen3vl_baseline_hotpath_ep32_mb4_gbs128_6step_new4_20260628_113349,4,32,1,4,128,true,valid 4-node reference where EP_FSDP_SIZE=1,31.5219975586,24.5165582657,0.7777602996,0.9589628998,0.0000692800,6.0464071131,1.0000000000,1.0000000000
+32,new4_reference,HierMoE,qwen3vl_hiermoe_pairs4_restorepatch32_ep32_mb4_gbs128_new4_6step_20260628_220836,4,32,1,4,128,true,valid 4-node reference where EP_FSDP_SIZE=1; token dedup + P2P expert swap pair=4,17.6820952148,6.8085419129,0.3850528928,0.4376066952,0.3666797104,10.0692668963,1.7827071496,3.6008529549
+64,all8,Baseline,qwen3vl_baseline_hotpath_ep64_mb4_gbs256_6step_all8_20260629_103741,8,64,1,4,256,true,valid 8-node current baseline where EP_FSDP_SIZE=1,43.8028046875,36.3050594083,0.8288295617,0.8703301153,0.0000743050,6.6273408590,1.0000000000,1.0000000000
+64,all8,HierMoE,qwen3vl_hiermoe_pairs4_ep64_mb4_gbs256_6step_all8_20260629_105255,8,64,1,4,256,true,valid 8-node current HierMoE where EP_FSDP_SIZE=1; token dedup + P2P expert swap pair=4,30.1223232423,18.8397266673,0.6254406911,0.8741702460,0.5260586242,9.8823677048,1.4541642202,1.9270480963

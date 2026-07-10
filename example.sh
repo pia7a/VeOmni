@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# One-command Qwen3-VL-30B-A3B launch entrypoint.
+#
+# Examples:
+#   NNODES=4 bash example.sh
+#   NNODES=8 bash example.sh
+#   NNODES=4 NODESET=new4 bash example.sh
+
+set -euo pipefail
+
+cd /workspace/task3/VeOmni-0.1.11
+
+export NNODES=${NNODES:-4}
+export NPROC_PER_NODE=${NPROC_PER_NODE:-8}
+TOTAL_PROCS=$((NNODES * NPROC_PER_NODE))
+
+export MAX_STEPS=${MAX_STEPS:-6}
+export MICRO_BATCH_SIZE=${MICRO_BATCH_SIZE:-8}
+export GLOBAL_BATCH_SIZE=${GLOBAL_BATCH_SIZE:-$((TOTAL_PROCS * MICRO_BATCH_SIZE))}
+export MAX_SEQ_LEN=${MAX_SEQ_LEN:-4096}
+
+export RUN_NAME=${RUN_NAME:-qwen3vl_short_${NNODES}node_ep${TOTAL_PROCS}_mb${MICRO_BATCH_SIZE}_gbs${GLOBAL_BATCH_SIZE}_${MAX_STEPS}step_test}
+
+export MODEL_PATH=${MODEL_PATH:-/workspace/model/Qwen3-VL-30B-A3B-Instruct}
+export DATA_PATH=${DATA_PATH:-/workspace/task3/VeOmni-0.1.11/pretrain_runs/data/sharegpt4v_instruct_gpt4-vision_cap100k_coco_abs_share_full.json}
+
+export DP_REPLICATE_SIZE=${DP_REPLICATE_SIZE:-1}
+export DP_SHARD_SIZE=${DP_SHARD_SIZE:-${TOTAL_PROCS}}
+export EP_SIZE=${EP_SIZE:-${TOTAL_PROCS}}
+export MOE_IMPL=${MOE_IMPL:-fused_npu}
+export ATTN_IMPL=${ATTN_IMPL:-flash_attention_2}
+
+export VEOMNI_FULL_PROFILE_ENABLE=${VEOMNI_FULL_PROFILE_ENABLE:-1}
+export VEOMNI_FULL_PROFILE_START_STEP=${VEOMNI_FULL_PROFILE_START_STEP:-3}
+export VEOMNI_FULL_PROFILE_EVERY_N=${VEOMNI_FULL_PROFILE_EVERY_N:-1}
+export VEOMNI_FULL_PROFILE_RANKS=${VEOMNI_FULL_PROFILE_RANKS:-0}
+export VEOMNI_TORCH_PROFILE_ENABLE=${VEOMNI_TORCH_PROFILE_ENABLE:-0}
+export VEOMNI_MOE_TIMING_SYNC_EVENTS=${VEOMNI_MOE_TIMING_SYNC_EVENTS:-0}
+
+export HIERMOE_ENABLE=${HIERMOE_ENABLE:-true}
+export HIERMOE_TOKEN_DEDUP=${HIERMOE_TOKEN_DEDUP:-true}
+export HIERMOE_EXPERT_SWAP=${HIERMOE_EXPERT_SWAP:-true}
+export HIERMOE_EXPERT_SWAP_MAX_PAIRS_PER_LAYER=${HIERMOE_EXPERT_SWAP_MAX_PAIRS_PER_LAYER:-4}
+export HIERMOE_EXPERT_SWAP_INTERVAL=${HIERMOE_EXPERT_SWAP_INTERVAL:-1}
+export HIERMOE_LOG_INTERVAL=${HIERMOE_LOG_INTERVAL:-1}
+export HIERMOE_HIERARCHY_GROUP_SIZES=${HIERMOE_HIERARCHY_GROUP_SIZES:-8,${TOTAL_PROCS}}
+
+exec bash scripts/profile/launch_qwen3_vl_30b_4or8node_light_profile_npu.sh "$@"

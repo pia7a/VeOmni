@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900">
+<rect x="0.0" y="0.0" width="1600.0" height="900.0" fill="#FFFFFF"/>
+<text x="800.0" y="48.0" font-size="30" font-weight="700" fill="#1F2933" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">2-node EP16 Per-Step Time (mbs4, gbs64)</text>
+<rect x="625.0" y="97.0" width="30.0" height="16.0" fill="#3D9DD6"/>
+<text x="667.0" y="105.0" font-size="16" font-weight="400" fill="#1F2933" text-anchor="start" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">All-to-All Comm.</text>
+<rect x="840.0" y="97.0" width="30.0" height="16.0" fill="#F4A62A"/>
+<text x="882.0" y="105.0" font-size="16" font-weight="400" fill="#1F2933" text-anchor="start" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">Other E2E Time</text>
+<line x1="430.0" y1="160" x2="430.0" y2="720" stroke="#E5E7EB"/>
+<text x="430.0" y="746.0" font-size="17" font-weight="400" fill="#5B6573" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">0</text>
+<line x1="593.5" y1="160" x2="593.5" y2="720" stroke="#E5E7EB"/>
+<text x="593.5" y="746.0" font-size="17" font-weight="400" fill="#5B6573" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">5</text>
+<line x1="756.9" y1="160" x2="756.9" y2="720" stroke="#E5E7EB"/>
+<text x="756.9" y="746.0" font-size="17" font-weight="400" fill="#5B6573" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">10</text>
+<line x1="920.4" y1="160" x2="920.4" y2="720" stroke="#E5E7EB"/>
+<text x="920.4" y="746.0" font-size="17" font-weight="400" fill="#5B6573" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">15</text>
+<line x1="1083.8" y1="160" x2="1083.8" y2="720" stroke="#E5E7EB"/>
+<text x="1083.8" y="746.0" font-size="17" font-weight="400" fill="#5B6573" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">20</text>
+<line x1="1247.3" y1="160" x2="1247.3" y2="720" stroke="#E5E7EB"/>
+<text x="1247.3" y="746.0" font-size="17" font-weight="400" fill="#5B6573" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">25</text>
+<line x1="430" y1="720" x2="1280" y2="720" stroke="#6B7280"/>
+<text x="855.0" y="785.0" font-size="23" font-weight="400" fill="#1F2933" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">Time per profiled step (s)</text>
+<text x="1312.0" y="138.0" font-size="16" font-weight="400" fill="#5B6573" text-anchor="start" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">E2E total / speedup</text>
+<text x="406.0" y="210.0" font-size="22" font-weight="400" fill="#1F2933" text-anchor="end" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">Baseline (raw MoE)</text>
+<rect x="430.0" y="174.0" width="363.2" height="72.0" fill="#3D9DD6"/>
+<rect x="793.2" y="174.0" width="409.6" height="72.0" fill="#F4A62A"/>
+<text x="611.6" y="199.0" font-size="17" font-weight="700" fill="#FFFFFF" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">11.11s</text>
+<text x="611.6" y="223.0" font-size="17" font-weight="400" fill="#FFFFFF" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">47.0%</text>
+<text x="998.0" y="199.0" font-size="17" font-weight="700" fill="#111827" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">12.53s</text>
+<text x="998.0" y="223.0" font-size="17" font-weight="400" fill="#111827" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">53.0%</text>
+<text x="1226.8" y="198.0" font-size="17" font-weight="700" fill="#1F2933" text-anchor="start" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">23.64s</text>
+<text x="1226.8" y="226.0" font-size="16" font-weight="400" fill="#5B6573" text-anchor="start" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">1.000x</text>
+<text x="406.0" y="320.0" font-size="22" font-weight="400" fill="#1F2933" text-anchor="end" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">Expert swap p4 (current)</text>
+<rect x="430.0" y="284.0" width="116.4" height="72.0" fill="#3D9DD6"/>
+<rect x="546.4" y="284.0" width="361.9" height="72.0" fill="#F4A62A"/>
+<text x="488.2" y="309.0" font-size="17" font-weight="700" fill="#FFFFFF" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">3.56s</text>
+<text x="488.2" y="333.0" font-size="17" font-weight="400" fill="#FFFFFF" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">24.4%</text>
+<text x="727.3" y="309.0" font-size="17" font-weight="700" fill="#111827" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">11.07s</text>
+<text x="727.3" y="333.0" font-size="17" font-weight="400" fill="#111827" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">75.6%</text>
+<text x="932.3" y="308.0" font-size="17" font-weight="700" fill="#1F2933" text-anchor="start" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">14.63s</text>
+<text x="932.3" y="336.0" font-size="16" font-weight="400" fill="#5B6573" text-anchor="start" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">1.616x</text>
+<text x="406.0" y="430.0" font-size="22" font-weight="400" fill="#1F2933" text-anchor="end" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">Expert swap p4</text>
+<rect x="430.0" y="394.0" width="113.8" height="72.0" fill="#3D9DD6"/>
+<rect x="543.8" y="394.0" width="345.2" height="72.0" fill="#F4A62A"/>
+<text x="486.9" y="419.0" font-size="17" font-weight="700" fill="#FFFFFF" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">3.48s</text>
+<text x="486.9" y="443.0" font-size="17" font-weight="400" fill="#FFFFFF" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">24.8%</text>
+<text x="716.4" y="419.0" font-size="17" font-weight="700" fill="#111827" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">10.56s</text>
+<text x="716.4" y="443.0" font-size="17" font-weight="400" fill="#111827" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">75.2%</text>
+<text x="913.0" y="418.0" font-size="17" font-weight="700" fill="#1F2933" text-anchor="start" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">14.04s</text>
+<text x="913.0" y="446.0" font-size="16" font-weight="400" fill="#5B6573" text-anchor="start" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">1.684x</text>
+<text x="406.0" y="540.0" font-size="22" font-weight="400" fill="#1F2933" text-anchor="end" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">Expert swap p1 (current)</text>
+<rect x="430.0" y="504.0" width="153.0" height="72.0" fill="#3D9DD6"/>
+<rect x="583.0" y="504.0" width="354.4" height="72.0" fill="#F4A62A"/>
+<text x="506.5" y="529.0" font-size="17" font-weight="700" fill="#FFFFFF" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">4.68s</text>
+<text x="506.5" y="553.0" font-size="17" font-weight="400" fill="#FFFFFF" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">30.1%</text>
+<text x="760.2" y="529.0" font-size="17" font-weight="700" fill="#111827" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">10.84s</text>
+<text x="760.2" y="553.0" font-size="17" font-weight="400" fill="#111827" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">69.9%</text>
+<text x="961.4" y="528.0" font-size="17" font-weight="700" fill="#1F2933" text-anchor="start" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">15.52s</text>
+<text x="961.4" y="556.0" font-size="16" font-weight="400" fill="#5B6573" text-anchor="start" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">1.523x</text>
+<text x="406.0" y="650.0" font-size="22" font-weight="400" fill="#1F2933" text-anchor="end" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">Expert replica p1 (current)</text>
+<rect x="430.0" y="614.0" width="146.8" height="72.0" fill="#3D9DD6"/>
+<rect x="576.8" y="614.0" width="348.5" height="72.0" fill="#F4A62A"/>
+<text x="503.4" y="639.0" font-size="17" font-weight="700" fill="#FFFFFF" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">4.49s</text>
+<text x="503.4" y="663.0" font-size="17" font-weight="400" fill="#FFFFFF" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">29.6%</text>
+<text x="751.0" y="639.0" font-size="17" font-weight="700" fill="#111827" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">10.66s</text>
+<text x="751.0" y="663.0" font-size="17" font-weight="400" fill="#111827" text-anchor="middle" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">70.4%</text>
+<text x="949.3" y="638.0" font-size="17" font-weight="700" fill="#1F2933" text-anchor="start" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">15.15s</text>
+<text x="949.3" y="666.0" font-size="16" font-weight="400" fill="#5B6573" text-anchor="start" dominant-baseline="middle" font-family="Arial, Helvetica, sans-serif">1.561x</text>
+</svg>

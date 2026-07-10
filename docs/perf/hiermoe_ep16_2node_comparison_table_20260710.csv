@@ -1,0 +1,7 @@
+﻿Setting,方法,端到端(s),E2E加速比,all-to-all(s),all-to-all加速比,all-to-all占比,专家计算(s),交换开销(s)
+EP16 mbs4 4k gbs64,baseline,23.64,1.000x,11.11,1.000x,47.0%,-,-
+EP16 mbs4 4k gbs64,HierMoE (current) + expert swap p4,14.63,1.616x,3.56,3.121x,24.4%,0.89,0.63
+EP16 mbs4 4k gbs64,HierMoE + expert swap p4,14.04,1.684x,3.48,3.193x,24.8%,0.89,0.43
+EP16 mbs4 4k gbs64,HierMoE (23b77f1) + expert swap p1,14.80,1.597x,3.39,3.281x,22.9%,0.89,0.73
+EP16 mbs4 4k gbs64,HierMoE (current) + expert swap p1,20.02,1.181x,5.93,1.875x,29.6%,0.89,0.77
+EP16 mbs4 4k gbs64,HierMoE (current) + layer replica p1,15.15,1.561x,4.49,2.474x,29.6%,0.90,0.00

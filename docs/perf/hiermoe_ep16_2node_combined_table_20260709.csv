@@ -1,0 +1,11 @@
+﻿Setting,方法,端到端(s),E2E加速比,all-to-all(s),all-to-all加速比,all-to-all节省(s),all-to-all占比,专家计算(s),交换开销(s),run_name,source
+EP16 mbs4 4k gbs64,baseline，无去重/无交换/无冗余专家,23.64,1.000x,11.11,1.000x,0.00,47.0%,-,-,qwen3vl_ep16_baseline_mb4_gbs64_4step_tw8_20260702_1900,provided table
+EP16 mbs4 4k gbs64,dedup-only,14.44,1.637x,4.02,2.764x,7.09,27.8%,0.89,-,qwen3vl_ep16_dedue_mb4_gbs64_4step_tw8_20260702_1916,"rank0+rank1 raw profile, 32 rank-steps"
+EP16 mbs4 4k gbs64,HierMoE step swap p4,14.04,1.684x,3.48,3.193x,7.63,24.8%,0.89,0.43,qwen3vl_ep16_hiermoe_step_pairs4_mb4_gbs64_4step_tw8_20260702_1928,"rank0+rank1 raw profile, 32 rank-steps"
+EP16 mbs4 4k gbs64,HierMoE step swap p8,14.15,1.671x,3.54,3.138x,7.57,25.0%,0.89,0.43,qwen3vl_ep16_hiermoe_step_pairs8_mb4_gbs64_4step_tw8_20260702_2255,"rank0+rank1 raw profile, 32 rank-steps"
+EP16 mbs4 4k gbs64,HierMoE layer swap p8,14.49,1.631x,3.50,3.174x,7.61,24.1%,0.89,0.62,qwen3vl_ep16_hiermoe_current_layer_pairs8_mb4_gbs64_4step_tw8_20260702_1938,"rank0+rank1 raw profile, 32 rank-steps"
+EP16 mbs4 4k gbs64,HierMoE layer swap p4,14.63,1.616x,3.56,3.121x,7.55,24.4%,0.89,0.63,qwen3vl_ep16_hiermoe_current_layer_pairs4_mb4_gbs64_4step_tw8_20260702_2240,"rank0+rank1 raw profile, 32 rank-steps"
+EP16 mbs4 4k gbs64,HierMoE (23b77f1) layer swap p1,14.80,1.597x,3.39,3.281x,7.72,22.9%,0.89,0.73,qwen3vl_ep16_23b77f1_layer_pairs1_mb4_gbs64_4step_cleanlog_20260710_1230,"rank0+rank1 clean profile, 32 rank-steps"
+EP16 mbs4 4k gbs64,HierMoE (current) layer swap p1,20.02,1.181x,5.93,1.875x,5.18,29.6%,0.89,0.77,qwen3vl_ep16_hiermoe_current_layer_pairs1_mb4_gbs64_4step_cleanlog_20260710_1200,"rank0+rank1 clean profile, 32 rank-steps"
+EP16 mbs4 4k gbs64,redundant-slot,15.15,1.560x,4.49,2.474x,6.62,29.6%,0.90,0.00,codex_reproduce_23b77f1_commit_ep16_20260707_013,"profile/tables, /24"
+EP16 mbs4 4k gbs64,当前进展,15.38,1.537x,4.53,2.453x,6.58,29.4%,-,-,qwen3vl_hiermoe_relibra_replica_ep16_mb4_gbs64_*,provided table
