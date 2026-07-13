@@ -255,9 +255,10 @@ class DiTTrainer:
         dit_config = build_config(args.model.config_path, **model_config)
         self.base.model_config = dit_config
         logger.info_rank0(f"Detected DiT model type: {dit_config.model_type}.")
-        self._build_condition_model(
-            condition_model_type=dit_config.condition_model_type,
-        )
+        with self.base.hiermoe_placement_disabled():
+            self._build_condition_model(
+                condition_model_type=dit_config.condition_model_type,
+            )
         if self.training_task == "offline_training" or self.training_task == "online_training":
             logger.info_rank0(f"Task: {self.training_task}, prepare dit model.")
             self.base.model = build_foundation_model(
@@ -441,7 +442,7 @@ class DiTTrainer:
     def forward_backward_step(self, micro_batch: Dict[str, torch.Tensor]) -> tuple:
         micro_batch = self.preforward(micro_batch)
         if self.training_task == "online_training" or self.training_task == "offline_embedding":
-            with torch.no_grad():
+            with torch.no_grad(), self.base.hiermoe_placement_disabled():
                 micro_batch = self.condition_model.get_condition(**micro_batch)
 
         if self.training_task == "offline_embedding":
@@ -451,9 +452,9 @@ class DiTTrainer:
             del micro_batch
             return 0.0, {}
 
-        with torch.no_grad():
+        with torch.no_grad(), self.base.hiermoe_placement_disabled():
             micro_batch = self.condition_model.process_condition(**micro_batch)
-        with self.base.model_fwd_context:
+        with self.base.model_fwd_context, self.base.hiermoe_layer_swap_forward():
             outputs = self.base.model(**micro_batch)
 
         loss: torch.Tensor

@@ -135,37 +135,38 @@ class TextDPOTrainer:
         args: VeOmniDPOArguments = self.base.args
         logger.info_rank0("Building frozen reference model for DPO")
 
-        self.reference_model = build_foundation_model(
-            config_path=args.model.config_path,
-            weights_path=args.model.model_path,
-            torch_dtype=args.dpo_config.refer_model_precision,
-            init_device=args.train.init_device,
-            ops_implementation=args.model.ops_implementation,
-        )
-
-        self.reference_model.requires_grad_(False)
-
         cpu_load_param_name = None
-        if hasattr(self.model, "get_parallel_plan"):
-            cpu_load_param_name = getattr(self.model.get_parallel_plan(), "cpu_load_param_name", None)
+        if hasattr(self.base.model, "get_parallel_plan"):
+            cpu_load_param_name = getattr(self.base.model.get_parallel_plan(), "cpu_load_param_name", None)
 
-        self.reference_model = build_parallelize_model(
-            self.reference_model,
-            init_device=args.train.init_device,
-            weights_path=args.model.model_path,
-            enable_reshard_after_forward=args.train.accelerator.fsdp_config.reshard_after_forward,
-            mixed_precision=MixedPrecisionConfig(enable=False),  # In reference model, we will not use mixed precision
-            enable_gradient_checkpointing=False,
-            basic_modules=list(
-                set(getattr(self.reference_model, "_no_split_modules", None) or []) | set(args.model.basic_modules)
-            ),
-            enable_reentrant=False,
-            enable_forward_prefetch=args.train.accelerator.fsdp_config.forward_prefetch,
-            enable_fsdp_offload=args.train.accelerator.fsdp_config.offload,
-            broadcast_model_weights_from_rank0=args.train.broadcast_model_weights_from_rank0,
-            cpu_load_param_name=cpu_load_param_name,
-            max_load_broadcast_size=args.train.accelerator.fsdp_config.max_load_broadcast_size,
-        )
+        with self.base.hiermoe_placement_disabled():
+            self.reference_model = build_foundation_model(
+                config_path=args.model.config_path,
+                weights_path=args.model.model_path,
+                torch_dtype=args.dpo_config.refer_model_precision,
+                init_device=args.train.init_device,
+                ops_implementation=args.model.ops_implementation,
+            )
+            self.reference_model.requires_grad_(False)
+            self.reference_model = build_parallelize_model(
+                self.reference_model,
+                init_device=args.train.init_device,
+                weights_path=args.model.model_path,
+                enable_reshard_after_forward=args.train.accelerator.fsdp_config.reshard_after_forward,
+                mixed_precision=MixedPrecisionConfig(
+                    enable=False
+                ),  # In reference model, we will not use mixed precision
+                enable_gradient_checkpointing=False,
+                basic_modules=list(
+                    set(getattr(self.reference_model, "_no_split_modules", None) or []) | set(args.model.basic_modules)
+                ),
+                enable_reentrant=False,
+                enable_forward_prefetch=args.train.accelerator.fsdp_config.forward_prefetch,
+                enable_fsdp_offload=args.train.accelerator.fsdp_config.offload,
+                broadcast_model_weights_from_rank0=args.train.broadcast_model_weights_from_rank0,
+                cpu_load_param_name=cpu_load_param_name,
+                max_load_broadcast_size=args.train.accelerator.fsdp_config.max_load_broadcast_size,
+            )
         self.reference_model.eval()
         helper.print_device_mem_info("VRAM usage after building reference model")
 
@@ -278,10 +279,14 @@ class TextDPOTrainer:
 
         micro_batch = self.base.preforward(micro_batch)
 
-        with torch.no_grad():
+        with torch.no_grad(), self.base.hiermoe_placement_disabled():
             ref_chosen_logps, ref_rejected_logps = self.concatenated_forward(self.reference_model, micro_batch)
 
-        with self.base.model_fwd_context, set_batch_invariant_mode(args.train.enable_batch_invariant_mode):
+        with (
+            self.base.model_fwd_context,
+            set_batch_invariant_mode(args.train.enable_batch_invariant_mode),
+            self.base.hiermoe_layer_swap_forward(),
+        ):
             policy_chosen_logps, policy_rejected_logps = self.concatenated_forward(self.base.model, micro_batch)
 
         losses, chosen_rewards, rejected_rewards = self.dpo_loss(

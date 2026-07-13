@@ -455,7 +455,7 @@ class HierMoEConfig:
     )
     expert_swap_max_pairs_per_layer: int = field(
         default=1,
-        metadata={"help": "Maximum disjoint expert pairs to swap per MoE layer at one swap boundary."},
+        metadata={"help": "Maximum disjoint expert pairs to swap per MoE layer; 0 disables swaps."},
     )
     redundant_slot_increment_per_device: int = field(
         default=0,
@@ -468,7 +468,7 @@ class HierMoEConfig:
     )
     max_slot_op_search_rounds: int = field(
         default=1,
-        metadata={"help": "Maximum greedy SWAP/COVER search rounds for HierMoE slot-level redundant expert layout."},
+        metadata={"help": "Maximum accepted replica placements per MoE layer; 0 disables replica planning."},
     )
     expert_swap_mode: Literal["step", "layer"] = field(
         default="step",
@@ -515,12 +515,12 @@ class HierMoEConfig:
     def __post_init__(self):
         if self.expert_swap_interval < 1:
             raise ValueError("train.hiermoe.expert_swap_interval must be >= 1.")
-        if self.expert_swap_max_pairs_per_layer < 1:
-            raise ValueError("train.hiermoe.expert_swap_max_pairs_per_layer must be >= 1.")
+        if self.expert_swap_max_pairs_per_layer < 0:
+            raise ValueError("train.hiermoe.expert_swap_max_pairs_per_layer must be >= 0.")
         if self.redundant_slot_increment_per_device < 0:
             raise ValueError("train.hiermoe.redundant_slot_increment_per_device must be >= 0.")
-        if self.max_slot_op_search_rounds < 1:
-            raise ValueError("train.hiermoe.max_slot_op_search_rounds must be >= 1.")
+        if self.max_slot_op_search_rounds < 0:
+            raise ValueError("train.hiermoe.max_slot_op_search_rounds must be >= 0.")
         if self.expert_swap_mode not in {"step", "layer"}:
             raise ValueError("train.hiermoe.expert_swap_mode must be 'step' or 'layer'.")
         if self.use_from_step != 0:
@@ -644,8 +644,8 @@ class TrainingArguments:
         self.world_size = int(os.getenv("WORLD_SIZE", 1))
 
         self._validate_accelerator()
-        self._validate_hiermoe()
         self._derive_batch_config()
+        self._validate_hiermoe()
         self._resolve_checkpoint_paths()
         self._resolve_profile()
 
@@ -710,6 +710,25 @@ class TrainingArguments:
         if self.hiermoe.enable and self.accelerator.ep_size <= 1:
             logger.warning_rank0(
                 "train.hiermoe.enable=true but ep_size <= 1; HierMoE will no-op to the original MoE path."
+            )
+        placement_enabled = bool(
+            self.hiermoe.enable
+            and self.hiermoe.token_dedup
+            and self.hiermoe.expert_swap
+            and self.accelerator.ep_size > 1
+            and (
+                self.hiermoe.expert_swap_max_pairs_per_layer > 0
+                or self.hiermoe.redundant_slot_increment_per_device > 0
+            )
+        )
+        if placement_enabled and self.accelerator.fsdp_config.offload:
+            raise ValueError(
+                "HierMoE swap/replica placement does not support train.accelerator.fsdp_config.offload=true."
+            )
+        if placement_enabled and self.hiermoe.expert_swap_mode == "layer" and self.gradient_accumulation_steps != 1:
+            raise ValueError(
+                "train.hiermoe.expert_swap_mode='layer' requires gradient_accumulation_steps == 1 so the "
+                "current-route placement remains fixed for the complete forward/backward pass."
             )
 
     def _derive_batch_config(self):

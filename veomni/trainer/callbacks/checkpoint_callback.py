@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
+import json
 import os
 from typing import TYPE_CHECKING
 
@@ -20,6 +22,7 @@ import torch.distributed as dist
 
 from ...checkpoint import CheckpointerBase, build_checkpointer
 from ...distributed.moe.hiermoe import (
+    assert_hiermoe_checkpoint_layout_compatible,
     assert_hiermoe_trainable_only_checkpoint_safe,
     hiermoe_state_dict,
     load_hiermoe_state_dict,
@@ -35,6 +38,60 @@ if TYPE_CHECKING:
 
 
 logger = helper.create_logger(__name__)
+_CHECKPOINT_PREFLIGHT_GROUP: dist.ProcessGroup | None = None
+
+
+def _checkpoint_preflight_group() -> dist.ProcessGroup:
+    global _CHECKPOINT_PREFLIGHT_GROUP
+
+    if "gloo" in str(dist.get_backend()).lower():
+        return dist.group.WORLD
+    if _CHECKPOINT_PREFLIGHT_GROUP is None:
+        _CHECKPOINT_PREFLIGHT_GROUP = dist.new_group(backend="gloo")
+    return _CHECKPOINT_PREFLIGHT_GROUP
+
+
+def _hiermoe_checkpoint_digest(state_dict: dict | None) -> bytes:
+    payload = json.dumps(state_dict or {}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).digest()
+
+
+def _raise_if_checkpoint_preflight_failed(
+    local_error: Exception | None,
+    *,
+    hiermoe_digest: bytes | None = None,
+) -> None:
+    if not dist.is_available() or not dist.is_initialized() or dist.get_world_size() <= 1:
+        if local_error is not None:
+            raise local_error
+        return
+
+    preflight_group = _checkpoint_preflight_group()
+    failed = torch.tensor([int(local_error is not None)], dtype=torch.int32, device="cpu")
+    dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=preflight_group)
+    if bool(failed.detach().cpu().item()):
+        if local_error is not None:
+            raise local_error
+        raise RuntimeError(
+            "Distributed checkpoint preflight failed on another rank; refusing to enter the collective DCP load."
+        )
+
+    if hiermoe_digest is None:
+        return
+    if len(hiermoe_digest) != hashlib.sha256().digest_size:
+        raise ValueError("HierMoE checkpoint metadata digest has an invalid length.")
+    local_digest = torch.tensor(list(hiermoe_digest), dtype=torch.uint8, device="cpu")
+    gathered = torch.empty(
+        (dist.get_world_size(group=preflight_group) * local_digest.numel(),),
+        dtype=torch.uint8,
+        device="cpu",
+    )
+    dist.all_gather_into_tensor(gathered, local_digest, group=preflight_group)
+    digest_rows = gathered.view(-1, local_digest.numel())
+    if not bool((digest_rows == digest_rows[0]).all().item()):
+        raise RuntimeError(
+            "HierMoE checkpoint placement metadata differs across ranks; refusing to enter the collective DCP load."
+        )
 
 
 class CheckpointerCallback(Callback):
@@ -81,10 +138,24 @@ class CheckpointerCallback(Callback):
             self.trainer.checkpointer.save_future.result()
 
         trainable_only = bool(getattr(args.model, "lora_config", None))
+        load_extra_state = getattr(self.trainer.checkpointer, "load_extra_state", None)
+        if callable(load_extra_state):
+            local_error: Exception | None = None
+            hiermoe_digest: bytes | None = None
+            try:
+                load_extra_state(args.train.checkpoint.load_path, state)
+                hiermoe_state = state["extra_state"].get("hiermoe")
+                assert_hiermoe_checkpoint_layout_compatible(hiermoe_state)
+                assert_hiermoe_trainable_only_checkpoint_safe(trainable_only, hiermoe_state, "load")
+                hiermoe_digest = _hiermoe_checkpoint_digest(hiermoe_state)
+            except Exception as exc:
+                local_error = exc
+            _raise_if_checkpoint_preflight_failed(local_error, hiermoe_digest=hiermoe_digest)
         self.trainer.checkpointer.load(
             args.train.checkpoint.load_path,
             state,
             trainable_only=trainable_only,
+            extra_state_preloaded=callable(load_extra_state),
         )
 
         self.trainer.state.global_step = state["extra_state"]["global_step"]

@@ -473,6 +473,7 @@ class DistributedCheckpointer(CheckpointerBase):
         process_group=None,
         storage_reader: Optional[FileSystemReader] = None,
         trainable_only: bool = False,
+        extra_state_preloaded: bool = False,
     ) -> Dict[str, Any]:
         """
         load training state from distributed checkpoint
@@ -486,6 +487,8 @@ class DistributedCheckpointer(CheckpointerBase):
                 resumes where the DCP only contains trainable adapter weights and the
                 frozen base must come from ``model.model_path``. Safe to enable when
                 the DCP is full (extra strictness is just dropped).
+            extra_state_preloaded: whether the caller already loaded and validated
+                rank-local extra state before entering the collective tensor load.
 
         return:
             state: state loaded
@@ -512,11 +515,19 @@ class DistributedCheckpointer(CheckpointerBase):
         )
         # Note: further per-param DTensor alignment and device fixes happen inside OptimizerState.load_state_dict
 
-        cls._load_extra_state(checkpoint_dir=checkpoint_dir, state=state)
+        if not extra_state_preloaded:
+            cls._load_extra_state(checkpoint_dir=checkpoint_dir, state=state)
 
         logger.info_rank0(f"Loaded checkpoint from {checkpoint_dir}")
 
         return state
+
+    @classmethod
+    def load_extra_state(cls, path: str, state: Dict[str, Any]) -> Dict[str, Any]:
+        """Load rank-local metadata before model and optimizer DCP tensors."""
+
+        cls._load_extra_state(checkpoint_dir=path, state=state)
+        return state["extra_state"]
 
     @classmethod
     def execute_save(

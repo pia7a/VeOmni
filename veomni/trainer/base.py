@@ -30,7 +30,7 @@ import json
 import warnings
 from abc import ABC
 from collections import defaultdict
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from typing import Any, Callable, Dict, List
 
@@ -59,9 +59,11 @@ from ..distributed.moe.hiermoe import (
     bind_hiermoe_model,
     bind_hiermoe_optimizer,
     configure_hiermoe,
+    disable_hiermoe_placement,
     maybe_log_hiermoe_metrics,
     maybe_run_hiermoe_expert_swap,
     set_hiermoe_layer_swap_forward_enabled,
+    set_hiermoe_route_capture_forward_enabled,
     set_hiermoe_step,
     sync_hiermoe_redundant_gradients,
 )
@@ -102,6 +104,16 @@ def _scalar_float(value: Any) -> float:
     if hasattr(value, "item"):
         return float(value.item())
     return float(value)
+
+
+def _hiermoe_gradient_bytes_per_element(mixed_precision) -> int:
+    dtype_name = (
+        mixed_precision.reduce_dtype or mixed_precision.param_dtype or "float32"
+        if mixed_precision.enable
+        else "bfloat16"
+    )
+    dtype = getattr(torch, dtype_name or "float32")
+    return torch.empty((), dtype=dtype).element_size()
 
 
 def _collect_muon_kwargs(optimizer_cfg) -> Dict[str, Any]:
@@ -251,10 +263,14 @@ class BaseTrainer(Stateful, ABC):
             async_enabled=self.args.train.accelerator.enable_async,
         )
         ps = get_parallel_state()
+        mixed_precision = self.args.train.accelerator.fsdp_config.mixed_precision
         configure_hiermoe(
             self.args.train.hiermoe,
             ep_group=ps.ep_group if getattr(ps, "ep_enabled", False) else None,
             ep_fsdp_size=ps.ep_fsdp_size if getattr(ps, "ep_enabled", False) else 1,
+            activation_checkpointing_enabled=self.args.train.gradient_checkpointing.enable,
+            fsdp_offload_enabled=self.args.train.accelerator.fsdp_config.offload,
+            gradient_bytes_per_element=_hiermoe_gradient_bytes_per_element(mixed_precision),
         )
 
         # Set random seed
@@ -547,6 +563,7 @@ class BaseTrainer(Stateful, ABC):
         self.evaluate_callback.on_step_begin(self.state, micro_batches=micro_batches)
 
     def on_step_end(self, loss=None, loss_dict=None, grad_norm=None):
+        self.run_hiermoe_expert_swap()
         maybe_log_hiermoe_metrics(self.state.global_step)
         self.environ_meter_callback.on_step_end(self.state, loss=loss, loss_dict=loss_dict, grad_norm=grad_norm)
         self.tqdm_callback.on_step_end(self.state, loss=loss, loss_dict=loss_dict, grad_norm=grad_norm)
@@ -559,11 +576,28 @@ class BaseTrainer(Stateful, ABC):
 
     def run_hiermoe_expert_swap(self) -> None:
         hiermoe_config = self.args.train.hiermoe
-        if hiermoe_config.expert_swap_mode != "step":
+        trainer_step = int(self.state.global_step)
+        if getattr(self, "_hiermoe_last_swap_step", -1) == trainer_step:
             return
+        placement_step = max(0, trainer_step - 1)
         with self._full_profile_range("hiermoe_expert_swap"):
             if hiermoe_config.enable and hiermoe_config.expert_swap:
-                maybe_run_hiermoe_expert_swap(self.state.global_step)
+                maybe_run_hiermoe_expert_swap(placement_step)
+        self._hiermoe_last_swap_step = trainer_step
+
+    @contextmanager
+    def hiermoe_layer_swap_forward(self):
+        previous_swap = set_hiermoe_layer_swap_forward_enabled(True)
+        previous_capture = set_hiermoe_route_capture_forward_enabled(True)
+        try:
+            yield
+        finally:
+            set_hiermoe_route_capture_forward_enabled(previous_capture)
+            set_hiermoe_layer_swap_forward_enabled(previous_swap)
+
+    @staticmethod
+    def hiermoe_placement_disabled():
+        return disable_hiermoe_placement()
 
     def sync_hiermoe_redundant_gradients(self) -> None:
         hiermoe_config = self.args.train.hiermoe
@@ -572,8 +606,7 @@ class BaseTrainer(Stateful, ABC):
             and hiermoe_config.expert_swap
             and hiermoe_config.redundant_slot_increment_per_device > 0
         ):
-            with self._full_profile_range("hiermoe_redundant_grad_sync"):
-                sync_hiermoe_redundant_gradients()
+            sync_hiermoe_redundant_gradients()
 
     def preforward(self, micro_batch: List[Dict[str, Any]]) -> Dict[str, Any]:
         """Preprocess micro batches before forward pass.
@@ -614,12 +647,12 @@ class BaseTrainer(Stateful, ABC):
             micro_batch = self.preforward(micro_batch)
 
         with self._full_profile_range("forward"):
-            with self.model_fwd_context, set_batch_invariant_mode(self.args.train.enable_batch_invariant_mode):
-                set_hiermoe_layer_swap_forward_enabled(True)
-                try:
-                    outputs: ModelOutput = self.model(**micro_batch, use_cache=False)
-                finally:
-                    set_hiermoe_layer_swap_forward_enabled(False)
+            with (
+                self.model_fwd_context,
+                set_batch_invariant_mode(self.args.train.enable_batch_invariant_mode),
+                self.hiermoe_layer_swap_forward(),
+            ):
+                outputs: ModelOutput = self.model(**micro_batch, use_cache=False)
 
         loss: torch.Tensor
         loss_dict: Dict[str, torch.Tensor]

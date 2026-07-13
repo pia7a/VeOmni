@@ -15,12 +15,15 @@
 from .all_to_all import RankDedupDispatchContext, rank_dedup_combine, rank_dedup_dispatch
 from .metrics import flush_hiermoe_metrics, peek_hiermoe_metrics, record_hiermoe_metrics
 from .state import (
+    assert_hiermoe_checkpoint_layout_compatible,
     assert_hiermoe_trainable_only_checkpoint_safe,
     bind_hiermoe_model,
     bind_hiermoe_optimizer,
     configure_hiermoe,
+    disable_hiermoe_placement,
     get_hiermoe_expert_layer_key,
     get_hiermoe_expert_layer_key_from_params,
+    get_hiermoe_redundant_grad_norm_masks,
     get_hiermoe_state,
     hiermoe_active,
     hiermoe_has_non_identity_placement,
@@ -30,6 +33,7 @@ from .state import (
     maybe_log_hiermoe_metrics,
     maybe_run_hiermoe_expert_swap,
     set_hiermoe_layer_swap_forward_enabled,
+    set_hiermoe_route_capture_forward_enabled,
     set_hiermoe_step,
     sync_hiermoe_redundant_gradients,
 )
@@ -37,13 +41,16 @@ from .state import (
 
 __all__ = [
     "RankDedupDispatchContext",
+    "assert_hiermoe_checkpoint_layout_compatible",
     "assert_hiermoe_trainable_only_checkpoint_safe",
     "bind_hiermoe_model",
     "bind_hiermoe_optimizer",
     "configure_hiermoe",
+    "disable_hiermoe_placement",
     "flush_hiermoe_metrics",
     "get_hiermoe_expert_layer_key",
     "get_hiermoe_expert_layer_key_from_params",
+    "get_hiermoe_redundant_grad_norm_masks",
     "get_hiermoe_state",
     "hiermoe_active",
     "hiermoe_has_non_identity_placement",
@@ -57,6 +64,7 @@ __all__ = [
     "rank_dedup_dispatch",
     "record_hiermoe_metrics",
     "set_hiermoe_layer_swap_forward_enabled",
+    "set_hiermoe_route_capture_forward_enabled",
     "set_hiermoe_step",
     "sync_hiermoe_redundant_gradients",
 ]

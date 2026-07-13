@@ -70,6 +70,7 @@ class CheckpointerBase(ABC):
         path: str,
         state: Dict[str, Any],
         trainable_only: bool = False,
+        extra_state_preloaded: bool = False,
     ):
         return
 

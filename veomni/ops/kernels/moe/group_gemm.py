@@ -668,7 +668,21 @@ def group_gemm_fused_moe_forward(
                 raise ValueError("EP requires split fc1 weights (fc1_1_weight and fc1_2_weight).")
         if hiermoe_active():
             state = get_hiermoe_state()
-            record_metrics = state is not None and state.current_step % state.log_interval == 0
+            placement_manager = (
+                state.expert_swap_manager
+                if (
+                    state is not None
+                    and state.placement_mapping_enabled
+                    and state.expert_swap_manager is not None
+                    and state.expert_swap_manager.placement_planning_enabled()
+                    and layer_key is not None
+                )
+                else None
+            )
+            capture_placement_timing = placement_manager is not None and state.layer_swap_forward_enabled
+            record_metrics = (
+                state is not None and state.layer_swap_forward_enabled and state.current_step % state.log_interval == 0
+            )
             record_wall_metrics = record_metrics and state.debug_validate
             baseline_original_all_to_all_ms = None
             if state is not None and state.debug_validate:
@@ -699,6 +713,23 @@ def group_gemm_fused_moe_forward(
                     synchronize_accelerator()
                 baseline_original_all_to_all_ms = (time.perf_counter() - baseline_start) * 1000.0
 
+            placement_already_applied = False
+            if (
+                placement_manager is not None
+                and state.expert_swap_mode == "layer"
+                and state.layer_swap_forward_enabled
+            ):
+                assert layer_key is not None
+                state.expert_swap_pair = placement_manager.maybe_swap_layer_on_routing(
+                    layer_key=layer_key,
+                    selected_experts=selected_experts,
+                    hidden_size=hidden_states.shape[-1],
+                    bytes_per_element=hidden_states.element_size(),
+                    step=state.current_step,
+                )
+                placement_already_applied = True
+
+            placement_dispatch_start = placement_manager.placement_timing_event() if capture_placement_timing else None
             dispatch_start = time.perf_counter() if record_wall_metrics else None
             region_start = _moe_timing_event() if timing_record is not None else None
             with moe_timing_context(timing_record, component="all_to_all", section="hiermoe_pre_all_to_all"):
@@ -709,7 +740,9 @@ def group_gemm_fused_moe_forward(
                     num_experts=num_experts,
                     ep_group=get_parallel_state().ep_group,
                     layer_key=layer_key,
+                    placement_already_applied=placement_already_applied,
                 )
+            placement_dispatch_end = placement_manager.placement_timing_event() if capture_placement_timing else None
             dispatch_ms = (time.perf_counter() - dispatch_start) * 1000.0 if dispatch_start is not None else None
             region_end = _moe_timing_event() if timing_record is not None else None
             record_moe_timing_span(
@@ -720,6 +753,14 @@ def group_gemm_fused_moe_forward(
                 start_event=region_start,
                 end_event=region_end,
             )
+            if capture_placement_timing:
+                assert layer_key is not None
+                assert placement_manager is not None
+                placement_manager.record_dispatch_statistics(
+                    layer_key=layer_key,
+                    step=state.current_step,
+                    dispatch_context=hiermoe_ctx,
+                )
 
             cumsum = torch.cumsum(tokens_per_local_expert, dim=0).to(permute_tokens.device)
             active_local_experts = int(tokens_per_local_expert.numel())
@@ -730,6 +771,7 @@ def group_gemm_fused_moe_forward(
                 else:
                     fc1_1_weight = fc1_1_weight[:active_local_experts]
                     fc1_2_weight = fc1_2_weight[:active_local_experts]
+            placement_compute_start = placement_manager.placement_timing_event() if capture_placement_timing else None
             expert_start = time.perf_counter() if record_wall_metrics else None
             if fc1_1_2_weight is not None:
                 with moe_timing_context(timing_record, component="expert_compute", section="hiermoe_expert_compute"):
@@ -749,11 +791,14 @@ def group_gemm_fused_moe_forward(
                         fc2_weight,
                     )
             expert_ms = (time.perf_counter() - expert_start) * 1000.0 if expert_start is not None else None
+            placement_compute_end = placement_manager.placement_timing_event() if capture_placement_timing else None
 
+            placement_combine_start = placement_manager.placement_timing_event() if capture_placement_timing else None
             combine_start = time.perf_counter() if record_wall_metrics else None
             region_start = _moe_timing_event() if timing_record is not None else None
             with moe_timing_context(timing_record, component="all_to_all", section="hiermoe_post_all_to_all"):
                 final_hidden_states = rank_dedup_combine(final_permute_tokens, hiermoe_ctx)
+            placement_combine_end = placement_manager.placement_timing_event() if capture_placement_timing else None
             combine_ms = (time.perf_counter() - combine_start) * 1000.0 if combine_start is not None else None
             region_end = _moe_timing_event() if timing_record is not None else None
             record_moe_timing_span(
@@ -781,6 +826,25 @@ def group_gemm_fused_moe_forward(
                     metrics["local_expert_compute_wall_ms"] = float(expert_ms or 0.0)
                     metrics["baseline_original_all_to_all_ms"] = float(baseline_original_all_to_all_ms or 0.0)
                 record_hiermoe_metrics(metrics)
+            if capture_placement_timing:
+                assert layer_key is not None
+                assert placement_manager is not None
+                assert placement_dispatch_start is not None and placement_dispatch_end is not None
+                assert placement_compute_start is not None and placement_compute_end is not None
+                assert placement_combine_start is not None and placement_combine_end is not None
+                placement_manager.record_layer_timing(
+                    layer_key=layer_key,
+                    step=state.current_step,
+                    selected_experts=selected_experts,
+                    tokens_per_local_expert=tokens_per_local_expert,
+                    dispatch_start=placement_dispatch_start,
+                    dispatch_end=placement_dispatch_end,
+                    compute_start=placement_compute_start,
+                    compute_end=placement_compute_end,
+                    combine_start=placement_combine_start,
+                    combine_end=placement_combine_end,
+                    selected_dim=hiermoe_ctx.selected_dim,
+                )
             _finish_moe_timing(timing_record)
             return final_hidden_states
         expert_mask = torch.nn.functional.one_hot(selected_experts, num_classes=num_experts).permute(2, 1, 0)

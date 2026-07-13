@@ -22,6 +22,7 @@ from ....utils.device import get_device_id, get_device_type
 from ....utils.import_utils import is_torch_npu_available
 from ..comm import all_to_all, all_to_all_pair
 from ..timing import current_moe_timing_context, moe_timing_event, record_moe_timing_span
+from .oracle import maybe_capture_route_snapshot, route_capture_enabled
 from .state import get_hiermoe_state
 
 
@@ -1622,6 +1623,7 @@ def rank_dedup_dispatch(
     num_experts: int,
     ep_group: dist.ProcessGroup | None,
     layer_key: str | None = None,
+    placement_already_applied: bool = False,
 ) -> tuple[torch.Tensor, RankDedupDispatchContext, torch.Tensor]:
     hidden_states = hidden_states.reshape(-1, hidden_states.shape[-1])
     ep_size = dist.get_world_size(ep_group) if ep_group is not None else 1
@@ -1632,7 +1634,12 @@ def rank_dedup_dispatch(
     state = get_hiermoe_state()
     physical_experts = selected_experts
     dispatch_num_experts = num_experts
-    if state is not None and state.expert_swap and state.expert_swap_manager is not None:
+    if (
+        state is not None
+        and state.placement_mapping_enabled
+        and state.expert_swap
+        and state.expert_swap_manager is not None
+    ):
         if layer_key is None:
             raise RuntimeError(
                 "train.hiermoe.expert_swap=true requires fused MoE dispatch to pass a registered layer_key. "
@@ -1644,7 +1651,7 @@ def rank_dedup_dispatch(
                 f"train.hiermoe.expert_swap=true received unregistered MoE layer_key={layer_key!r}. "
                 "Expert Swap cannot safely map logical experts to physical placement for this layer."
             )
-        if state.expert_swap_mode == "layer" and state.layer_swap_forward_enabled:
+        if state.expert_swap_mode == "layer" and state.layer_swap_forward_enabled and not placement_already_applied:
             state.expert_swap_pair = state.expert_swap_manager.maybe_swap_layer_on_routing(
                 layer_key=layer_key,
                 selected_experts=selected_experts,
@@ -1652,13 +1659,15 @@ def rank_dedup_dispatch(
                 bytes_per_element=hidden_states.element_size(),
                 step=state.current_step,
             )
-        else:
+        elif state.layer_swap_forward_enabled and not placement_already_applied:
             state.expert_swap_manager.record_routing(
                 layer_key=layer_key,
                 selected_experts=selected_experts,
                 hidden_size=hidden_states.shape[-1],
                 bytes_per_element=hidden_states.element_size(),
+                step=state.current_step,
             )
+            state.expert_swap_manager.mark_route_step(layer_key, state.current_step)
         physical_experts = state.expert_swap_manager.map_logical_to_physical(layer_key, selected_experts)
         dispatch_num_experts = state.expert_swap_manager.num_physical_slots(layer_key, num_experts)
     num_local_experts = dispatch_num_experts // ep_size
@@ -1669,6 +1678,40 @@ def rank_dedup_dispatch(
         bytes_per_element=hidden_states.element_size(),
         group=ep_group,
     )
+    if state is not None and state.expert_swap_manager is not None and layer_key is not None:
+        layer = state.expert_swap_manager.layers.get(layer_key)
+        if layer is not None and layer.last_plan is not None and layer.last_planned_step == state.current_step:
+            selected_dim = int(layer.last_plan.final_cost.selected_dim)
+    if (
+        state is not None
+        and state.placement_mapping_enabled
+        and state.route_capture_forward_enabled
+        and route_capture_enabled()
+    ):
+        capture_mapping = None
+        if state.expert_swap_manager is not None and layer_key is not None:
+            layer = state.expert_swap_manager.layers.get(layer_key)
+            if layer is not None and layer.slot_layout_enabled:
+                raise RuntimeError(
+                    "HierMoE route-oracle capture requires a baseline run without redundant expert slots."
+                )
+            if layer is not None:
+                capture_mapping = layer.logical_to_physical
+        maybe_capture_route_snapshot(
+            selected_experts=selected_experts,
+            num_experts=num_experts,
+            hidden_size=hidden_states.shape[-1],
+            bytes_per_element=hidden_states.element_size(),
+            ep_group=ep_group,
+            hierarchy=state.hierarchy,
+            layer_key=layer_key,
+            step=state.current_step,
+            logical_to_physical=capture_mapping,
+            smooth_max_gamma=(
+                state.expert_swap_manager.smooth_max_gamma if state.expert_swap_manager is not None else 10.0
+            ),
+            selected_dim=selected_dim,
+        )
     hierarchical3d_sizes = _hierarchical3d_sizes(ep_size, selected_dim)
     if hierarchical3d_sizes is not None:
         intra_size, mid_size = hierarchical3d_sizes

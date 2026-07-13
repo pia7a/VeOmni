@@ -85,6 +85,9 @@ def extra_parallel_fsdp2_clip_grad_norm(
     - Use a single global clip coefficient for both groups.
     """
     ps = get_parallel_state()
+    from ..moe.hiermoe import get_hiermoe_redundant_grad_norm_masks
+
+    grad_row_masks = get_hiermoe_redundant_grad_norm_masks()
     fsdp_group = ps.fsdp_group
     extra_parallel_group = {
         para: ps.extra_parallel_group(para) if ps.extra_parallel_enabled(para) else None
@@ -112,6 +115,7 @@ def extra_parallel_fsdp2_clip_grad_norm(
         params=non_extra_parallel_params,
         norm_type=norm_type,
         reduce_groups=[("fsdp", fsdp_group)],
+        grad_row_masks=grad_row_masks,
     )
     logger.debug_rank0(f"non_extra_parallel total grad norm: {non_extra_parallel_total}")
 
@@ -134,14 +138,12 @@ def extra_parallel_fsdp2_clip_grad_norm(
                     (f"{para}_fsdp", extra_parallel_fsdp_group[para]),
                     (f"{para}", extra_parallel_group[para]),
                 ],
+                grad_row_masks=grad_row_masks,
             )
             extra_parallel_total[para] = para_total
             logger.debug_rank0(f"{para} total grad norm: {para_total}")
 
-    if math.isinf(norm_type):
-        total_norm = torch.maximum(non_extra_parallel_total, *extra_parallel_total.values())
-    else:
-        total_norm = _finalize_total_norm(non_extra_parallel_total + sum(extra_parallel_total.values()), norm_type)
+    total_norm = _combine_reduced_norm_totals(non_extra_parallel_total, extra_parallel_total, norm_type)
 
     _raise_if_nonfinite(total_norm, norm_type, error_if_nonfinite)
 
@@ -151,6 +153,16 @@ def extra_parallel_fsdp2_clip_grad_norm(
     torch.nn.utils.clip_grads_with_norm_(non_extra_parallel_params, max_norm, total_norm, foreach=foreach)
 
     return total_norm
+
+
+def _combine_reduced_norm_totals(
+    non_extra_parallel_total: torch.Tensor,
+    extra_parallel_totals: dict[str, torch.Tensor],
+    norm_type: float,
+) -> torch.Tensor:
+    if math.isinf(norm_type):
+        return torch.stack((non_extra_parallel_total, *extra_parallel_totals.values())).amax()
+    return _finalize_total_norm(non_extra_parallel_total + sum(extra_parallel_totals.values()), norm_type)
 
 
 def _finalize_total_norm(total_norm_or_pth_sum: torch.Tensor, norm_type: float) -> torch.Tensor:
@@ -171,15 +183,38 @@ def _raise_if_nonfinite(total_norm: torch.Tensor, norm_type: float, error_if_non
 
 
 # compute local sum of param gard norm
-def _local_pth_sum(params: List[torch.nn.Parameter], p: float) -> torch.Tensor:
-    grads = [p.grad for p in params if p.grad is not None]
+def _local_grad_for_norm(
+    param: torch.nn.Parameter,
+    grad_row_masks: dict[int, torch.Tensor] | None,
+) -> torch.Tensor | None:
+    grad = param.grad
+    if grad is None:
+        return None
+    grad_local = grad.to_local() if isinstance(grad, DTensor) else grad
+    mask = None if grad_row_masks is None else grad_row_masks.get(id(param))
+    if mask is not None:
+        if grad_local.ndim == 0 or int(mask.numel()) != int(grad_local.shape[0]):
+            raise RuntimeError(
+                "HierMoE gradient-norm mask does not match the local expert-slot dimension: "
+                f"mask={tuple(mask.shape)}, grad={tuple(grad_local.shape)}."
+            )
+        grad_local = grad_local[mask.to(device=grad_local.device)]
+    return grad_local.detach().to(torch.float32)
+
+
+def _local_pth_sum(
+    params: List[torch.nn.Parameter],
+    p: float,
+    grad_row_masks: dict[int, torch.Tensor] | None = None,
+) -> torch.Tensor:
     grads_local = [
-        g.to_local().detach().to(torch.float32) if isinstance(g, DTensor) else g.detach().to(torch.float32)
-        for g in grads
+        grad_local for param in params if (grad_local := _local_grad_for_norm(param, grad_row_masks)) is not None
     ]
 
     reduce_device = torch.device(get_device_type())
     res = torch.tensor(0.0, device=reduce_device, dtype=torch.float32)
+    if not grads_local:
+        return res
     with torch.no_grad():
         grouped_grads_local = _group_tensors_by_device_and_dtype([grads_local])
         for (device, _), ([device_grads_local], _) in grouped_grads_local.items():
@@ -193,20 +228,19 @@ def _local_pth_sum(params: List[torch.nn.Parameter], p: float) -> torch.Tensor:
     return res
 
 
-def _local_max(params: List[torch.nn.Parameter]) -> torch.Tensor:
+def _local_max(
+    params: List[torch.nn.Parameter],
+    grad_row_masks: dict[int, torch.Tensor] | None = None,
+) -> torch.Tensor:
     reduce_device = torch.device(get_device_type())
     mx = None
-    for q in params:
-        g = q.grad
-        if g is None:
+    for param in params:
+        grad_local = _local_grad_for_norm(param, grad_row_masks)
+        if grad_local is None or grad_local.numel() == 0:
             continue
-        if isinstance(g, DTensor):
-            g_local = g.to_local()
-        else:
-            g_local = g
         if mx is None:
             mx = torch.tensor(0.0, device=reduce_device, dtype=torch.float32)
-        gn = torch.max(torch.abs(g_local.detach().to(torch.float32)))
+        gn = torch.max(torch.abs(grad_local))
         mx = torch.maximum(mx, gn.to(reduce_device))
     if mx is None:
         mx = torch.tensor(0.0, device=reduce_device, dtype=torch.float32)
@@ -217,6 +251,7 @@ def _fsdp2_reduce_group(
     params: List[torch.nn.Parameter],
     norm_type: float,
     reduce_groups: List[tuple[str, dist.ProcessGroup | None]],
+    grad_row_masks: dict[int, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Compute local group statistic and reduce over provided groups.
 
@@ -224,14 +259,14 @@ def _fsdp2_reduce_group(
     For inf, returns the globally-reduced max.
     """
     if math.isinf(norm_type):
-        val = _local_max(params)
+        val = _local_max(params, grad_row_masks)
         for _, group in reduce_groups:
             if group is not None:
                 dist.all_reduce(val, op=dist.ReduceOp.MAX, group=group)
         return val
     else:
         p = float(norm_type)
-        val = _local_pth_sum(params, p)
+        val = _local_pth_sum(params, p, grad_row_masks)
         logger.debug_rank0(f"local total grad norm: {val}. ProcessGroups to sum {reduce_groups}")
         for name, group in reduce_groups:
             if group is not None:
