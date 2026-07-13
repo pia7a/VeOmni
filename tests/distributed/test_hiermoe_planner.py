@@ -1,0 +1,577 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+
+import hashlib
+import json
+import os
+from pathlib import Path
+
+import pytest
+import torch
+
+from veomni.distributed.moe.hiermoe.oracle import load_route_snapshot
+from veomni.distributed.moe.hiermoe.perf_model import HierMoEPerfModel
+from veomni.distributed.moe.hiermoe.planner import (
+    CurrentRoutePlanner,
+    assign_tokens_to_copies,
+    plan_routes_by_rank,
+)
+from veomni.distributed.moe.hiermoe.topology import Hierarchy
+
+
+def _hierarchy(ep_size: int, group_sizes: tuple[int, ...] | None = None) -> Hierarchy:
+    return Hierarchy(ep_size=ep_size, group_sizes=group_sizes or (ep_size,), source="test")
+
+
+def _identity_layout(ep_size: int, experts_per_rank: int, extra_slots: int = 0):
+    slots_per_rank = experts_per_rank + extra_slots
+    layout = torch.full((ep_size * slots_per_rank,), -1, dtype=torch.long)
+    owners = torch.empty((ep_size * experts_per_rank,), dtype=torch.long)
+    for logical in range(ep_size * experts_per_rank):
+        rank, local = divmod(logical, experts_per_rank)
+        slot = rank * slots_per_rank + local
+        layout[slot] = logical
+        owners[logical] = slot
+    return layout, owners, slots_per_rank
+
+
+def test_token_to_copy_prefers_an_already_needed_rank():
+    layout, _owners, slots_per_rank = _identity_layout(2, 2, extra_slots=1)
+    layout[5] = 0
+    selected = torch.tensor([[0, 2], [0, 1]])
+
+    physical = assign_tokens_to_copies(
+        selected,
+        layout,
+        slots_per_rank=slots_per_rank,
+        source_ranks=0,
+        hierarchy_group_sizes=(2,),
+        max_copies=2,
+    )
+
+    assert physical[0, 0].item() == 5
+    assert physical[1, 0].item() == 0
+
+
+def test_token_to_copy_existing_rank_priority_is_strict():
+    layout, owners, slots_per_rank = _identity_layout(4, 1, extra_slots=1)
+    layout[7] = 0  # rank 3 is farther from source rank 0, but expert 3 already requires it.
+
+    physical = assign_tokens_to_copies(
+        torch.tensor([[0, 3]]),
+        layout,
+        slots_per_rank=slots_per_rank,
+        source_ranks=0,
+        hierarchy_group_sizes=(2, 4),
+        owner_slots=owners,
+        max_copies=2,
+    )
+
+    assert physical[0, 0].item() == 7
+
+
+def test_token_to_copy_prefers_the_nearer_hierarchy_then_is_deterministic():
+    layout, _owners, slots_per_rank = _identity_layout(4, 1, extra_slots=1)
+    layout[5] = 0  # rank 2 copy; owner rank 0 is nearer to source rank 1.
+    selected = torch.tensor([[0], [0], [0]])
+
+    first = assign_tokens_to_copies(
+        selected,
+        layout,
+        slots_per_rank=slots_per_rank,
+        source_ranks=1,
+        hierarchy_group_sizes=(2, 4),
+        step=7,
+        layer_seed=19,
+        max_copies=2,
+    )
+    second = assign_tokens_to_copies(
+        selected,
+        layout,
+        slots_per_rank=slots_per_rank,
+        source_ranks=1,
+        hierarchy_group_sizes=(2, 4),
+        step=7,
+        layer_seed=19,
+        max_copies=2,
+    )
+
+    assert torch.equal(first, second)
+    assert torch.equal(first, torch.zeros_like(first))
+
+
+def test_token_to_copy_uses_deterministic_hash_for_equal_locality():
+    layout, owners, slots_per_rank = _identity_layout(4, 1, extra_slots=1)
+    layout[3] = 0  # rank 1 copy; ranks 0 and 1 are equally distant from source rank 2.
+    selected = torch.zeros((256, 1), dtype=torch.long)
+
+    first = assign_tokens_to_copies(
+        selected,
+        layout,
+        slots_per_rank=slots_per_rank,
+        source_ranks=2,
+        hierarchy_group_sizes=(2, 4),
+        owner_slots=owners,
+        step=7,
+        layer_seed=19,
+        max_copies=2,
+    )
+    second = assign_tokens_to_copies(
+        selected,
+        layout,
+        slots_per_rank=slots_per_rank,
+        source_ranks=2,
+        hierarchy_group_sizes=(2, 4),
+        owner_slots=owners,
+        step=7,
+        layer_seed=19,
+        max_copies=2,
+    )
+
+    assert torch.equal(first, second)
+    assert set(first.flatten().tolist()) == {0, 3}
+
+
+def test_replay_token_to_copy_matches_rank_local_runtime_ordinals():
+    layout, owners, slots_per_rank = _identity_layout(4, 1, extra_slots=1)
+    layout[3] = 0
+    routes_by_rank = (
+        torch.empty((0, 1), dtype=torch.long),
+        torch.empty((0, 1), dtype=torch.long),
+        torch.zeros((7, 1), dtype=torch.long),
+        torch.zeros((7, 1), dtype=torch.long),
+    )
+    runtime = torch.cat(
+        [
+            assign_tokens_to_copies(
+                routes,
+                layout,
+                slots_per_rank=slots_per_rank,
+                source_ranks=rank,
+                hierarchy_group_sizes=(2, 4),
+                owner_slots=owners,
+                step=7,
+                layer_seed=19,
+                max_copies=2,
+            )
+            for rank, routes in enumerate(routes_by_rank)
+        ]
+    )
+    replay_routes = torch.cat(routes_by_rank)
+    replay_sources = torch.cat(
+        [torch.full((routes.shape[0],), rank, dtype=torch.long) for rank, routes in enumerate(routes_by_rank)]
+    )
+    local_ordinals = torch.cat([torch.arange(routes.shape[0], dtype=torch.long) for routes in routes_by_rank])
+    replay = assign_tokens_to_copies(
+        replay_routes,
+        layout,
+        slots_per_rank=slots_per_rank,
+        source_ranks=replay_sources,
+        hierarchy_group_sizes=(2, 4),
+        owner_slots=owners,
+        token_ordinals=local_ordinals,
+        step=7,
+        layer_seed=19,
+        max_copies=2,
+    )
+
+    torch.testing.assert_close(replay, runtime)
+
+
+def test_cost_deduplicates_communication_but_not_compute():
+    layout, owners, slots_per_rank = _identity_layout(2, 2)
+    routes = (torch.tensor([[0, 1]]), torch.empty((0, 2), dtype=torch.long))
+    plan = plan_routes_by_rank(
+        routes,
+        layout,
+        owners,
+        hierarchy=_hierarchy(2),
+        perf_model=HierMoEPerfModel.default(),
+        hidden_size=1,
+        bytes_per_element=1,
+        slots_per_rank=slots_per_rank,
+        max_swaps=0,
+        max_replicas=0,
+        communication_scale=1.0,
+        forward_compute_per_assignment=1.0,
+    )
+
+    # Both assignments execute on rank 0, while rank-level communication sees
+    # one duplicate-free token for that rank.
+    assert plan.baseline_cost.compute == pytest.approx(6.0)
+    assert plan.baseline_cost.communication_model_units == pytest.approx(12.0)
+
+
+def test_swap_statistics_keep_duplicate_assignments_in_compute_cost():
+    layout, owners, slots_per_rank = _identity_layout(2, 1)
+    routes = (torch.tensor([[0, 0]]), torch.empty((0, 2), dtype=torch.long))
+    plan = plan_routes_by_rank(
+        routes,
+        layout,
+        owners,
+        hierarchy=_hierarchy(2),
+        perf_model=HierMoEPerfModel.default(),
+        hidden_size=1,
+        bytes_per_element=1,
+        slots_per_rank=slots_per_rank,
+        max_swaps=1,
+        max_replicas=0,
+        communication_scale=0.0,
+        forward_compute_per_assignment=1.0,
+    )
+
+    assert plan.baseline_cost.compute == pytest.approx(6.0)
+
+
+def test_swap_uses_compute_bottleneck_and_stops_on_non_improvement():
+    layout, owners, slots_per_rank = _identity_layout(2, 2)
+    routes = (
+        torch.tensor([[0]] * 10 + [[1]] * 8),
+        torch.tensor([[2], [3]]),
+    )
+    plan = plan_routes_by_rank(
+        routes,
+        layout,
+        owners,
+        hierarchy=_hierarchy(2),
+        perf_model=HierMoEPerfModel.default(),
+        hidden_size=1,
+        bytes_per_element=1,
+        slots_per_rank=slots_per_rank,
+        max_swaps=4,
+        max_replicas=0,
+        communication_scale=0.0,
+        forward_compute_per_assignment=1.0,
+    )
+
+    assert plan.swap_rounds == 1
+    assert plan.swaps[0].src_logical == 0
+    assert plan.swaps[0].dst_logical in {2, 3}
+    assert plan.final_cost.compute < plan.baseline_cost.compute
+
+
+def test_equal_cost_keeps_no_op():
+    layout, owners, slots_per_rank = _identity_layout(2, 2)
+    routes = (torch.tensor([[0], [1]]), torch.tensor([[2], [3]]))
+    plan = plan_routes_by_rank(
+        routes,
+        layout,
+        owners,
+        hierarchy=_hierarchy(2),
+        perf_model=HierMoEPerfModel.default(),
+        hidden_size=1,
+        bytes_per_element=1,
+        slots_per_rank=slots_per_rank,
+        max_swaps=2,
+        max_replicas=0,
+        communication_scale=0.0,
+        forward_compute_per_assignment=1.0,
+    )
+
+    assert plan.actions == ()
+    assert plan.final_layout == plan.initial_layout
+
+
+def test_replica_splits_non_deduplicated_compute_by_source_rank():
+    layout, owners, slots_per_rank = _identity_layout(2, 2, extra_slots=1)
+    routes = (torch.tensor([[0]] * 5), torch.tensor([[0]] * 5))
+    plan = plan_routes_by_rank(
+        routes,
+        layout,
+        owners,
+        hierarchy=_hierarchy(2),
+        perf_model=HierMoEPerfModel.default(),
+        hidden_size=1,
+        bytes_per_element=1,
+        slots_per_rank=slots_per_rank,
+        max_swaps=0,
+        max_replicas=1,
+        communication_scale=0.0,
+        forward_compute_per_assignment=1.0,
+    )
+
+    assert plan.swap_rounds == 0
+    assert plan.replica_rounds == 1
+    assert plan.replicas[0].src_logical == 0
+    assert plan.replicas[0].dst_slot == 5
+    assert plan.final_cost.compute == pytest.approx(15.0)
+    assert plan.baseline_cost.compute == pytest.approx(30.0)
+
+
+def test_replica_retargets_a_saturated_redundant_slot():
+    layout, owners, slots_per_rank = _identity_layout(2, 2, extra_slots=1)
+    layout[2] = 1
+    layout[5] = 3
+    routes = (torch.tensor([[0]] * 4), torch.tensor([[0]] * 4))
+    plan = plan_routes_by_rank(
+        routes,
+        layout,
+        owners,
+        hierarchy=_hierarchy(2),
+        perf_model=HierMoEPerfModel.default(),
+        hidden_size=1,
+        bytes_per_element=1,
+        slots_per_rank=slots_per_rank,
+        max_swaps=0,
+        max_replicas=1,
+        communication_scale=0.0,
+        forward_compute_per_assignment=1.0,
+    )
+
+    assert plan.replica_rounds == 1
+    assert plan.final_layout[5] == 0
+    assert plan.final_layout[2] == -1
+
+
+@pytest.mark.parametrize(
+    ("max_swaps", "max_replicas", "expected_kinds"),
+    [
+        (0, 0, ()),
+        (1, 0, ("swap",)),
+        (0, 1, ("replica",)),
+        (1, 1, ("swap", "replica")),
+    ],
+)
+def test_budget_combinations(max_swaps: int, max_replicas: int, expected_kinds: tuple[str, ...]):
+    layout, owners, slots_per_rank = _identity_layout(2, 2, extra_slots=1)
+    routes = (
+        torch.tensor([[0]] * 2 + [[1]] * 8),
+        torch.tensor([[0]] * 12 + [[2]] + [[3]] * 3),
+    )
+    plan = plan_routes_by_rank(
+        routes,
+        layout,
+        owners,
+        hierarchy=_hierarchy(2),
+        perf_model=HierMoEPerfModel.default(),
+        hidden_size=1,
+        bytes_per_element=1,
+        slots_per_rank=slots_per_rank,
+        max_swaps=max_swaps,
+        max_replicas=max_replicas,
+        communication_scale=0.0,
+        forward_compute_per_assignment=1.0,
+    )
+
+    kinds = tuple(action.kind for action in plan.actions)
+    assert kinds == expected_kinds
+
+
+def test_vectorized_layout_cost_matches_scalar_candidate_scoring():
+    layout, owners, slots_per_rank = _identity_layout(2, 2, extra_slots=1)
+    selected = torch.tensor([[0, 2], [0, 1], [2, 3]])
+    planner = CurrentRoutePlanner(
+        hierarchy=_hierarchy(2),
+        perf_model=HierMoEPerfModel.default(),
+        hidden_size=4,
+        bytes_per_element=2,
+        slots_per_rank=slots_per_rank,
+        forward_compute_per_assignment=0.25,
+    )
+    candidates = layout.repeat(2, 1)
+    candidates[0, 5] = 0
+    candidates[1, 2] = 2
+    sources = torch.zeros((selected.shape[0],), dtype=torch.long)
+
+    batched = planner._score_layouts(  # noqa: SLF001 - scalar oracle for the vectorized kernel
+        selected, candidates, owners, sources, step=0, layer_seed=0, max_copies=2
+    )
+    scalar = [
+        planner._score_layouts(  # noqa: SLF001
+            selected, candidate, owners, sources, step=0, layer_seed=0, max_copies=2
+        )
+        for candidate in candidates
+    ]
+
+    assert torch.allclose(batched.total, torch.cat([cost.total for cost in scalar]))
+    assert torch.equal(
+        batched.peak_compute_rank,
+        torch.cat([cost.peak_compute_rank for cost in scalar]),
+    )
+
+
+def test_incremental_swap_cost_matches_full_layout_oracle_with_group_collisions():
+    layout, owners, slots_per_rank = _identity_layout(4, 2)
+    selected = torch.tensor(
+        [
+            [0, 1, 2, 3],
+            [0, 1, 2, 4],
+            [0, 1, 5, 6],
+            [2, 3, 6, 7],
+            [0, 2, 4, 6],
+        ]
+    )
+    planner = CurrentRoutePlanner(
+        hierarchy=_hierarchy(4, (2, 4)),
+        perf_model=HierMoEPerfModel.default(),
+        hidden_size=4,
+        bytes_per_element=2,
+        slots_per_rank=slots_per_rank,
+        forward_compute_per_assignment=0.25,
+    )
+    token_hits = torch.zeros((selected.shape[0], owners.numel()), dtype=torch.float32)
+    token_hits.scatter_(1, selected, 1.0)
+    stats = planner._initial_swap_stats(token_hits, selected, owners)  # noqa: SLF001
+    pairs = torch.tensor([[0, 2], [1, 4], [2, 7]])
+
+    incremental, _candidate_groups = planner._swap_candidate_costs(stats, pairs)  # noqa: SLF001
+    candidates = layout.repeat(pairs.shape[0], 1)
+    for index, (lhs, rhs) in enumerate(pairs.tolist()):
+        lhs_slot, rhs_slot = int(owners[lhs]), int(owners[rhs])
+        candidates[index, lhs_slot], candidates[index, rhs_slot] = (
+            candidates[index, rhs_slot].clone(),
+            candidates[index, lhs_slot].clone(),
+        )
+    full = planner._score_layouts(  # noqa: SLF001
+        selected,
+        candidates,
+        owners,
+        torch.zeros(selected.shape[0], dtype=torch.long),
+        step=0,
+        layer_seed=0,
+        max_copies=1,
+    )
+
+    assert torch.allclose(incremental.communication, full.communication)
+    assert torch.allclose(incremental.compute, full.compute)
+    assert torch.equal(incremental.peak_communication_rank, full.peak_communication_rank)
+    assert torch.equal(incremental.peak_compute_rank, full.peak_compute_rank)
+
+
+def test_incremental_replica_cost_matches_full_layout_oracle():
+    layout, owners, slots_per_rank = _identity_layout(2, 2, extra_slots=1)
+    selected = torch.tensor([[0, 2], [0, 1], [2, 3], [3, 0]])
+    sources = torch.zeros((selected.shape[0],), dtype=torch.long)
+    planner = CurrentRoutePlanner(
+        hierarchy=_hierarchy(2),
+        perf_model=HierMoEPerfModel.default(),
+        hidden_size=4,
+        bytes_per_element=2,
+        slots_per_rank=slots_per_rank,
+        forward_compute_per_assignment=0.25,
+    )
+    logical = torch.tensor([0, 2])
+    destinations = torch.tensor([5, 2])
+    candidates = layout.repeat(2, 1)
+    candidates.scatter_(1, destinations.unsqueeze(1), logical.unsqueeze(1))
+
+    incremental = planner._replica_candidate_costs(  # noqa: SLF001
+        selected,
+        layout,
+        owners,
+        sources,
+        logical,
+        destinations,
+        step=3,
+        layer_seed=7,
+        max_copies=2,
+    )
+    owner_fast_path = planner._replica_candidate_costs(  # noqa: SLF001
+        selected,
+        layout,
+        owners,
+        sources,
+        logical,
+        destinations,
+        step=3,
+        layer_seed=7,
+        max_copies=2,
+        owner_only_layout=True,
+    )
+    full = planner._score_layouts(  # noqa: SLF001
+        selected,
+        candidates,
+        owners,
+        sources,
+        step=3,
+        layer_seed=7,
+        max_copies=2,
+    )
+
+    assert torch.allclose(incremental.communication, full.communication)
+    assert torch.allclose(incremental.compute, full.compute)
+    assert torch.equal(incremental.peak_communication_rank, full.peak_communication_rank)
+    assert torch.equal(incremental.peak_compute_rank, full.peak_compute_rank)
+    assert torch.allclose(owner_fast_path.communication, full.communication)
+    assert torch.allclose(owner_fast_path.compute, full.compute)
+
+
+def test_incremental_replica_cost_matches_oracle_after_an_existing_replica():
+    layout, owners, slots_per_rank = _identity_layout(2, 2, extra_slots=1)
+    layout[5] = 0
+    selected = torch.tensor([[0, 2], [0, 1], [2, 3], [3, 0]])
+    sources = torch.zeros((selected.shape[0],), dtype=torch.long)
+    planner = CurrentRoutePlanner(
+        hierarchy=_hierarchy(2),
+        perf_model=HierMoEPerfModel.default(),
+        hidden_size=4,
+        bytes_per_element=2,
+        slots_per_rank=slots_per_rank,
+        forward_compute_per_assignment=0.25,
+    )
+    logical = torch.tensor([2])
+    destinations = torch.tensor([2])
+    candidate = layout.clone()
+    candidate[2] = 2
+
+    incremental = planner._replica_candidate_costs(  # noqa: SLF001
+        selected,
+        layout,
+        owners,
+        sources,
+        logical,
+        destinations,
+        step=3,
+        layer_seed=7,
+        max_copies=3,
+    )
+    full = planner._score_layouts(  # noqa: SLF001
+        selected,
+        candidate,
+        owners,
+        sources,
+        step=3,
+        layer_seed=7,
+        max_copies=3,
+    )
+
+    assert torch.allclose(incremental.communication, full.communication)
+    assert torch.allclose(incremental.compute, full.compute)
+    assert torch.equal(incremental.peak_communication_rank, full.peak_communication_rank)
+    assert torch.equal(incremental.peak_compute_rank, full.peak_compute_rank)
+
+
+@pytest.mark.skipif(
+    "VEOMNI_HIERMOE_EP16_SNAPSHOT" not in os.environ,
+    reason="Set VEOMNI_HIERMOE_EP16_SNAPSHOT to run the external EP16 route replay.",
+)
+def test_external_ep16_route_snapshot_matches_golden():
+    snapshot_path = Path(os.environ["VEOMNI_HIERMOE_EP16_SNAPSHOT"])
+    golden_path = Path(__file__).parents[1] / "data" / "hiermoe_current_route_ep16_layer24_golden.json"
+    golden = json.loads(golden_path.read_text(encoding="utf-8"))
+    assert hashlib.sha256(snapshot_path.read_bytes()).hexdigest() == golden["snapshot"]["sha256"]
+    snapshot = load_route_snapshot(snapshot_path)
+    assert [routes.shape[0] for routes in snapshot.routes_by_rank] == golden["snapshot"]["tokens_per_rank"]
+
+    layout, owners, slots_per_rank = _identity_layout(snapshot.ep_size, snapshot.num_experts // snapshot.ep_size, 1)
+    calibration = golden["calibration"]
+    for config, max_swaps in (("P1R1", 1), ("P4R1", 4)):
+        plan = plan_routes_by_rank(
+            snapshot.routes_by_rank,
+            layout,
+            owners,
+            hierarchy=snapshot.hierarchy,
+            perf_model=HierMoEPerfModel.default(),
+            hidden_size=snapshot.hidden_size,
+            bytes_per_element=snapshot.bytes_per_element,
+            slots_per_rank=slots_per_rank,
+            max_swaps=max_swaps,
+            max_replicas=1,
+            communication_scale=calibration["communication_scale"],
+            forward_compute_per_assignment=calibration["forward_compute_per_assignment"],
+            step=snapshot.step,
+            layer_seed=24,
+        )
+        expected = golden["configs"][config]
+        assert [action.format() for action in plan.actions] == expected["actions"]
+        assert plan.final_cost.communication == pytest.approx(expected["communication_ms"], abs=1e-3)
+        assert plan.final_cost.compute == pytest.approx(expected["compute_ms"], abs=1e-3)

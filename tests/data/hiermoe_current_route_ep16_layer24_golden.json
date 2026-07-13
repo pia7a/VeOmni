@@ -1,0 +1,65 @@
+{
+  "snapshot": {
+    "sha256": "bb588b7c8aeba46bbb2f88f92f4cd73eeff2b822311022b0fbdeeaa2b025de1c",
+    "layer_key": "model.language_model.layers.24.mlp.experts",
+    "step": 0,
+    "ep_size": 16,
+    "num_experts": 128,
+    "top_k": 8,
+    "tokens_per_rank": [
+      16186,
+      16341,
+      16127,
+      16372,
+      16377,
+      16160,
+      16240,
+      16253,
+      16355,
+      16298,
+      16352,
+      16347,
+      16349,
+      16326,
+      16106,
+      16081
+    ]
+  },
+  "calibration": {
+    "baseline_communication_ms": 231.458333,
+    "baseline_forward_compute_ms": 6.5,
+    "communication_scale": 8.63714222393111e-09,
+    "forward_compute_per_assignment": 2.99183459297241e-05
+  },
+  "configs": {
+    "P1R1": {
+      "actions": [
+        "swap(42<->113)",
+        "replica(111->17)"
+      ],
+      "communication_ms": 230.01953125,
+      "compute_ms": 15.480140686035156,
+      "total_ms": 245.49967193603516,
+      "total_speedup": 1.0222349444574674,
+      "planning_median_ms": 48.101470947265625,
+      "planning_p90_ms": 68.36213989257814,
+      "planning_max_ms": 85.06654357910156
+    },
+    "P4R1": {
+      "actions": [
+        "swap(42<->113)",
+        "swap(43<->127)",
+        "swap(108<->22)",
+        "swap(44<->102)",
+        "replica(111->17)"
+      ],
+      "communication_ms": 229.1846923828125,
+      "compute_ms": 14.475333213806152,
+      "total_ms": 243.66002559661865,
+      "total_speedup": 1.0299528734406487,
+      "planning_median_ms": 63.33088684082031,
+      "planning_p90_ms": 68.98056030273438,
+      "planning_max_ms": 70.46428680419922
+    }
+  }
+}
