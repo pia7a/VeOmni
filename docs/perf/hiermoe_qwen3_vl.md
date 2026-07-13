@@ -51,6 +51,102 @@ experts and each EP rank owns whole local expert slots. This matches the
 If `ep_fsdp_size > 1`, Expert Swap fails fast rather than moving partial
 FSDP shards as if they were complete experts.
 
+FSDP2 CPU offload is also rejected when swap or replica placement is active.
+The planner and executor use the accelerator EP process group and migrate live
+parameter and optimizer payloads, so CPU-resident expert state is not a
+supported placement configuration.
+
+### Current-route swap-then-replica planning
+
+The current-route planner runs a strict greedy swap stage followed by a strict
+greedy replica stage. The public budgets select the available actions:
+
+| swap pairs | redundant slots | available actions |
+| ---: | ---: | --- |
+| `0` | `0` | no-op |
+| `>0` | `0` | expert swap |
+| `0` | `>0` | expert replica |
+| `>0` | `>0` | swap, then replica |
+
+`P=0,R=0` does not construct a placement manager and therefore does not add
+the current-route gradient-accumulation or `ep_fsdp_size=1` restrictions.
+
+The cost model is `Tcomm + Tcompute`. `Tcomm` is the sum of forward dispatch,
+forward combine, backward dispatch, and backward combine, using deduplicated
+token traffic and the configured hierarchical `alpha + beta * bytes` model.
+`Tcompute` uses the original, non-deduplicated token-expert assignments and is
+`3 * forward_compute_cost * max_rank_assignments`, accounting for one forward
+and approximately two forward-equivalent backward expert computations. Both
+terms use their independently heaviest EP rank.
+
+Each swap round evaluates every eligible pair formed from experts on the
+communication/compute bottleneck ranks and experts on other ranks. Every round
+uses global expert-group and sole-expert co-occurrence statistics to evaluate
+the exact four-case token deltas without scoring complete layouts. Swap pairs
+are disjoint.
+The replica stage then evaluates bottleneck experts against available redundant
+slots on the post-swap layout. A token selects one physical copy by preferring
+a rank already needed by another top-k expert, then the nearest hierarchy
+level, then a deterministic route hash.
+
+An action is accepted only when the predicted communication-plus-compute time
+strictly decreases. There is no EMA, minimum-gain threshold, or transfer-cost
+term in candidate selection. Planning time, expert state transfer, and
+redundant-gradient synchronization are measured separately. A negative best
+gain immediately stops the corresponding stage.
+
+`expert_swap_mode=step` plans from the previous completed step's raw routes.
+`expert_swap_mode=layer` plans from the current layer's exact routes before
+dispatch and therefore requires `gradient_accumulation_steps == 1`. Step 0
+collects the raw communication and expert-compute calibration sample without
+changing placement; later decisions use the most recent completed sample and
+do not smooth it.
+
+Redundant-gradient synchronization writes the same summed logical gradient to
+every physical copy so replicas stay identical after the optimizer update.
+FSDP2 gradient clipping computes its norm from one owner slot per logical
+expert, then applies the resulting clip coefficient to every physical copy.
+
+Frozen reference models, such as the DPO reference policy, execute with
+placement mapping disabled. They still use token deduplication, but do not
+reserve redundant slots or inherit the trainable policy's expert layout.
+
+DCP resume requires the same redundant-slot budget used when saving. Compact
+and slot-expanded expert parameters and optimizer states have different tensor
+shapes, so checkpoint extra state is validated before DCP loads either tensor
+set; cross-budget resume fails fast instead of attempting a metadata-only
+layout conversion.
+
+Parameter and optimizer-state payload signatures, byte counts, and tensor
+references are validated and frozen across EP ranks before an accepted plan is
+executed. The executor migrates swaps first, then fills or retargets redundant
+slots, and commits the final layout once so dispatch cannot observe an
+intermediate mapping.
+
+Placement logs include the accepted actions, predicted communication/compute
+cost, planning time, migration time, redundant-gradient synchronization time,
+and route/swap/replica planning breakdowns.
+
+The EP16 layer-24 replay snapshot used for planner regression has SHA256
+`bb588b7c8aeba46bbb2f88f92f4cd73eeff2b822311022b0fbdeeaa2b025de1c`.
+With 16 ranks, 128 experts, top-k 8, and roughly 16K tokens per rank, the
+two-node NPU results below use eight warmups followed by 20 measured plans:
+
+| config | selected actions | predicted MoE speedup | median | P90 | max |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `P1R1` | 1 swap + 1 replica | 1.0222x | 48.10 ms | 68.36 ms | 85.07 ms |
+| `P4R1` | 4 swaps + 1 replica | 1.0300x | 63.33 ms | 68.98 ms | 70.46 ms |
+
+Both configurations meet the hard per-layer `max < 100 ms` gate. The `P90 <
+50 ms` engineering target remains open. These speedups cover modeled MoE
+communication and expert compute only; they are not end-to-end training
+speedups.
+
+The route-capture analysis script reports a route-count-greedy heuristic and a
+best-found heuristic. Both estimate idealized exclusive communication only;
+neither is an exact replay of the runtime planner, a mathematical lower bound,
+or an end-to-end performance prediction.
+
 ## Six-step smoke comparison
 
 Use the same environment as the successful 100-step run, but set:

@@ -72,6 +72,17 @@ Core entry points:
    - Device mesh: `init_parallel_state()` builds `[ep × ep_fsdp]` submesh; accessed via `ParallelState.extra_parallel_mesh("ep")`, `ep_group`, `ep_rank`.
    - In FSDP2: expert modules get `fully_shard()` on the `ep_fsdp` submesh with `Shard(1)` placement so hidden-dim sharding composes with EP's dim-0 sharding.
 
+8a. **Replicated experts count once in the global gradient norm**
+   - HierMoE redundant-gradient synchronization writes the summed logical gradient into every physical copy so all copies receive the same optimizer update.
+   - FSDP2 gradient-norm reduction must include exactly one owner slot per logical expert; counting every synchronized copy changes the clip coefficient.
+   - Apply the resulting global clip coefficient to every physical copy. Do not zero replica gradients before the optimizer step.
+   - Swap/replica placement does not support FSDP2 CPU offload; reject the configuration before model construction because HCCL/NCCL placement collectives and payload migration require accelerator-resident expert state.
+
+8b. **Custom trainer paths must preserve the HierMoE lifecycle**
+   - Every trainable model forward must run inside `BaseTrainer.hiermoe_layer_swap_forward()` so current-route layer planning is enabled only for the intended forward, not checkpoint recomputation or reference-model inference.
+   - Frozen/reference models that share the global EP process must be built and executed inside `BaseTrainer.hiermoe_placement_disabled()`. They retain token deduplication but must not reserve redundant slots or use the trainable model's placement mapping.
+   - Every optimizer step must reach the idempotent `BaseTrainer.run_hiermoe_expert_swap()` step-end fallback. Otherwise step-mode route samples and placement timing queues are never drained.
+
 ## Data Pipeline
 
 Core files:
@@ -134,6 +145,7 @@ Core files:
 17. **Checkpoint save/load requires all ranks to participate**
     - DCP operations are collective — all ranks must call save/load simultaneously.
     - Calling checkpoint operations from only rank 0 causes deadlocks.
+    - HierMoE redundant-slot budgets must match between save and resume. Rank-local extra state is preflighted before DCP loads model or optimizer tensors because compact and slot-expanded expert tensors have different shapes.
 
 ## Code Quality
 
