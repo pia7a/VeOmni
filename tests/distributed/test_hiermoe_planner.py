@@ -689,6 +689,177 @@ def test_incremental_replica_cost_matches_oracle_after_an_existing_replica():
     assert torch.equal(incremental.peak_compute_rank, full.peak_compute_rank)
 
 
+def test_incremental_replica_state_matches_full_oracle_across_two_rounds():
+    layout, owners, slots_per_rank = _identity_layout(4, 1, extra_slots=1)
+    selected = torch.zeros((256, 2), dtype=torch.long)
+    sources = torch.full((selected.shape[0],), 2, dtype=torch.long)
+    ordinals = torch.arange(selected.shape[0], dtype=torch.long)
+    planner = CurrentRoutePlanner(
+        hierarchy=_hierarchy(4),
+        perf_model=HierMoEPerfModel.default(),
+        hidden_size=1,
+        bytes_per_element=1,
+        slots_per_rank=slots_per_rank,
+        communication_scale=0.0,
+        forward_compute_per_assignment=1.0,
+    )
+    owner_ranks = torch.div(owners, slots_per_rank, rounding_mode="floor")
+    routed_ranks = owner_ranks.index_select(0, selected.reshape(-1)).view_as(selected)
+    local_counts, local_assignment = planner._local_rank_stats(routed_ranks.unsqueeze(0))  # noqa: SLF001
+    stats = planner._initial_replica_stats(  # noqa: SLF001
+        selected,
+        owners,
+        sources,
+        ordinals,
+        step=7,
+        layer_seed=19,
+        base_counts=tuple(count[0] for count in local_counts),
+        assignment_counts=local_assignment[0],
+    )
+
+    first = planner._incremental_replica_candidates(stats)  # noqa: SLF001
+    first_index = torch.tensor(1)  # logical expert 0 -> rank 1
+    first_layout = layout.clone()
+    first_layout[3] = 0
+    first_full = planner._score_layouts(  # noqa: SLF001
+        selected,
+        first_layout,
+        owners,
+        sources,
+        token_ordinals=ordinals,
+        step=7,
+        layer_seed=19,
+        max_copies=2,
+    )
+    assert torch.allclose(first.cost.communication[first_index], first_full.communication[0])
+    assert torch.allclose(first.cost.compute[first_index], first_full.compute[0])
+    planner._apply_replica_candidate(  # noqa: SLF001
+        stats,
+        first,
+        first_index,
+        torch.tensor([0]),
+        torch.tensor([1]),
+        torch.tensor([3]),
+    )
+
+    second = planner._incremental_replica_candidates(stats)  # noqa: SLF001
+    second_index = torch.tensor(3)  # logical expert 0 -> rank 3
+    second_layout = first_layout.clone()
+    second_layout[7] = 0
+    second_full = planner._score_layouts(  # noqa: SLF001
+        selected,
+        second_layout,
+        owners,
+        sources,
+        token_ordinals=ordinals,
+        step=7,
+        layer_seed=19,
+        max_copies=3,
+    )
+    assert torch.allclose(second.cost.communication[second_index], second_full.communication[0])
+    assert torch.allclose(second.cost.compute[second_index], second_full.compute[0])
+    assert torch.equal(second.cost.peak_compute_rank[second_index], second_full.peak_compute_rank[0])
+
+
+def test_multiround_replica_plan_does_not_use_full_layout_scoring(monkeypatch):
+    layout, owners, slots_per_rank = _identity_layout(4, 1, extra_slots=1)
+    selected = torch.zeros((256, 1), dtype=torch.long)
+    planner = CurrentRoutePlanner(
+        hierarchy=_hierarchy(4),
+        perf_model=HierMoEPerfModel.default(),
+        hidden_size=1,
+        bytes_per_element=1,
+        slots_per_rank=slots_per_rank,
+        communication_scale=0.0,
+        forward_compute_per_assignment=1.0,
+    )
+
+    def fail_full_layout(*args, **kwargs):
+        raise AssertionError("production replica planning must remain incremental")
+
+    monkeypatch.setattr(planner, "_score_layouts", fail_full_layout)
+    plan = planner.plan(
+        selected,
+        layout,
+        owners,
+        source_ranks=2,
+        max_swaps=0,
+        max_replicas=4,
+        step=7,
+        layer_seed=19,
+    )
+
+    assert plan.replica_rounds >= 2
+
+
+def test_replica_planning_uses_one_reduction_per_attempted_round_and_stops_on_no_gain():
+    layout, owners, slots_per_rank = _identity_layout(4, 1, extra_slots=1)
+    selected = torch.arange(4, dtype=torch.long).repeat(64).view(-1, 1)
+    reduction_shapes = []
+
+    def counting_reducer(tensor):
+        reduction_shapes.append(tuple(tensor.shape))
+        return tensor
+
+    planner = CurrentRoutePlanner(
+        hierarchy=_hierarchy(4),
+        perf_model=HierMoEPerfModel.default(),
+        hidden_size=1,
+        bytes_per_element=1,
+        slots_per_rank=slots_per_rank,
+        communication_scale=0.0,
+        forward_compute_per_assignment=1.0,
+        reducer=counting_reducer,
+    )
+    plan = planner.plan(
+        selected,
+        layout,
+        owners,
+        source_ranks=0,
+        max_swaps=0,
+        max_replicas=4,
+        step=7,
+        layer_seed=19,
+    )
+
+    assert plan.replica_rounds == 0
+    assert len(reduction_shapes) == 2
+    assert reduction_shapes[0][0] == 1
+    assert reduction_shapes[1][0] == owners.numel() * 4
+
+
+def test_replica_planning_uses_actual_empty_slots_with_noncontiguous_owners():
+    slots_per_rank = 3
+    owners = torch.tensor([2, 0, 5, 3], dtype=torch.long)
+    layout = torch.tensor([1, -1, 0, 3, -1, 2], dtype=torch.long)
+    selected = torch.zeros((256, 1), dtype=torch.long)
+    source_ranks = torch.arange(2, dtype=torch.long).repeat_interleave(128)
+    planner = CurrentRoutePlanner(
+        hierarchy=_hierarchy(2),
+        perf_model=HierMoEPerfModel.default(),
+        hidden_size=1,
+        bytes_per_element=1,
+        slots_per_rank=slots_per_rank,
+        communication_scale=0.0,
+        forward_compute_per_assignment=1.0,
+    )
+
+    plan = planner.plan(
+        selected,
+        layout,
+        owners,
+        source_ranks=source_ranks,
+        max_swaps=0,
+        max_replicas=1,
+        step=7,
+        layer_seed=19,
+    )
+
+    assert plan.replica_rounds == 1
+    assert plan.final_layout[4] == 0
+    assert [plan.final_layout[slot] for slot in owners.tolist()] == [0, 1, 2, 3]
+
+
 @pytest.mark.skipif(
     "VEOMNI_HIERMOE_EP16_SNAPSHOT" not in os.environ,
     reason="Set VEOMNI_HIERMOE_EP16_SNAPSHOT to run the external EP16 route replay.",

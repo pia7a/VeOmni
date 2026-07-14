@@ -108,6 +108,34 @@ class _SwapStats:
     local_token_group_counts: tuple[torch.Tensor, ...]
 
 
+@dataclass
+class _ReplicaStats:
+    selected: torch.Tensor
+    flat_logical: torch.Tensor
+    token_indices: torch.Tensor
+    first_occurrence: torch.Tensor
+    multiplicity: torch.Tensor
+    route_scores: torch.Tensor
+    route_hashes: torch.Tensor
+    route_ranks: torch.Tensor
+    minimum_scores: torch.Tensor
+    tied_rank_order: torch.Tensor
+    tie_count: torch.Tensor
+    copy_rank_mask: torch.Tensor
+    copy_slots_by_rank: torch.Tensor
+    local_token_group_counts: tuple[torch.Tensor, ...]
+    base_counts: tuple[torch.Tensor, ...]
+    assignment_counts: torch.Tensor
+
+
+@dataclass(frozen=True)
+class _ReplicaCandidateBatch:
+    cost: _TensorCost
+    base_counts: tuple[torch.Tensor, ...]
+    assignment_counts: torch.Tensor
+    route_ranks_by_destination: torch.Tensor
+
+
 def apply_placement_action(layout: torch.Tensor, action: PlacementAction) -> torch.Tensor:
     updated = layout.clone()
     if action.kind == "swap":
@@ -816,6 +844,14 @@ class CurrentRoutePlanner:
         level_counts: Sequence[torch.Tensor],
         assignments: torch.Tensor,
     ) -> _TensorCost:
+        global_counts, global_assignment = self._globalize_local_stats(level_counts, assignments)
+        return self._tensor_cost(global_counts, global_assignment)
+
+    def _globalize_local_stats(
+        self,
+        level_counts: Sequence[torch.Tensor],
+        assignments: torch.Tensor,
+    ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
         widths = [row.shape[1] for row in level_counts]
         packed = torch.cat((*level_counts, assignments), dim=1)
         packed = _reduce_sum(packed, self.reducer)
@@ -825,7 +861,240 @@ class CurrentRoutePlanner:
             global_counts.append(packed[:, offset : offset + width])
             offset += width
         global_assignment = packed[:, offset : offset + self.ep_size]
-        return self._tensor_cost(global_counts, global_assignment)
+        return tuple(global_counts), global_assignment
+
+    def _token_group_occupancies(self, route_ranks: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        num_tokens = int(route_ranks.shape[0])
+        counts: list[torch.Tensor] = []
+        level_sizes = tuple(
+            int(size) for size in self.hierarchy.group_sizes[: max(0, self.hierarchy.selected_dim - 1)]
+        ) + (1,)
+        for size in level_sizes:
+            groups = torch.div(route_ranks, size, rounding_mode="floor")
+            num_groups = self.ep_size // size
+            level_counts = torch.zeros((num_tokens, num_groups), dtype=torch.float32, device=route_ranks.device)
+            level_counts.scatter_add_(1, groups, torch.ones_like(groups, dtype=torch.float32))
+            counts.append(level_counts)
+        return tuple(counts)
+
+    def _initial_replica_stats(
+        self,
+        selected: torch.Tensor,
+        owner_slots: torch.Tensor,
+        source_ranks: torch.Tensor,
+        token_ordinals: torch.Tensor,
+        *,
+        step: int,
+        layer_seed: int,
+        base_counts: Sequence[torch.Tensor],
+        assignment_counts: torch.Tensor,
+    ) -> _ReplicaStats:
+        num_tokens, top_k = selected.shape
+        num_experts = int(owner_slots.numel())
+        owner_ranks = torch.div(owner_slots, self.slots_per_rank, rounding_mode="floor")
+        route_ranks = owner_ranks.index_select(0, selected.reshape(-1))
+        flat_logical = selected.reshape(-1)
+        token_indices = torch.arange(num_tokens, dtype=torch.long, device=selected.device).repeat_interleave(top_k)
+
+        same_logical = selected.unsqueeze(2) == selected.unsqueeze(1)
+        positions = torch.arange(top_k, dtype=torch.long, device=selected.device)
+        previous = positions.view(1, 1, -1) < positions.view(1, -1, 1)
+        first_occurrence = ~(same_logical & previous).any(dim=-1)
+        multiplicity = same_logical.sum(dim=-1)
+
+        rank_candidates = torch.arange(self.ep_size, dtype=torch.long, device=selected.device)
+        candidate_copy_ranks = rank_candidates.view(1, 1, 1, -1).expand(1, num_tokens, top_k, -1)
+        route_scores = _copy_scores(
+            selected,
+            candidate_copy_ranks,
+            source_ranks,
+            owner_slots,
+            slots_per_rank=self.slots_per_rank,
+            num_ranks=self.ep_size,
+            hierarchy_group_sizes=self.hierarchy.group_sizes,
+        ).reshape(-1, self.ep_size)
+        route_hashes = _route_hash(
+            selected,
+            token_ordinals=token_ordinals,
+            step=step,
+            layer_seed=layer_seed,
+        ).reshape(-1)
+        minimum_scores = route_scores.gather(1, route_ranks.view(-1, 1)).squeeze(1)
+        tied_rank_order = torch.full_like(route_scores, self.ep_size)
+        tied_rank_order[:, 0] = route_ranks
+        tie_count = torch.ones_like(route_ranks)
+
+        copy_rank_mask = torch.zeros((num_experts, self.ep_size), dtype=torch.bool, device=selected.device)
+        copy_rank_mask.scatter_(1, owner_ranks.view(-1, 1), True)
+        copy_slots_by_rank = torch.full((num_experts, self.ep_size), -1, dtype=torch.long, device=selected.device)
+        copy_slots_by_rank.scatter_(1, owner_ranks.view(-1, 1), owner_slots.view(-1, 1))
+        local_token_group_counts = self._token_group_occupancies(route_ranks.view(num_tokens, top_k))
+
+        normalized_counts = tuple(count.reshape(-1, count.shape[-1])[0] for count in base_counts)
+        normalized_assignment = assignment_counts.reshape(-1, assignment_counts.shape[-1])[0]
+        return _ReplicaStats(
+            selected=selected,
+            flat_logical=flat_logical,
+            token_indices=token_indices,
+            first_occurrence=first_occurrence.reshape(-1),
+            multiplicity=multiplicity.reshape(-1),
+            route_scores=route_scores,
+            route_hashes=route_hashes,
+            route_ranks=route_ranks,
+            minimum_scores=minimum_scores,
+            tied_rank_order=tied_rank_order,
+            tie_count=tie_count,
+            copy_rank_mask=copy_rank_mask,
+            copy_slots_by_rank=copy_slots_by_rank,
+            local_token_group_counts=local_token_group_counts,
+            base_counts=normalized_counts,
+            assignment_counts=normalized_assignment,
+        )
+
+    def _incremental_replica_candidates(self, stats: _ReplicaStats) -> _ReplicaCandidateBatch:
+        num_routes = int(stats.flat_logical.numel())
+        num_experts = int(stats.copy_rank_mask.shape[0])
+        num_candidates = num_experts * self.ep_size
+        destination_ranks = torch.arange(self.ep_size, dtype=torch.long, device=stats.route_ranks.device)
+
+        current_ranks = stats.route_ranks
+        order_positions = destination_ranks.view(1, -1)
+        valid_tied_order = order_positions < stats.tie_count.view(-1, 1)
+        tied_rank_mask = torch.zeros_like(stats.tied_rank_order, dtype=torch.bool)
+        tied_rank_mask.scatter_(
+            1,
+            stats.tied_rank_order.clamp(max=max(0, self.ep_size - 1)),
+            valid_tied_order,
+        )
+        insertion_position = tied_rank_mask.to(torch.long).cumsum(dim=1) - tied_rank_mask.to(torch.long)
+        new_target = torch.remainder(stats.route_hashes.view(-1, 1), stats.tie_count.view(-1, 1) + 1)
+        existing_order = new_target - (new_target > insertion_position).to(torch.long)
+        existing_rank = stats.tied_rank_order.gather(1, existing_order.clamp(max=max(0, self.ep_size - 1)))
+        equal_rank = torch.where(new_target == insertion_position, destination_ranks.view(1, -1), existing_rank)
+        candidate_route_ranks = torch.where(
+            stats.route_scores < stats.minimum_scores.view(-1, 1),
+            destination_ranks.view(1, -1),
+            torch.where(stats.route_scores == stats.minimum_scores.view(-1, 1), equal_rank, current_ranks.view(-1, 1)),
+        )
+
+        moved = candidate_route_ranks != current_ranks.view(-1, 1)
+        candidate_indices = stats.flat_logical.view(-1, 1) * self.ep_size + destination_ranks.view(1, -1)
+        expanded_candidates = candidate_indices.expand(num_routes, -1)
+        assignment_delta = torch.zeros(
+            (num_candidates, self.ep_size), dtype=torch.float32, device=stats.route_ranks.device
+        )
+        flat_assignment = assignment_delta.view(-1)
+        old_assignment_indices = expanded_candidates * self.ep_size + current_ranks.view(-1, 1)
+        new_assignment_indices = expanded_candidates * self.ep_size + candidate_route_ranks
+        moved_values = moved.to(torch.float32)
+        flat_assignment.scatter_add_(0, old_assignment_indices.reshape(-1), -moved_values.reshape(-1))
+        flat_assignment.scatter_add_(0, new_assignment_indices.reshape(-1), moved_values.reshape(-1))
+
+        local_level_deltas: list[torch.Tensor] = []
+        level_sizes = tuple(
+            int(size) for size in self.hierarchy.group_sizes[: max(0, self.hierarchy.selected_dim - 1)]
+        ) + (1,)
+        for level, size in enumerate(level_sizes):
+            token_counts = stats.local_token_group_counts[level]
+            num_groups = int(token_counts.shape[1])
+            old_groups = torch.div(current_ranks, size, rounding_mode="floor")
+            new_groups = torch.div(candidate_route_ranks, size, rounding_mode="floor")
+            different_group = old_groups.view(-1, 1) != new_groups
+            route_token_counts = token_counts.index_select(0, stats.token_indices)
+            old_occupancy = route_token_counts.gather(1, old_groups.view(-1, 1)).squeeze(1)
+            new_occupancy = route_token_counts.gather(1, new_groups)
+            unique_route = stats.first_occurrence.view(-1, 1)
+            remove = (
+                moved & different_group & unique_route & (old_occupancy.view(-1, 1) == stats.multiplicity.view(-1, 1))
+            )
+            add = moved & different_group & unique_route & (new_occupancy == 0)
+            level_delta = torch.zeros(
+                (num_candidates, num_groups), dtype=torch.float32, device=stats.route_ranks.device
+            )
+            flat_delta = level_delta.view(-1)
+            old_indices = expanded_candidates * num_groups + old_groups.view(-1, 1)
+            new_indices = expanded_candidates * num_groups + new_groups
+            flat_delta.scatter_add_(0, old_indices.reshape(-1), -remove.to(torch.float32).reshape(-1))
+            flat_delta.scatter_add_(0, new_indices.reshape(-1), add.to(torch.float32).reshape(-1))
+            local_level_deltas.append(level_delta)
+
+        packed = torch.cat((*local_level_deltas, assignment_delta), dim=1)
+        reduced = _reduce_sum(packed, self.reducer)
+        offset = 0
+        candidate_base_counts: list[torch.Tensor] = []
+        for base in stats.base_counts:
+            width = int(base.numel())
+            candidate_base_counts.append(base.view(1, -1) + reduced[:, offset : offset + width])
+            offset += width
+        candidate_assignment = stats.assignment_counts.view(1, -1) + reduced[:, offset : offset + self.ep_size]
+        return _ReplicaCandidateBatch(
+            cost=self._tensor_cost(candidate_base_counts, candidate_assignment),
+            base_counts=tuple(candidate_base_counts),
+            assignment_counts=candidate_assignment,
+            route_ranks_by_destination=candidate_route_ranks,
+        )
+
+    def _apply_replica_candidate(
+        self,
+        stats: _ReplicaStats,
+        candidates: _ReplicaCandidateBatch,
+        best_index: torch.Tensor,
+        logical_expert: torch.Tensor,
+        destination_rank: torch.Tensor,
+        destination_slot: torch.Tensor,
+    ) -> None:
+        proposed_ranks = candidates.route_ranks_by_destination.index_select(1, destination_rank.view(1)).squeeze(1)
+        affected_routes = stats.flat_logical == logical_expert
+        old_ranks = stats.route_ranks
+        new_ranks = torch.where(affected_routes, proposed_ranks, old_ranks)
+        destination_scores = stats.route_scores.index_select(1, destination_rank.view(1)).squeeze(1)
+        lower_score = destination_scores < stats.minimum_scores
+        equal_score = destination_scores == stats.minimum_scores
+        order_positions = torch.arange(self.ep_size, dtype=torch.long, device=stats.route_ranks.device).view(1, -1)
+        insertion_position = (stats.tied_rank_order < destination_rank).sum(dim=1)
+        previous_position = (
+            order_positions - (order_positions > insertion_position.view(-1, 1)).to(torch.long)
+        ).clamp_min(0)
+        equal_order = stats.tied_rank_order.gather(1, previous_position)
+        equal_order = torch.where(order_positions == insertion_position.view(-1, 1), destination_rank, equal_order)
+        lower_order = torch.full_like(stats.tied_rank_order, self.ep_size)
+        lower_order[:, 0] = destination_rank
+        update_lower = affected_routes & lower_score
+        update_equal = affected_routes & equal_score
+        stats.tied_rank_order = torch.where(
+            update_lower.view(-1, 1),
+            lower_order,
+            torch.where(update_equal.view(-1, 1), equal_order, stats.tied_rank_order),
+        )
+        stats.tie_count = torch.where(
+            update_lower,
+            torch.ones_like(stats.tie_count),
+            torch.where(update_equal, stats.tie_count + 1, stats.tie_count),
+        )
+        stats.minimum_scores = torch.where(update_lower, destination_scores, stats.minimum_scores)
+        level_sizes = tuple(
+            int(size) for size in self.hierarchy.group_sizes[: max(0, self.hierarchy.selected_dim - 1)]
+        ) + (1,)
+        for level, size in enumerate(level_sizes):
+            counts = stats.local_token_group_counts[level]
+            num_groups = int(counts.shape[1])
+            old_groups = torch.div(old_ranks, size, rounding_mode="floor")
+            new_groups = torch.div(new_ranks, size, rounding_mode="floor")
+            moved = affected_routes & (old_groups != new_groups)
+            flat_counts = counts.view(-1)
+            old_indices = stats.token_indices * num_groups + old_groups
+            new_indices = stats.token_indices * num_groups + new_groups
+            moved_values = moved.to(torch.float32)
+            flat_counts.scatter_add_(0, old_indices, -moved_values)
+            flat_counts.scatter_add_(0, new_indices, moved_values)
+
+        stats.route_ranks = new_ranks
+        stats.copy_rank_mask[logical_expert, destination_rank] = True
+        stats.copy_slots_by_rank[logical_expert, destination_rank] = destination_slot
+        stats.base_counts = tuple(
+            counts.index_select(0, best_index.view(1)).squeeze(0) for counts in candidates.base_counts
+        )
+        stats.assignment_counts = candidates.assignment_counts.index_select(0, best_index.view(1)).squeeze(0)
 
     def _owner_replica_candidate_costs(
         self,
@@ -1120,20 +1389,30 @@ class CurrentRoutePlanner:
 
         stats_started = time.perf_counter()
         swap_budget = max(0, int(max_swaps))
-        replica_budget = max(0, int(max_replicas))
+        replica_capacity = max(0, int(virtual_layout.numel() - owners.numel()))
+        replica_budget = min(max(0, int(max_replicas)), replica_capacity)
         token_hits: torch.Tensor | None = None
         swap_stats: _SwapStats | None = None
+        current_base_counts: tuple[torch.Tensor, ...]
+        current_assignment_counts: torch.Tensor
         if swap_budget:
             token_hits = torch.zeros((selected.shape[0], owners.numel()), dtype=torch.float32, device=device)
             if selected.numel():
                 token_hits.scatter_(1, selected, 1.0)
             swap_stats = self._initial_swap_stats(token_hits, selected, owners)
             baseline_tensor_cost = self._current_swap_cost(swap_stats)
+            current_base_counts = swap_stats.base_counts
+            current_assignment_counts = torch.zeros((self.ep_size,), dtype=torch.float32, device=device).scatter_add_(
+                0, swap_stats.owner_ranks, swap_stats.expert_assignment_counts
+            )
         else:
             owner_ranks = torch.div(owners, self.slots_per_rank, rounding_mode="floor")
             routed_ranks = owner_ranks.index_select(0, selected.reshape(-1)).view_as(selected)
             local_counts, local_assignment = self._local_rank_stats(routed_ranks.unsqueeze(0))
-            baseline_tensor_cost = self._cost_from_local_stats(local_counts, local_assignment)
+            global_counts, global_assignment = self._globalize_local_stats(local_counts, local_assignment)
+            baseline_tensor_cost = self._tensor_cost(global_counts, global_assignment)
+            current_base_counts = tuple(counts[0] for counts in global_counts)
+            current_assignment_counts = global_assignment[0]
         route_stats_ms = (time.perf_counter() - stats_started) * 1000.0
 
         swap_action_rows: list[torch.Tensor] = []
@@ -1164,72 +1443,84 @@ class CurrentRoutePlanner:
 
             owners.scatter_(0, pair, chosen_slots.flip(0))
             used.scatter_(0, pair, True)
+            current_base_counts = tuple(
+                counts.index_select(0, best_index.view(1)).squeeze(0) for counts in candidate_group_counts
+            )
+            current_owner_ranks = torch.div(owners, self.slots_per_rank, rounding_mode="floor")
+            current_assignment_counts = torch.zeros((self.ep_size,), dtype=torch.float32, device=device).scatter_add_(
+                0, current_owner_ranks, swap_stats.expert_assignment_counts
+            )
 
             if swap_round + 1 < swap_budget:
-                selected_base_counts = tuple(
-                    counts.index_select(0, best_index.view(1)).squeeze(0) for counts in candidate_group_counts
-                )
-                swap_stats = self._update_swap_stats(token_hits, swap_stats, pair, selected_base_counts)
+                swap_stats = self._update_swap_stats(token_hits, swap_stats, pair, current_base_counts)
 
         virtual_layout.fill_(-1)
         virtual_layout.scatter_(0, owners, logical_ids)
         swap_ms = (time.perf_counter() - swap_started) * 1000.0
 
         replica_started = time.perf_counter()
-        max_copies = max(1, 1 + replica_budget)
         current_layout_cost = post_swap_cost
-        replica_active = torch.ones((), dtype=torch.bool, device=device)
+        replica_stats: _ReplicaStats | None = None
+        if replica_budget:
+            replica_stats = self._initial_replica_stats(
+                selected,
+                owners,
+                sources,
+                ordinals,
+                step=step,
+                layer_seed=layer_seed,
+                base_counts=current_base_counts,
+                assignment_counts=current_assignment_counts,
+            )
+        rank_slot_ids = torch.arange(virtual_layout.numel(), dtype=torch.long, device=device).view(
+            self.ep_size, self.slots_per_rank
+        )
+        empty_slot_mask = virtual_layout.view(self.ep_size, self.slots_per_rank) < 0
+        empty_slots_by_rank = (
+            torch.where(
+                empty_slot_mask,
+                rank_slot_ids,
+                torch.full_like(rank_slot_ids, virtual_layout.numel()),
+            )
+            .sort(dim=1)
+            .values
+        )
+        replica_capacity_by_rank = empty_slot_mask.sum(dim=1)
+        replica_cursors = torch.zeros((self.ep_size,), dtype=torch.long, device=device)
+        candidate_logicals = torch.arange(owners.numel(), dtype=torch.long, device=device).repeat_interleave(
+            self.ep_size
+        )
+        candidate_ranks = torch.arange(self.ep_size, dtype=torch.long, device=device).repeat(owners.numel())
         for _round in range(replica_budget):
+            assert replica_stats is not None
             bottlenecks = torch.stack(
                 (
                     current_layout_cost.peak_communication_rank.reshape(-1)[0],
                     current_layout_cost.peak_compute_rank.reshape(-1)[0],
                 )
             )
-            owner_ranks = torch.div(owners, self.slots_per_rank, rounding_mode="floor")
-            slot_ranks = torch.div(
-                torch.arange(virtual_layout.numel(), device=device),
-                self.slots_per_rank,
-                rounding_mode="floor",
+            source_on_bottleneck = replica_stats.copy_rank_mask.index_select(1, bottlenecks).any(dim=1)
+            rank_has_capacity = replica_cursors < replica_capacity_by_rank
+            valid_candidates = source_on_bottleneck.index_select(0, candidate_logicals)
+            valid_candidates &= rank_has_capacity.index_select(0, candidate_ranks)
+            valid_candidates &= ~replica_stats.copy_rank_mask[candidate_logicals, candidate_ranks]
+
+            candidate_batch = self._incremental_replica_candidates(replica_stats)
+            candidate_total = torch.where(
+                valid_candidates,
+                candidate_batch.cost.total,
+                torch.full_like(candidate_batch.cost.total, math.inf),
             )
-            bottleneck_slots = (slot_ranks.unsqueeze(1) == bottlenecks.view(1, -1)).any(dim=1)
-            source_logicals = virtual_layout[bottleneck_slots & (virtual_layout >= 0)]
-            empty_slots = torch.nonzero(virtual_layout < 0, as_tuple=False).flatten()
-            if source_logicals.numel() == 0 or empty_slots.numel() == 0:
-                break
-            logical = source_logicals.repeat_interleave(empty_slots.numel())
-            destination = empty_slots.repeat(source_logicals.numel())
-            destination_ranks = torch.div(destination, self.slots_per_rank, rounding_mode="floor")
-            keep = owner_ranks.index_select(0, logical) != destination_ranks
-            existing_on_destination = (
-                (virtual_layout.unsqueeze(0) == logical.unsqueeze(1))
-                & (slot_ranks.unsqueeze(0) == destination_ranks.unsqueeze(1))
-            ).any(dim=1)
-            keep &= ~existing_on_destination
-            logical, destination = logical[keep], destination[keep]
-            if logical.numel() == 0:
-                break
-            candidate_cost = self._replica_candidate_costs(
-                selected,
-                virtual_layout,
-                owners,
-                sources,
-                logical,
-                destination,
-                token_ordinals=ordinals,
-                step=step,
-                layer_seed=layer_seed,
-                max_copies=max_copies,
-                owner_only_layout=_round == 0,
-            )
-            best_index = candidate_cost.total.argmin()
-            best_total = candidate_cost.total.index_select(0, best_index.view(1))[0]
-            accepted = replica_active & (best_total < current_layout_cost.total.reshape(-1)[0])
+            best_index = candidate_total.argmin()
+            best_total = candidate_total.index_select(0, best_index.view(1))[0]
+            accepted = best_total < current_layout_cost.total.reshape(-1)[0]
             if not bool(accepted.item()):
                 break
-            replica_active = accepted
-            chosen_logical = logical.index_select(0, best_index.view(1))
-            chosen_slot = destination.index_select(0, best_index.view(1))
+            chosen_logical = candidate_logicals.index_select(0, best_index.view(1))
+            chosen_rank = candidate_ranks.index_select(0, best_index.view(1))
+            next_slots = empty_slots_by_rank.gather(1, replica_cursors.clamp_max(self.slots_per_rank - 1).view(-1, 1))
+            next_slots = next_slots.squeeze(1)
+            chosen_slot = next_slots.index_select(0, chosen_rank)
             source_slot = owners.index_select(0, chosen_logical)
             destination_logical = virtual_layout.index_select(0, chosen_slot)
             replica_action_rows.append(
@@ -1247,9 +1538,17 @@ class CurrentRoutePlanner:
 
             updated_layout = virtual_layout.clone()
             updated_layout.scatter_(0, chosen_slot, chosen_logical)
-            virtual_layout = torch.where(accepted, updated_layout, virtual_layout)
-            chosen_cost = self._index_cost(candidate_cost, best_index)
-            current_layout_cost = self._where_cost(accepted, chosen_cost, current_layout_cost)
+            virtual_layout = updated_layout
+            self._apply_replica_candidate(
+                replica_stats,
+                candidate_batch,
+                best_index,
+                chosen_logical,
+                chosen_rank,
+                chosen_slot,
+            )
+            replica_cursors.scatter_add_(0, chosen_rank, torch.ones_like(chosen_rank))
+            current_layout_cost = self._index_cost(candidate_batch.cost, best_index)
         replica_ms = (time.perf_counter() - replica_started) * 1000.0
 
         actions: list[PlacementAction] = []
