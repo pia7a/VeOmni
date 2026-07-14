@@ -123,7 +123,6 @@ class _SwapStats:
 class _ReplicaStats:
     selected: torch.Tensor
     flat_logical: torch.Tensor
-    token_indices: torch.Tensor
     first_occurrence: torch.Tensor
     multiplicity: torch.Tensor
     route_scores: torch.Tensor
@@ -930,6 +929,28 @@ class CurrentRoutePlanner:
             counts.append(level_counts)
         return tuple(counts)
 
+    @staticmethod
+    def _candidate_histogram_delta(
+        old_bins: torch.Tensor,
+        new_bins: torch.Tensor,
+        remove_values: torch.Tensor,
+        add_values: torch.Tensor,
+        num_bins: int,
+    ) -> torch.Tensor:
+        old_one_hot = torch.nn.functional.one_hot(old_bins, num_classes=num_bins).to(torch.float32)
+        removed = torch.bmm(remove_values.transpose(1, 2).to(torch.float32), old_one_hot)
+        added_chunks = []
+        for start in range(0, new_bins.shape[2], 16):
+            stop = min(start + 16, new_bins.shape[2])
+            new_one_hot = torch.nn.functional.one_hot(new_bins[:, :, start:stop], num_classes=num_bins).to(
+                torch.float32
+            )
+            added_chunks.append(
+                (add_values[:, :, start:stop].unsqueeze(-1).to(torch.float32) * new_one_hot).sum(dim=1)
+            )
+        added = torch.cat(added_chunks, dim=1)
+        return (added - removed).reshape(-1, num_bins)
+
     def _initial_replica_stats(
         self,
         selected: torch.Tensor,
@@ -947,8 +968,6 @@ class CurrentRoutePlanner:
         owner_ranks = torch.div(owner_slots, self.slots_per_rank, rounding_mode="floor")
         route_ranks = owner_ranks.index_select(0, selected.reshape(-1))
         flat_logical = selected.reshape(-1)
-        token_indices = torch.arange(num_tokens, dtype=torch.long, device=selected.device).repeat_interleave(top_k)
-
         same_logical = selected.unsqueeze(2) == selected.unsqueeze(1)
         positions = torch.arange(top_k, dtype=torch.long, device=selected.device)
         previous = positions.view(1, 1, -1) < positions.view(1, -1, 1)
@@ -1000,7 +1019,6 @@ class CurrentRoutePlanner:
         return _ReplicaStats(
             selected=selected,
             flat_logical=flat_logical,
-            token_indices=token_indices,
             first_occurrence=first_occurrence.reshape(-1),
             multiplicity=multiplicity.reshape(-1),
             route_scores=route_scores,
@@ -1027,7 +1045,6 @@ class CurrentRoutePlanner:
         if logical_experts is None:
             logical_experts = torch.arange(num_experts, dtype=torch.long, device=stats.route_ranks.device)
         num_candidate_experts = int(logical_experts.numel())
-        num_candidates = num_candidate_experts * self.ep_size
         destination_ranks = torch.arange(self.ep_size, dtype=torch.long, device=stats.route_ranks.device)
 
         token_width = int(stats.tokens_by_expert.shape[1])
@@ -1075,23 +1092,14 @@ class CurrentRoutePlanner:
         )
 
         moved = (candidate_route_ranks != current_ranks.view(-1, 1)) & flat_group_valid.view(-1, 1)
-        candidate_expert_rows = torch.arange(
-            num_candidate_experts, dtype=torch.long, device=stats.route_ranks.device
-        ).view(-1, 1)
-        candidate_indices = candidate_expert_rows * self.ep_size + destination_ranks.view(1, -1)
-        expanded_candidates = candidate_indices.view(num_candidate_experts, 1, self.ep_size).expand(
-            -1, token_width, -1
-        )
-        expanded_candidates = expanded_candidates.reshape(-1, self.ep_size)
-        assignment_delta = torch.zeros(
-            (num_candidates, self.ep_size), dtype=torch.float32, device=stats.route_ranks.device
-        )
-        flat_assignment = assignment_delta.view(-1)
-        old_assignment_indices = expanded_candidates * self.ep_size + current_ranks.view(-1, 1)
-        new_assignment_indices = expanded_candidates * self.ep_size + candidate_route_ranks
         moved_values = moved.to(torch.float32) * flat_multiplicity.view(-1, 1)
-        flat_assignment.scatter_add_(0, old_assignment_indices.reshape(-1), -moved_values.reshape(-1))
-        flat_assignment.scatter_add_(0, new_assignment_indices.reshape(-1), moved_values.reshape(-1))
+        assignment_delta = self._candidate_histogram_delta(
+            current_ranks.view(num_candidate_experts, token_width),
+            candidate_route_ranks.view(num_candidate_experts, token_width, self.ep_size),
+            moved_values.view(num_candidate_experts, token_width, self.ep_size),
+            moved_values.view(num_candidate_experts, token_width, self.ep_size),
+            self.ep_size,
+        )
 
         local_level_deltas: list[torch.Tensor] = []
         level_sizes = tuple(
@@ -1108,14 +1116,13 @@ class CurrentRoutePlanner:
             new_occupancy = route_token_counts.gather(1, new_groups)
             remove = moved & different_group & (old_occupancy.view(-1, 1) == flat_multiplicity.view(-1, 1))
             add = moved & different_group & (new_occupancy == 0)
-            level_delta = torch.zeros(
-                (num_candidates, num_groups), dtype=torch.float32, device=stats.route_ranks.device
+            level_delta = self._candidate_histogram_delta(
+                old_groups.view(num_candidate_experts, token_width),
+                new_groups.view(num_candidate_experts, token_width, self.ep_size),
+                remove.view(num_candidate_experts, token_width, self.ep_size),
+                add.view(num_candidate_experts, token_width, self.ep_size),
+                num_groups,
             )
-            flat_delta = level_delta.view(-1)
-            old_indices = expanded_candidates * num_groups + old_groups.view(-1, 1)
-            new_indices = expanded_candidates * num_groups + new_groups
-            flat_delta.scatter_add_(0, old_indices.reshape(-1), -remove.to(torch.float32).reshape(-1))
-            flat_delta.scatter_add_(0, new_indices.reshape(-1), add.to(torch.float32).reshape(-1))
             local_level_deltas.append(level_delta)
 
         packed = torch.cat((*local_level_deltas, assignment_delta), dim=1)
@@ -1200,12 +1207,10 @@ class CurrentRoutePlanner:
             old_groups = torch.div(old_ranks, size, rounding_mode="floor")
             new_groups = torch.div(new_ranks, size, rounding_mode="floor")
             moved = affected_routes & (old_groups != new_groups)
-            flat_counts = counts.view(-1)
-            old_indices = stats.token_indices * num_groups + old_groups
-            new_indices = stats.token_indices * num_groups + new_groups
-            moved_values = moved.to(torch.float32)
-            flat_counts.scatter_add_(0, old_indices, -moved_values)
-            flat_counts.scatter_add_(0, new_indices, moved_values)
+            old_one_hot = torch.nn.functional.one_hot(old_groups, num_classes=num_groups)
+            new_one_hot = torch.nn.functional.one_hot(new_groups, num_classes=num_groups)
+            group_delta = (new_one_hot - old_one_hot) * moved.view(-1, 1)
+            counts.add_(group_delta.view(counts.shape[0], -1, num_groups).sum(dim=1))
 
         stats.route_ranks = new_ranks
         stats.copy_rank_mask[logical_expert, destination_rank] = True
