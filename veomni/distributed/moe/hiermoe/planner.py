@@ -99,11 +99,13 @@ class _TensorCost:
 @dataclass(frozen=True)
 class _SwapStats:
     owner_ranks: torch.Tensor
-    expert_counts: torch.Tensor
+    expert_token_counts: torch.Tensor
+    expert_assignment_counts: torch.Tensor
     base_counts: tuple[torch.Tensor, ...]
     expert_group_counts: tuple[torch.Tensor, ...]
     sole_expert_counts: tuple[torch.Tensor, ...]
     sole_pair_counts: tuple[torch.Tensor, ...]
+    local_token_group_counts: tuple[torch.Tensor, ...]
 
 
 def apply_placement_action(layout: torch.Tensor, action: PlacementAction) -> torch.Tensor:
@@ -357,6 +359,7 @@ class CurrentRoutePlanner:
         self.candidate_chunk_size = max(1, int(candidate_chunk_size))
         self.last_replica_timing_ms: dict[str, float] = {}
         self._rank_distance_cache: dict[str, torch.Tensor] = {}
+        self._swap_pair_cache: dict[tuple[str, int], torch.Tensor] = {}
 
     @property
     def ep_size(self) -> int:
@@ -434,7 +437,12 @@ class CurrentRoutePlanner:
         self,
         token_hits: torch.Tensor,
         owner_slots: torch.Tensor,
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...], tuple[tuple[int, int], ...]]:
+    ) -> tuple[
+        torch.Tensor,
+        tuple[torch.Tensor, ...],
+        tuple[tuple[int, int], ...],
+        tuple[torch.Tensor, ...],
+    ]:
         owner_ranks = torch.div(owner_slots, self.slots_per_rank, rounding_mode="floor")
         group_maps = [
             (
@@ -446,12 +454,14 @@ class CurrentRoutePlanner:
         group_maps.append((owner_ranks, self.ep_size))
         parts: list[torch.Tensor] = []
         shapes: list[tuple[int, int]] = []
+        local_token_group_counts: list[torch.Tensor] = []
         for group_by_logical, num_groups in group_maps:
             group_index = group_by_logical.view(1, -1).expand(token_hits.shape[0], -1)
             token_group_counts = torch.zeros(
                 (token_hits.shape[0], num_groups), dtype=torch.float32, device=token_hits.device
             )
             token_group_counts.scatter_add_(1, group_index, token_hits)
+            local_token_group_counts.append(token_group_counts)
             token_group_hits = (token_group_counts > 0).to(torch.float32)
             own_group_counts = token_group_counts.index_select(1, group_by_logical)
             sole_expert_hits = token_hits * (own_group_counts == 1)
@@ -464,14 +474,16 @@ class CurrentRoutePlanner:
                 )
             )
             shapes.append((num_groups, token_hits.shape[1]))
-        return owner_ranks, tuple(parts), tuple(shapes)
+        return owner_ranks, tuple(parts), tuple(shapes), tuple(local_token_group_counts)
 
     @staticmethod
     def _unpack_swap_stats(
         owner_ranks: torch.Tensor,
-        expert_counts: torch.Tensor,
+        expert_token_counts: torch.Tensor,
+        expert_assignment_counts: torch.Tensor,
         reduced: torch.Tensor,
         shapes: Sequence[tuple[int, int]],
+        local_token_group_counts: Sequence[torch.Tensor],
     ) -> _SwapStats:
         base_counts: list[torch.Tensor] = []
         expert_group_counts: list[torch.Tensor] = []
@@ -491,11 +503,13 @@ class CurrentRoutePlanner:
             offset += pair_size
         return _SwapStats(
             owner_ranks=owner_ranks,
-            expert_counts=expert_counts,
+            expert_token_counts=expert_token_counts,
+            expert_assignment_counts=expert_assignment_counts,
             base_counts=tuple(base_counts),
             expert_group_counts=tuple(expert_group_counts),
             sole_expert_counts=tuple(sole_expert_counts),
             sole_pair_counts=tuple(sole_pair_counts),
+            local_token_group_counts=tuple(local_token_group_counts),
         )
 
     def _initial_swap_stats(
@@ -504,26 +518,29 @@ class CurrentRoutePlanner:
         selected: torch.Tensor,
         owner_slots: torch.Tensor,
     ) -> _SwapStats:
-        owner_ranks, local_parts, shapes = self._local_swap_parts(token_hits, owner_slots)
-        local_expert_counts = torch.zeros((token_hits.shape[1],), dtype=torch.float32, device=selected.device)
-        local_expert_counts.scatter_add_(
+        owner_ranks, local_parts, shapes, local_token_group_counts = self._local_swap_parts(token_hits, owner_slots)
+        local_assignment_counts = torch.zeros((token_hits.shape[1],), dtype=torch.float32, device=selected.device)
+        local_assignment_counts.scatter_add_(
             0,
             selected.reshape(-1),
             torch.ones(selected.numel(), dtype=torch.float32, device=selected.device),
         )
-        reduced = _reduce_sum(torch.cat((local_expert_counts, *local_parts), dim=0), self.reducer)
-        expert_counts = reduced[: local_expert_counts.numel()]
-        return self._unpack_swap_stats(owner_ranks, expert_counts, reduced[local_expert_counts.numel() :], shapes)
-
-    def _swap_stats(
-        self,
-        token_hits: torch.Tensor,
-        global_expert_counts: torch.Tensor,
-        owner_slots: torch.Tensor,
-    ) -> _SwapStats:
-        owner_ranks, local_parts, shapes = self._local_swap_parts(token_hits, owner_slots)
-        reduced = _reduce_sum(torch.cat(local_parts, dim=0), self.reducer)
-        return self._unpack_swap_stats(owner_ranks, global_expert_counts, reduced, shapes)
+        local_token_counts = token_hits.sum(dim=0)
+        reduced = _reduce_sum(
+            torch.cat((local_token_counts, local_assignment_counts, *local_parts), dim=0),
+            self.reducer,
+        )
+        num_experts = local_assignment_counts.numel()
+        expert_token_counts = reduced[:num_experts]
+        expert_assignment_counts = reduced[num_experts : 2 * num_experts]
+        return self._unpack_swap_stats(
+            owner_ranks,
+            expert_token_counts,
+            expert_assignment_counts,
+            reduced[2 * num_experts :],
+            shapes,
+            local_token_group_counts,
+        )
 
     def _swap_candidate_costs(
         self,
@@ -541,8 +558,8 @@ class CurrentRoutePlanner:
             lhs_group = group_by_logical.index_select(0, lhs)
             rhs_group = group_by_logical.index_select(0, rhs)
             same_group = lhs_group == rhs_group
-            lhs_count = stats.expert_counts.index_select(0, lhs)
-            rhs_count = stats.expert_counts.index_select(0, rhs)
+            lhs_count = stats.expert_token_counts.index_select(0, lhs)
+            rhs_count = stats.expert_token_counts.index_select(0, rhs)
             expert_group = stats.expert_group_counts[level]
             sole_expert = stats.sole_expert_counts[level]
             sole_pair = stats.sole_pair_counts[level]
@@ -559,31 +576,134 @@ class CurrentRoutePlanner:
             counts.scatter_add_(1, rhs_group.unsqueeze(1), delta_rhs.unsqueeze(1))
             candidate_groups.append(counts)
 
-        assignment = torch.zeros((self.ep_size,), dtype=torch.float32, device=stats.expert_counts.device).scatter_add_(
-            0, stats.owner_ranks, stats.expert_counts
-        )
+        assignment = torch.zeros(
+            (self.ep_size,), dtype=torch.float32, device=stats.expert_assignment_counts.device
+        ).scatter_add_(0, stats.owner_ranks, stats.expert_assignment_counts)
         candidate_assignment = assignment.unsqueeze(0).expand(pairs.shape[0], -1).clone()
         lhs, rhs = pairs[:, 0], pairs[:, 1]
         lhs_rank = stats.owner_ranks.index_select(0, lhs)
         rhs_rank = stats.owner_ranks.index_select(0, rhs)
-        lhs_count = stats.expert_counts.index_select(0, lhs)
-        rhs_count = stats.expert_counts.index_select(0, rhs)
+        lhs_count = stats.expert_assignment_counts.index_select(0, lhs)
+        rhs_count = stats.expert_assignment_counts.index_select(0, rhs)
         candidate_assignment.scatter_add_(1, lhs_rank.unsqueeze(1), (rhs_count - lhs_count).unsqueeze(1))
         candidate_assignment.scatter_add_(1, rhs_rank.unsqueeze(1), (lhs_count - rhs_count).unsqueeze(1))
         return self._tensor_cost(candidate_groups, candidate_assignment), tuple(candidate_groups)
 
     def _current_swap_cost(self, stats: _SwapStats) -> _TensorCost:
-        assignment = torch.zeros((self.ep_size,), dtype=torch.float32, device=stats.expert_counts.device).scatter_add_(
-            0, stats.owner_ranks, stats.expert_counts
-        )
+        assignment = torch.zeros(
+            (self.ep_size,), dtype=torch.float32, device=stats.expert_assignment_counts.device
+        ).scatter_add_(0, stats.owner_ranks, stats.expert_assignment_counts)
         return self._tensor_cost([row.unsqueeze(0) for row in stats.base_counts], assignment.unsqueeze(0))
+
+    def _update_swap_stats(
+        self,
+        token_hits: torch.Tensor,
+        stats: _SwapStats,
+        pair: torch.Tensor,
+        updated_base_counts: Sequence[torch.Tensor],
+    ) -> _SwapStats:
+        updated_owner_ranks = stats.owner_ranks.clone()
+        updated_owner_ranks.scatter_(0, pair, stats.owner_ranks.index_select(0, pair).flip(0))
+        lhs, rhs = pair[0], pair[1]
+        lhs_hits = token_hits.index_select(1, lhs.view(1)).squeeze(1)
+        rhs_hits = token_hits.index_select(1, rhs.view(1)).squeeze(1)
+        delta = rhs_hits - lhs_hits
+        level_sizes = tuple(
+            int(size) for size in self.hierarchy.group_sizes[: max(0, self.hierarchy.selected_dim - 1)]
+        ) + (1,)
+
+        local_payload: list[torch.Tensor] = []
+        updated_local_counts: list[torch.Tensor] = []
+        level_metadata: list[tuple[torch.Tensor, torch.Tensor]] = []
+        num_experts = int(stats.owner_ranks.numel())
+        expert_ids = torch.arange(num_experts, dtype=torch.long, device=token_hits.device)
+        for level, size in enumerate(level_sizes):
+            old_group_by_logical = torch.div(stats.owner_ranks, size, rounding_mode="floor")
+            new_group_by_logical = torch.div(updated_owner_ranks, size, rounding_mode="floor")
+            groups = old_group_by_logical.index_select(0, pair)
+
+            local_counts = stats.local_token_group_counts[level].clone()
+            group_index = groups.view(1, 2).expand(token_hits.shape[0], -1)
+            local_counts.scatter_add_(1, group_index, torch.stack((delta, -delta), dim=1))
+            updated_local_counts.append(local_counts)
+
+            group_hits = (local_counts.index_select(1, groups) > 0).to(torch.float32)
+            local_expert_group_columns = token_hits.transpose(0, 1).matmul(group_hits)
+
+            affected = (new_group_by_logical.unsqueeze(1) == groups.view(1, 2)).any(dim=1)
+            experts_per_group = max(1, num_experts // int(local_counts.shape[1]))
+            affected_width = min(num_experts, 2 * experts_per_group)
+            affected_experts = torch.where(affected, expert_ids, torch.full_like(expert_ids, num_experts))
+            affected_experts = affected_experts.sort().values[:affected_width]
+            affected_valid = affected_experts < num_experts
+            safe_experts = affected_experts.clamp(max=max(0, num_experts - 1))
+            affected_groups = new_group_by_logical.index_select(0, safe_experts)
+            own_group_counts = local_counts.index_select(1, affected_groups)
+            sole_hits = token_hits.index_select(1, safe_experts) * (own_group_counts == 1).to(torch.float32)
+            sole_hits = sole_hits * affected_valid.to(torch.float32).view(1, -1)
+            local_sole = sole_hits.sum(dim=0)
+            local_sole_pairs = sole_hits.transpose(0, 1).matmul(token_hits)
+
+            local_sole_full = torch.zeros((num_experts,), dtype=torch.float32, device=token_hits.device)
+            local_pair_full = torch.zeros((num_experts, num_experts), dtype=torch.float32, device=token_hits.device)
+            local_sole_full.index_add_(0, safe_experts, local_sole)
+            local_pair_full.index_add_(0, safe_experts, local_sole_pairs)
+            local_payload.extend(
+                (local_expert_group_columns.reshape(-1), local_sole_full, local_pair_full.reshape(-1))
+            )
+            level_metadata.append((groups, affected))
+
+        reduced = _reduce_sum(torch.cat(local_payload, dim=0), self.reducer)
+        expert_group_counts: list[torch.Tensor] = []
+        sole_expert_counts: list[torch.Tensor] = []
+        sole_pair_counts: list[torch.Tensor] = []
+        offset = 0
+        for level, (groups, affected) in enumerate(level_metadata):
+            column_size = num_experts * 2
+            columns = reduced[offset : offset + column_size].view(num_experts, 2)
+            offset += column_size
+            sole = reduced[offset : offset + num_experts]
+            offset += num_experts
+            pair_size = num_experts * num_experts
+            pairs = reduced[offset : offset + pair_size].view(num_experts, num_experts)
+            offset += pair_size
+
+            updated_expert_group = stats.expert_group_counts[level].clone()
+            updated_expert_group.index_copy_(1, groups, columns)
+            expert_group_counts.append(updated_expert_group)
+            sole_expert_counts.append(torch.where(affected, sole, stats.sole_expert_counts[level]))
+            sole_pair_counts.append(torch.where(affected.view(-1, 1), pairs, stats.sole_pair_counts[level]))
+
+        return _SwapStats(
+            owner_ranks=updated_owner_ranks,
+            expert_token_counts=stats.expert_token_counts,
+            expert_assignment_counts=stats.expert_assignment_counts,
+            base_counts=tuple(updated_base_counts),
+            expert_group_counts=tuple(expert_group_counts),
+            sole_expert_counts=tuple(sole_expert_counts),
+            sole_pair_counts=tuple(sole_pair_counts),
+            local_token_group_counts=tuple(updated_local_counts),
+        )
 
     def _swap_candidates(
         self,
         stats: _SwapStats,
         current_cost: _TensorCost,
         used: torch.Tensor,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        num_experts = int(stats.owner_ranks.numel())
+        cache_key = (str(stats.owner_ranks.device), num_experts)
+        pairs = self._swap_pair_cache.get(cache_key)
+        if pairs is None:
+            pairs = torch.triu_indices(
+                num_experts,
+                num_experts,
+                offset=1,
+                device=stats.owner_ranks.device,
+            ).transpose(0, 1)
+            self._swap_pair_cache[cache_key] = pairs
+        if pairs.numel() == 0:
+            return pairs, torch.empty((0,), dtype=torch.bool, device=stats.owner_ranks.device)
         bottlenecks = torch.stack(
             (
                 current_cost.peak_communication_rank.reshape(-1)[0],
@@ -591,15 +711,22 @@ class CurrentRoutePlanner:
             )
         )
         hot_mask = (stats.owner_ranks.unsqueeze(1) == bottlenecks.view(1, -1)).any(dim=1) & ~used
-        cold_mask = ~hot_mask & ~used
-        hot = torch.nonzero(hot_mask, as_tuple=False).flatten()
-        cold = torch.nonzero(cold_mask, as_tuple=False).flatten()
-        if hot.numel() == 0 or cold.numel() == 0:
-            return torch.empty((0, 2), dtype=torch.long, device=stats.owner_ranks.device)
-        lhs = hot.repeat_interleave(cold.numel())
-        rhs = cold.repeat(hot.numel())
+        lhs, rhs = pairs[:, 0], pairs[:, 1]
+        lhs_hot = hot_mask.index_select(0, lhs)
+        rhs_hot = hot_mask.index_select(0, rhs)
+        available = ~used.index_select(0, lhs) & ~used.index_select(0, rhs)
         different_rank = stats.owner_ranks.index_select(0, lhs) != stats.owner_ranks.index_select(0, rhs)
-        return torch.stack((lhs[different_rank], rhs[different_rank]), dim=1)
+        valid = (lhs_hot ^ rhs_hot) & available & different_rank
+        experts_per_rank = max(1, num_experts // self.ep_size)
+        possible_hot_counts = (experts_per_rank, min(num_experts, 2 * experts_per_rank))
+        max_candidates = max(hot * (num_experts - hot) for hot in possible_hot_counts)
+        max_candidates = min(int(pairs.shape[0]), max_candidates)
+        if max_candidates == 0:
+            return pairs[:0], valid[:0]
+        pair_order = torch.arange(pairs.shape[0], dtype=torch.long, device=pairs.device)
+        priority = torch.where(valid, pairs.shape[0] - pair_order, -pair_order - 1)
+        compact_indices = priority.topk(max_candidates, largest=True, sorted=True).indices
+        return pairs.index_select(0, compact_indices), valid.index_select(0, compact_indices)
 
     def _local_layout_stats(
         self,
@@ -995,14 +1122,12 @@ class CurrentRoutePlanner:
         swap_budget = max(0, int(max_swaps))
         replica_budget = max(0, int(max_replicas))
         token_hits: torch.Tensor | None = None
-        global_expert_counts: torch.Tensor | None = None
         swap_stats: _SwapStats | None = None
         if swap_budget:
             token_hits = torch.zeros((selected.shape[0], owners.numel()), dtype=torch.float32, device=device)
             if selected.numel():
                 token_hits.scatter_(1, selected, 1.0)
             swap_stats = self._initial_swap_stats(token_hits, selected, owners)
-            global_expert_counts = swap_stats.expert_counts
             baseline_tensor_cost = self._current_swap_cost(swap_stats)
         else:
             owner_ranks = torch.div(owners, self.slots_per_rank, rounding_mode="floor")
@@ -1014,37 +1139,37 @@ class CurrentRoutePlanner:
         swap_action_rows: list[torch.Tensor] = []
         replica_action_rows: list[torch.Tensor] = []
         used = torch.zeros((owners.numel(),), dtype=torch.bool, device=device)
-        # Keep fixed-budget rounds device-side; a rejected round deactivates all later actions.
-        swap_active = torch.ones((), dtype=torch.bool, device=device)
         post_swap_cost = baseline_tensor_cost
         swap_started = time.perf_counter()
         for swap_round in range(swap_budget):
             assert swap_stats is not None
             current = self._current_swap_cost(swap_stats)
-            pairs = self._swap_candidates(swap_stats, current, used)
+            pairs, valid_pairs = self._swap_candidates(swap_stats, current, used)
             if pairs.numel() == 0:
                 break
             assert token_hits is not None
-            candidate_cost, _candidate_group_counts = self._swap_candidate_costs(swap_stats, pairs)
-            best_index = candidate_cost.total.argmin()
-            best_total = candidate_cost.total.index_select(0, best_index.view(1))[0]
+            candidate_cost, candidate_group_counts = self._swap_candidate_costs(swap_stats, pairs)
+            candidate_total = torch.where(
+                valid_pairs, candidate_cost.total, torch.full_like(candidate_cost.total, math.inf)
+            )
+            best_index = candidate_total.argmin()
+            best_total = candidate_total.index_select(0, best_index.view(1))[0]
             pair = pairs.index_select(0, best_index.view(1))[0]
-            accepted = swap_active & (best_total < current.total.reshape(-1)[0])
-            swap_active = accepted
-            post_swap_cost = self._where_cost(accepted, self._index_cost(candidate_cost, best_index), current)
+            accepted = best_total < current.total.reshape(-1)[0]
+            if not bool(accepted.item()):
+                break
+            post_swap_cost = self._index_cost(candidate_cost, best_index)
             chosen_slots = owners.index_select(0, pair)
-            swap_action_rows.append(torch.cat((accepted.to(torch.long).view(1), chosen_slots, pair), dim=0))
+            swap_action_rows.append(torch.cat((torch.ones((1,), dtype=torch.long, device=device), chosen_slots, pair)))
 
-            updated_owners = owners.clone()
-            updated_owners.scatter_(0, pair, chosen_slots.flip(0))
-            owners = torch.where(accepted, updated_owners, owners)
-            updated_used = used.clone()
-            updated_used.scatter_(0, pair, True)
-            used = torch.where(accepted, updated_used, used)
+            owners.scatter_(0, pair, chosen_slots.flip(0))
+            used.scatter_(0, pair, True)
 
             if swap_round + 1 < swap_budget:
-                assert global_expert_counts is not None
-                swap_stats = self._swap_stats(token_hits, global_expert_counts, owners)
+                selected_base_counts = tuple(
+                    counts.index_select(0, best_index.view(1)).squeeze(0) for counts in candidate_group_counts
+                )
+                swap_stats = self._update_swap_stats(token_hits, swap_stats, pair, selected_base_counts)
 
         virtual_layout.fill_(-1)
         virtual_layout.scatter_(0, owners, logical_ids)

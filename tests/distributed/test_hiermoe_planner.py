@@ -447,7 +447,7 @@ def test_incremental_swap_cost_matches_full_layout_oracle_with_group_collisions(
     layout, owners, slots_per_rank = _identity_layout(4, 2)
     selected = torch.tensor(
         [
-            [0, 1, 2, 3],
+            [0, 0, 2, 3],
             [0, 1, 2, 4],
             [0, 1, 5, 6],
             [2, 3, 6, 7],
@@ -489,6 +489,101 @@ def test_incremental_swap_cost_matches_full_layout_oracle_with_group_collisions(
     assert torch.allclose(incremental.compute, full.compute)
     assert torch.equal(incremental.peak_communication_rank, full.peak_communication_rank)
     assert torch.equal(incremental.peak_compute_rank, full.peak_compute_rank)
+
+
+def test_incremental_swap_state_update_matches_second_round_full_oracle():
+    layout, owners, slots_per_rank = _identity_layout(4, 2)
+    selected = torch.tensor(
+        [
+            [0, 0, 2, 3],
+            [0, 1, 2, 4],
+            [0, 1, 5, 6],
+            [2, 3, 6, 7],
+            [0, 2, 4, 6],
+        ]
+    )
+    planner = CurrentRoutePlanner(
+        hierarchy=_hierarchy(4, (2, 4)),
+        perf_model=HierMoEPerfModel.default(),
+        hidden_size=4,
+        bytes_per_element=2,
+        slots_per_rank=slots_per_rank,
+        forward_compute_per_assignment=0.25,
+    )
+    token_hits = torch.zeros((selected.shape[0], owners.numel()), dtype=torch.float32)
+    token_hits.scatter_(1, selected, 1.0)
+    initial = planner._initial_swap_stats(token_hits, selected, owners)  # noqa: SLF001
+    first_pair = torch.tensor([[0, 4]])
+    _first_cost, first_groups = planner._swap_candidate_costs(initial, first_pair)  # noqa: SLF001
+    updated = planner._update_swap_stats(  # noqa: SLF001
+        token_hits,
+        initial,
+        first_pair[0],
+        tuple(counts[0] for counts in first_groups),
+    )
+
+    first_layout = layout.clone()
+    first_layout[owners[0]], first_layout[owners[4]] = (
+        first_layout[owners[4]].clone(),
+        first_layout[owners[0]].clone(),
+    )
+    updated_owners = owners.clone()
+    updated_owners[0], updated_owners[4] = owners[4], owners[0]
+    current_full = planner._score_layouts(  # noqa: SLF001
+        selected,
+        first_layout,
+        updated_owners,
+        torch.zeros(selected.shape[0], dtype=torch.long),
+        step=0,
+        layer_seed=0,
+        max_copies=1,
+    )
+    current_incremental = planner._current_swap_cost(updated)  # noqa: SLF001
+    assert torch.allclose(current_incremental.communication, current_full.communication)
+    assert torch.allclose(current_incremental.compute, current_full.compute)
+
+    second_pairs = torch.tensor([[1, 6], [2, 7]])
+    second_incremental, _second_groups = planner._swap_candidate_costs(  # noqa: SLF001
+        updated, second_pairs
+    )
+    candidates = first_layout.repeat(second_pairs.shape[0], 1)
+    for index, (lhs, rhs) in enumerate(second_pairs.tolist()):
+        lhs_slot, rhs_slot = int(updated_owners[lhs]), int(updated_owners[rhs])
+        candidates[index, lhs_slot], candidates[index, rhs_slot] = (
+            candidates[index, rhs_slot].clone(),
+            candidates[index, lhs_slot].clone(),
+        )
+    second_full = planner._score_layouts(  # noqa: SLF001
+        selected,
+        candidates,
+        updated_owners,
+        torch.zeros(selected.shape[0], dtype=torch.long),
+        step=0,
+        layer_seed=0,
+        max_copies=1,
+    )
+    assert torch.allclose(second_incremental.communication, second_full.communication)
+    assert torch.allclose(second_incremental.compute, second_full.compute)
+    assert torch.equal(second_incremental.peak_communication_rank, second_full.peak_communication_rank)
+    assert torch.equal(second_incremental.peak_compute_rank, second_full.peak_compute_rank)
+
+
+def test_swap_statistics_separate_unique_token_hits_from_raw_assignments():
+    _layout, owners, slots_per_rank = _identity_layout(2, 2)
+    selected = torch.tensor([[0, 0], [0, 1], [2, 3]])
+    planner = CurrentRoutePlanner(
+        hierarchy=_hierarchy(2),
+        perf_model=HierMoEPerfModel.default(),
+        hidden_size=1,
+        bytes_per_element=1,
+        slots_per_rank=slots_per_rank,
+    )
+    token_hits = torch.zeros((selected.shape[0], owners.numel()), dtype=torch.float32)
+    token_hits.scatter_(1, selected, 1.0)
+    stats = planner._initial_swap_stats(token_hits, selected, owners)  # noqa: SLF001
+
+    assert stats.expert_token_counts.tolist() == [2.0, 1.0, 1.0, 1.0]
+    assert stats.expert_assignment_counts.tolist() == [3.0, 1.0, 1.0, 1.0]
 
 
 def test_incremental_replica_cost_matches_full_layout_oracle():
