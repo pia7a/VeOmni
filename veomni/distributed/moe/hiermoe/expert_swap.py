@@ -1857,7 +1857,7 @@ class ExpertSwapManager:
         expert_swap_interval: int,
         expert_swap_max_pairs_per_layer: int,
         redundant_slot_increment_per_device: int,
-        max_slot_op_search_rounds: int,
+        max_replica_rounds: int,
         smooth_max_gamma: float,
         hierarchy: Hierarchy,
         perf_model: HierMoEPerfModel,
@@ -1871,7 +1871,7 @@ class ExpertSwapManager:
         self.expert_swap_interval = int(expert_swap_interval)
         self.expert_swap_max_pairs_per_layer = max(0, int(expert_swap_max_pairs_per_layer))
         self.redundant_slot_increment_per_device = max(0, int(redundant_slot_increment_per_device))
-        self.max_slot_op_search_rounds = max(0, int(max_slot_op_search_rounds))
+        self.max_replica_rounds = max(0, int(max_replica_rounds))
         self.smooth_max_gamma = float(smooth_max_gamma)
         self.hierarchy = hierarchy
         self.perf_model = perf_model
@@ -2182,6 +2182,7 @@ class ExpertSwapManager:
         del chosen, redundant_groups
         if layer.slot_to_logical is None:
             raise RuntimeError(f"HierMoE layer {layer.key} has no physical slot layout.")
+        copy_slots, copy_mask = layer.copy_slots_for_device(selected.device)
         physical = assign_tokens_to_copies(
             selected,
             layer.slot_to_logical,
@@ -2191,7 +2192,9 @@ class ExpertSwapManager:
             owner_slots=layer.logical_to_physical,
             step=max(0, int(layer.latest_route_step)),
             layer_seed=zlib.crc32(layer.key.encode("utf-8")),
-            max_copies=max(2, 1 + self.max_slot_op_search_rounds),
+            copy_slots=copy_slots,
+            copy_mask=copy_mask,
+            validate_copy_table=False,
         )
         return physical.squeeze(-1) if original_ndim == 1 else physical
 
@@ -2766,6 +2769,7 @@ class ExpertSwapManager:
                 communication_scale=1.0,
                 forward_compute_per_assignment=1.0,
             )
+            copy_slots, _copy_mask = layer.copy_slots_for_device(selected.device)
             reference = planner.score_layout(
                 selected,
                 timing.slot_to_logical,
@@ -2773,7 +2777,7 @@ class ExpertSwapManager:
                 owner_slots=layer.logical_to_physical,
                 step=timing.step,
                 layer_seed=zlib.crc32(layer.key.encode("utf-8")),
-                max_copies=max(2, 1 + self.max_slot_op_search_rounds),
+                max_copies=int(copy_slots.shape[1]),
             )
             values = torch.tensor(
                 [
@@ -2913,7 +2917,7 @@ class ExpertSwapManager:
                 layer.logical_to_physical,
                 source_ranks=self.ep_rank,
                 max_swaps=self.expert_swap_max_pairs_per_layer,
-                max_replicas=self.max_slot_op_search_rounds if layer.slot_layout_enabled else 0,
+                max_replicas=self.max_replica_rounds if layer.slot_layout_enabled else 0,
                 step=step,
                 layer_seed=zlib.crc32(layer.key.encode("utf-8")),
             )

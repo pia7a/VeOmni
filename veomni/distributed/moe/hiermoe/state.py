@@ -36,7 +36,8 @@ class HierMoEState:
     expert_swap_interval: int
     expert_swap_max_pairs_per_layer: int
     redundant_slot_increment_per_device: int
-    max_slot_op_search_rounds: int
+    max_slot_op_search_rounds: int | None
+    max_replica_rounds: int
     expert_swap_mode: str
     debug_validate: bool
     current_step: int
@@ -55,6 +56,13 @@ class HierMoEState:
 _STATE: HierMoEState | None = None
 
 
+def _resolve_max_replica_rounds(configured: int | None, redundant_slots_per_rank: int, ep_size: int) -> int:
+    capacity = max(0, int(redundant_slots_per_rank)) * max(0, int(ep_size))
+    if configured is None:
+        return capacity
+    return min(max(0, int(configured)), capacity)
+
+
 def configure_hiermoe(
     config: Any,
     ep_group: dist.ProcessGroup | None,
@@ -67,6 +75,12 @@ def configure_hiermoe(
 
     ep_size = dist.get_world_size(ep_group) if ep_group is not None else 1
     ep_rank = dist.get_rank(ep_group) if ep_group is not None else 0
+    configured_replica_rounds = config.max_slot_op_search_rounds
+    max_replica_rounds = _resolve_max_replica_rounds(
+        configured_replica_rounds,
+        config.redundant_slot_increment_per_device,
+        ep_size,
+    )
     hierarchy = infer_hierarchy(
         ep_size=ep_size,
         topology=str(config.topology),
@@ -111,7 +125,7 @@ def configure_hiermoe(
             expert_swap_interval=int(config.expert_swap_interval),
             expert_swap_max_pairs_per_layer=int(config.expert_swap_max_pairs_per_layer),
             redundant_slot_increment_per_device=int(config.redundant_slot_increment_per_device),
-            max_slot_op_search_rounds=int(config.max_slot_op_search_rounds),
+            max_replica_rounds=max_replica_rounds,
             smooth_max_gamma=float(config.smooth_max_gamma),
             hierarchy=hierarchy,
             perf_model=perf_model,
@@ -127,7 +141,10 @@ def configure_hiermoe(
         expert_swap_interval=int(config.expert_swap_interval),
         expert_swap_max_pairs_per_layer=int(config.expert_swap_max_pairs_per_layer),
         redundant_slot_increment_per_device=max(0, int(config.redundant_slot_increment_per_device)),
-        max_slot_op_search_rounds=max(0, int(config.max_slot_op_search_rounds)),
+        max_slot_op_search_rounds=(
+            None if configured_replica_rounds is None else max(0, int(configured_replica_rounds))
+        ),
+        max_replica_rounds=max_replica_rounds,
         expert_swap_mode=str(config.expert_swap_mode),
         debug_validate=bool(config.debug_validate),
         current_step=0,
@@ -142,7 +159,7 @@ def configure_hiermoe(
         logger.info_rank0(
             "HierMoE configured: active=%s ep_size=%s hierarchy=%s perf_model_source=%s expert_swap=%s "
             "expert_swap_max_pairs_per_layer=%s expert_swap_mode=%s redundant_slot_increment_per_device=%s "
-            "max_slot_op_search_rounds=%s",
+            "max_slot_op_search_rounds=%s replica_slot_capacity=%s max_replica_rounds=%s",
             active,
             ep_size,
             hierarchy.group_sizes,
@@ -152,6 +169,8 @@ def configure_hiermoe(
             config.expert_swap_mode,
             config.redundant_slot_increment_per_device,
             config.max_slot_op_search_rounds,
+            int(config.redundant_slot_increment_per_device) * ep_size,
+            max_replica_rounds,
         )
     return _STATE
 

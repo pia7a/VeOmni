@@ -466,9 +466,14 @@ class HierMoEConfig:
             )
         },
     )
-    max_slot_op_search_rounds: int = field(
-        default=1,
-        metadata={"help": "Maximum accepted replica placements per MoE layer; 0 disables replica planning."},
+    max_slot_op_search_rounds: Optional[int] = field(
+        default=None,
+        metadata={
+            "help": (
+                "Maximum accepted replica placements per MoE layer. None uses the total redundant-slot capacity "
+                "(redundant_slot_increment_per_device * ep_size); 0 disables replica planning."
+            )
+        },
     )
     expert_swap_mode: Literal["step", "layer"] = field(
         default="step",
@@ -519,7 +524,7 @@ class HierMoEConfig:
             raise ValueError("train.hiermoe.expert_swap_max_pairs_per_layer must be >= 0.")
         if self.redundant_slot_increment_per_device < 0:
             raise ValueError("train.hiermoe.redundant_slot_increment_per_device must be >= 0.")
-        if self.max_slot_op_search_rounds < 0:
+        if self.max_slot_op_search_rounds is not None and self.max_slot_op_search_rounds < 0:
             raise ValueError("train.hiermoe.max_slot_op_search_rounds must be >= 0.")
         if self.expert_swap_mode not in {"step", "layer"}:
             raise ValueError("train.hiermoe.expert_swap_mode must be 'step' or 'layer'.")

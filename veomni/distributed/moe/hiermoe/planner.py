@@ -204,6 +204,9 @@ def assign_tokens_to_copies(
     step: int = 0,
     layer_seed: int = 0,
     max_copies: int = 2,
+    copy_slots: torch.Tensor | None = None,
+    copy_mask: torch.Tensor | None = None,
+    validate_copy_table: bool = True,
 ) -> torch.Tensor:
     """Map logical routes to physical slots with deterministic locality priorities.
 
@@ -248,19 +251,49 @@ def assign_tokens_to_copies(
             include_self=True,
         )
 
-    copy_limit = max(1, min(int(max_copies), num_slots))
-    logical_ids = torch.arange(num_experts, device=selected.device, dtype=torch.long)
-    slot_ids = torch.arange(num_slots, device=selected.device, dtype=torch.long).view(1, num_slots, 1)
-    matches = layouts.unsqueeze(-1) == logical_ids.view(1, 1, num_experts)
-    masked_slots = torch.where(matches, slot_ids, torch.full_like(slot_ids, num_slots))
-    copy_slots = masked_slots.sort(dim=1).values[:, :copy_limit].transpose(1, 2).contiguous()
-    if (copy_slots[:, :, 0] >= num_slots).any():
+    if copy_slots is None:
+        copy_limit = max(1, min(int(max_copies), num_slots))
+        logical_ids = torch.arange(num_experts, device=selected.device, dtype=torch.long)
+        slot_ids = torch.arange(num_slots, device=selected.device, dtype=torch.long).view(1, num_slots, 1)
+        matches = layouts.unsqueeze(-1) == logical_ids.view(1, 1, num_experts)
+        masked_slots = torch.where(matches, slot_ids, torch.full_like(slot_ids, num_slots))
+        routed_copy_slots = masked_slots.sort(dim=1).values[:, :copy_limit].transpose(1, 2).contiguous()
+        copy_valid = routed_copy_slots < num_slots
+    else:
+        cached_slots = copy_slots.to(device=selected.device, dtype=torch.long, non_blocking=True)
+        if cached_slots.ndim != 2 or cached_slots.shape[0] != num_experts:
+            raise ValueError(
+                f"copy_slots must have shape [{num_experts}, copies], got shape={tuple(cached_slots.shape)}."
+            )
+        if cached_slots.shape[1] == 0:
+            raise ValueError("copy_slots must contain at least one copy column.")
+        routed_copy_slots = cached_slots.unsqueeze(0).expand(batch, -1, -1)
+        if copy_mask is None:
+            requested_valid = routed_copy_slots >= 0
+        else:
+            cached_mask = copy_mask.to(device=selected.device, dtype=torch.bool, non_blocking=True)
+            if cached_mask.shape != cached_slots.shape:
+                raise ValueError(
+                    f"copy_mask must match copy_slots shape={tuple(cached_slots.shape)}, got {tuple(cached_mask.shape)}."
+                )
+            requested_valid = cached_mask.unsqueeze(0).expand(batch, -1, -1)
+        in_bounds = (routed_copy_slots >= 0) & (routed_copy_slots < num_slots)
+        safe_cached_slots = routed_copy_slots.clamp(min=0, max=max(0, num_slots - 1))
+        cached_logicals = layouts.gather(1, safe_cached_slots.reshape(batch, -1)).view_as(routed_copy_slots)
+        expected_logicals = torch.arange(num_experts, device=selected.device).view(1, num_experts, 1)
+        matches_logical = cached_logicals == expected_logicals
+        if validate_copy_table and bool((requested_valid & ~(in_bounds & matches_logical)).any().item()):
+            raise ValueError("copy_slots contains a masked slot that does not hold the corresponding logical expert.")
+        copy_valid = requested_valid & in_bounds & matches_logical
+        copy_limit = int(cached_slots.shape[1])
+        routed_copy_slots = torch.where(copy_valid, routed_copy_slots, torch.full_like(routed_copy_slots, num_slots))
+    if (routed_copy_slots[:, :, 0] >= num_slots).any():
         raise ValueError("Every logical expert must retain at least one physical copy.")
 
     num_tokens, top_k = selected.shape
     flat_selected = selected.reshape(-1)
-    routed_slots = copy_slots.index_select(1, flat_selected).view(batch, num_tokens, top_k, copy_limit)
-    valid = routed_slots < num_slots
+    routed_slots = routed_copy_slots.index_select(1, flat_selected).view(batch, num_tokens, top_k, copy_limit)
+    valid = copy_valid.index_select(1, flat_selected).view(batch, num_tokens, top_k, copy_limit)
     safe_slots = routed_slots.clamp(max=max(0, num_slots - 1))
     copy_ranks = torch.div(safe_slots, max(1, int(slots_per_rank)), rounding_mode="floor")
     if isinstance(source_ranks, int):
@@ -1067,6 +1100,8 @@ class CurrentRoutePlanner:
             best_index = candidate_cost.total.argmin()
             best_total = candidate_cost.total.index_select(0, best_index.view(1))[0]
             accepted = replica_active & (best_total < current_layout_cost.total.reshape(-1)[0])
+            if not bool(accepted.item()):
+                break
             replica_active = accepted
             chosen_logical = logical.index_select(0, best_index.view(1))
             chosen_slot = destination.index_select(0, best_index.view(1))

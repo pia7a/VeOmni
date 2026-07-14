@@ -177,6 +177,60 @@ def test_replay_token_to_copy_matches_rank_local_runtime_ordinals():
     torch.testing.assert_close(replay, runtime)
 
 
+def test_token_to_copy_uses_compact_copy_table_independent_of_round_budget():
+    layout, owners, slots_per_rank = _identity_layout(4, 1, extra_slots=2)
+    layout[5] = 0
+    selected = torch.zeros((32, 1), dtype=torch.long)
+    copy_slots = torch.tensor([[0, 5], [3, -1], [6, -1], [9, -1]])
+    copy_mask = copy_slots >= 0
+
+    from_layout = assign_tokens_to_copies(
+        selected,
+        layout,
+        slots_per_rank=slots_per_rank,
+        source_ranks=2,
+        hierarchy_group_sizes=(2, 4),
+        owner_slots=owners,
+        step=7,
+        layer_seed=19,
+        max_copies=16,
+    )
+    from_cache = assign_tokens_to_copies(
+        selected,
+        layout,
+        slots_per_rank=slots_per_rank,
+        source_ranks=2,
+        hierarchy_group_sizes=(2, 4),
+        owner_slots=owners,
+        step=7,
+        layer_seed=19,
+        max_copies=1,
+        copy_slots=copy_slots,
+        copy_mask=copy_mask,
+    )
+
+    torch.testing.assert_close(from_cache, from_layout)
+
+
+def test_token_to_copy_rejects_mismatched_cached_slots():
+    layout, owners, slots_per_rank = _identity_layout(2, 2, extra_slots=1)
+    selected = torch.tensor([[0]])
+    copy_slots = torch.tensor([[0, 1], [1, -1], [3, -1], [4, -1]])
+    copy_mask = copy_slots >= 0
+
+    with pytest.raises(ValueError, match="does not hold"):
+        assign_tokens_to_copies(
+            selected,
+            layout,
+            slots_per_rank=slots_per_rank,
+            source_ranks=0,
+            hierarchy_group_sizes=(2,),
+            owner_slots=owners,
+            copy_slots=copy_slots,
+            copy_mask=copy_mask,
+        )
+
+
 def test_cost_deduplicates_communication_but_not_compute():
     layout, owners, slots_per_rank = _identity_layout(2, 2)
     routes = (torch.tensor([[0, 1]]), torch.empty((0, 2), dtype=torch.long))

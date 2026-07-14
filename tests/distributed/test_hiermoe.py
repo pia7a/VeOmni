@@ -57,7 +57,7 @@ def test_hiermoe_config_defaults_and_cli_override(tmp_path, monkeypatch):
     assert TrainingArguments().hiermoe.expert_swap is True
     assert TrainingArguments().hiermoe.expert_swap_max_pairs_per_layer == 1
     assert TrainingArguments().hiermoe.redundant_slot_increment_per_device == 0
-    assert TrainingArguments().hiermoe.max_slot_op_search_rounds == 1
+    assert TrainingArguments().hiermoe.max_slot_op_search_rounds is None
     assert TrainingArguments().hiermoe.expert_swap_mode == "step"
 
     config_path = tmp_path / "config.yaml"
@@ -108,6 +108,21 @@ data:
     assert args.train.hiermoe.redundant_slot_increment_per_device == 1
     assert args.train.hiermoe.max_slot_op_search_rounds == 3
     assert args.train.hiermoe.expert_swap_mode == "layer"
+
+
+@pytest.mark.parametrize(
+    ("configured", "slots_per_rank", "ep_size", "expected"),
+    [
+        (None, 1, 16, 16),
+        (None, 2, 16, 32),
+        (None, 0, 16, 0),
+        (0, 1, 16, 0),
+        (3, 1, 16, 3),
+        (32, 1, 16, 16),
+    ],
+)
+def test_hiermoe_replica_round_budget_resolution(configured, slots_per_rank, ep_size, expected):
+    assert hiermoe_state_module._resolve_max_replica_rounds(configured, slots_per_rank, ep_size) == expected
 
 
 def test_hiermoe_env_int_allows_negative_minimum(monkeypatch):
@@ -502,6 +517,7 @@ def test_default_perf_model_caps_auto_hierarchy_to_2d(monkeypatch):
             expert_swap_max_pairs_per_layer=1,
             redundant_slot_increment_per_device=0,
             max_slot_op_search_rounds=1,
+            max_replica_rounds=0,
             expert_swap_mode="step",
             debug_validate=False,
             current_step=0,
@@ -964,7 +980,7 @@ def test_redundant_slot_identity_layout_uses_compact_dispatch_until_copy_exists(
         expert_swap_interval=1,
         expert_swap_max_pairs_per_layer=1,
         redundant_slot_increment_per_device=1,
-        max_slot_op_search_rounds=1,
+        max_replica_rounds=1,
         smooth_max_gamma=10.0,
         hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
         perf_model=HierMoEPerfModel.default(),
@@ -997,7 +1013,7 @@ def test_redundant_slot_mapping_prefers_duplicate_copy_that_reuses_token_groups(
         expert_swap_interval=1,
         expert_swap_max_pairs_per_layer=1,
         redundant_slot_increment_per_device=1,
-        max_slot_op_search_rounds=1,
+        max_replica_rounds=1,
         smooth_max_gamma=10.0,
         hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
         perf_model=HierMoEPerfModel.default(),
@@ -1025,7 +1041,7 @@ def test_redundant_slot_mapping_uses_parallel_owner_rank_priority():
         expert_swap_interval=1,
         expert_swap_max_pairs_per_layer=1,
         redundant_slot_increment_per_device=1,
-        max_slot_op_search_rounds=1,
+        max_replica_rounds=1,
         smooth_max_gamma=10.0,
         hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
         perf_model=HierMoEPerfModel.default(),
@@ -1050,7 +1066,7 @@ def test_redundant_copy_groups_cache_invalidates_with_layout():
         expert_swap_interval=1,
         expert_swap_max_pairs_per_layer=1,
         redundant_slot_increment_per_device=1,
-        max_slot_op_search_rounds=1,
+        max_replica_rounds=1,
         smooth_max_gamma=10.0,
         hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
         perf_model=HierMoEPerfModel.default(),
@@ -1121,7 +1137,7 @@ def _slot_op_skips_asymmetric_optimizer_state_worker():
         expert_swap_interval=1,
         expert_swap_max_pairs_per_layer=1,
         redundant_slot_increment_per_device=1,
-        max_slot_op_search_rounds=1,
+        max_replica_rounds=1,
         smooth_max_gamma=10.0,
         hierarchy=Hierarchy(ep_size=world_size, group_sizes=(world_size,), source="test"),
         perf_model=HierMoEPerfModel.default(),
@@ -1734,7 +1750,7 @@ def test_redundant_slot_sync_zeros_only_accumulated_inactive_slot_gradients():
         expert_swap_interval=1,
         expert_swap_max_pairs_per_layer=1,
         redundant_slot_increment_per_device=1,
-        max_slot_op_search_rounds=1,
+        max_replica_rounds=1,
         smooth_max_gamma=10.0,
         hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
         perf_model=HierMoEPerfModel.default(),
