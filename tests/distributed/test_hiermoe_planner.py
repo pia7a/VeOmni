@@ -36,6 +36,15 @@ def _identity_layout(ep_size: int, experts_per_rank: int, extra_slots: int = 0):
     return layout, owners, slots_per_rank
 
 
+def _plan_sha256(plan) -> str:
+    payload = {
+        "actions": [action.format() for action in plan.actions],
+        "final_layout": list(plan.final_layout),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def test_token_to_copy_prefers_an_already_needed_rank():
     layout, _owners, slots_per_rank = _identity_layout(2, 2, extra_slots=1)
     layout[5] = 0
@@ -945,6 +954,40 @@ def test_replica_planning_uses_actual_empty_slots_with_noncontiguous_owners():
     assert [plan.final_layout[slot] for slot in owners.tolist()] == [0, 1, 2, 3]
 
 
+@pytest.mark.parametrize(
+    ("ep_size", "group_sizes"),
+    ((16, (8, 16)), (32, (8, 32)), (64, (8, 16, 64)), (16, (16,))),
+)
+def test_auto_replica_capacity_supports_large_ep_topologies(ep_size, group_sizes):
+    num_experts = 128
+    experts_per_rank = num_experts // ep_size
+    layout, owners, slots_per_rank = _identity_layout(ep_size, experts_per_rank, extra_slots=1)
+    routes_by_rank = []
+    for rank in range(ep_size):
+        local_expert = max(1, rank * experts_per_rank)
+        routes_by_rank.append(torch.tensor([[0, 0, 0, 0, 0, 0, 0, local_expert]], dtype=torch.long))
+
+    plan = plan_routes_by_rank(
+        routes_by_rank,
+        layout,
+        owners,
+        hierarchy=_hierarchy(ep_size, group_sizes),
+        perf_model=HierMoEPerfModel.default(),
+        hidden_size=1,
+        bytes_per_element=1,
+        slots_per_rank=slots_per_rank,
+        max_swaps=0,
+        max_replicas=ep_size,
+        communication_scale=0.0,
+        forward_compute_per_assignment=1.0,
+    )
+
+    assert plan.replica_rounds == ep_size - 1
+    replica_ranks = {action.dst_slot // slots_per_rank for action in plan.replicas}
+    assert replica_ranks == set(range(1, ep_size))
+    assert plan.final_layout[experts_per_rank] == -1
+
+
 @pytest.mark.skipif(
     "VEOMNI_HIERMOE_EP16_SNAPSHOT" not in os.environ,
     reason="Set VEOMNI_HIERMOE_EP16_SNAPSHOT to run the external EP16 route replay.",
@@ -957,9 +1000,14 @@ def test_external_ep16_route_snapshot_matches_golden():
     snapshot = load_route_snapshot(snapshot_path)
     assert [routes.shape[0] for routes in snapshot.routes_by_rank] == golden["snapshot"]["tokens_per_rank"]
 
-    layout, owners, slots_per_rank = _identity_layout(snapshot.ep_size, snapshot.num_experts // snapshot.ep_size, 1)
     calibration = golden["calibration"]
-    for config, max_swaps in (("P1R1", 1), ("P4R1", 4)):
+    for config in ("P1S0", "P4S0", "P0S1-auto", "P1S1-auto", "P4S1-auto"):
+        expected = golden["configs"][config]
+        layout, owners, slots_per_rank = _identity_layout(
+            snapshot.ep_size,
+            snapshot.num_experts // snapshot.ep_size,
+            expected["slot_increment_per_rank"],
+        )
         plan = plan_routes_by_rank(
             snapshot.routes_by_rank,
             layout,
@@ -969,14 +1017,16 @@ def test_external_ep16_route_snapshot_matches_golden():
             hidden_size=snapshot.hidden_size,
             bytes_per_element=snapshot.bytes_per_element,
             slots_per_rank=slots_per_rank,
-            max_swaps=max_swaps,
-            max_replicas=1,
+            max_swaps=expected["max_swaps"],
+            max_replicas=expected["max_replicas"],
             communication_scale=calibration["communication_scale"],
             forward_compute_per_assignment=calibration["forward_compute_per_assignment"],
             step=snapshot.step,
             layer_seed=24,
         )
-        expected = golden["configs"][config]
         assert [action.format() for action in plan.actions] == expected["actions"]
+        assert list(plan.final_layout) == expected["final_layout"]
         assert plan.final_cost.communication == pytest.approx(expected["communication_ms"], abs=1e-3)
         assert plan.final_cost.compute == pytest.approx(expected["compute_ms"], abs=1e-3)
+        assert plan.final_cost.total == pytest.approx(expected["total_ms"], abs=1e-3)
+        assert _plan_sha256(plan) == expected["plan_sha256"]

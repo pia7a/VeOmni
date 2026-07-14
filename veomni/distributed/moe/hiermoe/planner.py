@@ -24,6 +24,8 @@ from typing import Literal
 
 import torch
 
+from veomni.utils.accelerator_timing import AcceleratorEvent, record_accelerator_event, synchronize_accelerator
+
 from .perf_model import HierMoEPerfModel
 from .topology import Hierarchy
 
@@ -80,6 +82,7 @@ class PlacementPlan:
     replica_collective_ms: float
     decision_sync_ms: float
     finalization_ms: float
+    device_timing_ms: dict[str, float] | None = None
 
     @property
     def swaps(self) -> tuple[PlacementAction, ...]:
@@ -385,6 +388,7 @@ class CurrentRoutePlanner:
         forward_compute_per_assignment: float = 0.0,
         reducer: ReduceSum | None = None,
         candidate_chunk_size: int = 32,
+        record_device_timing: bool = False,
     ) -> None:
         self.hierarchy = hierarchy
         self.perf_model = perf_model
@@ -395,11 +399,45 @@ class CurrentRoutePlanner:
         self.forward_compute_per_assignment = float(forward_compute_per_assignment)
         self.reducer = reducer
         self.candidate_chunk_size = max(1, int(candidate_chunk_size))
+        self.record_device_timing = bool(record_device_timing)
         self.last_replica_timing_ms: dict[str, float] = {}
         self._last_swap_collective_ms = 0.0
         self._last_replica_collective_ms = 0.0
         self._rank_distance_cache: dict[str, torch.Tensor] = {}
         self._swap_pair_cache: dict[tuple[str, int], torch.Tensor] = {}
+        self._device_event_pairs: dict[str, list[tuple[AcceleratorEvent | None, AcceleratorEvent | None]]] | None = (
+            None
+        )
+
+    def _device_event(self) -> AcceleratorEvent | None:
+        return record_accelerator_event() if self._device_event_pairs is not None else None
+
+    def _record_device_interval(
+        self,
+        name: str,
+        start: AcceleratorEvent | None,
+        end: AcceleratorEvent | None,
+    ) -> None:
+        if self._device_event_pairs is not None:
+            self._device_event_pairs.setdefault(name, []).append((start, end))
+
+    def _reduce_with_timing(self, tensor: torch.Tensor, name: str) -> torch.Tensor:
+        start = self._device_event()
+        reduced = _reduce_sum(tensor, self.reducer)
+        self._record_device_interval(name, start, self._device_event())
+        return reduced
+
+    def _finalize_device_timing(self) -> dict[str, float] | None:
+        pairs = self._device_event_pairs
+        if pairs is None:
+            return None
+        synchronize_accelerator()
+        timings = {
+            name: sum(start.elapsed_time(end) for start, end in intervals if start is not None and end is not None)
+            for name, intervals in pairs.items()
+        }
+        self._device_event_pairs = None
+        return timings
 
     @property
     def ep_size(self) -> int:
@@ -566,9 +604,9 @@ class CurrentRoutePlanner:
             torch.ones(selected.numel(), dtype=torch.float32, device=selected.device),
         )
         local_token_counts = token_hits.sum(dim=0)
-        reduced = _reduce_sum(
+        reduced = self._reduce_with_timing(
             torch.cat((local_token_counts, local_assignment_counts, *local_parts), dim=0),
-            self.reducer,
+            "route_collective",
         )
         num_experts = local_assignment_counts.numel()
         expert_token_counts = reduced[:num_experts]
@@ -694,7 +732,7 @@ class CurrentRoutePlanner:
             level_metadata.append((groups, affected))
 
         collective_started = time.perf_counter()
-        reduced = _reduce_sum(torch.cat(local_payload, dim=0), self.reducer)
+        reduced = self._reduce_with_timing(torch.cat(local_payload, dim=0), "swap_collective")
         self._last_swap_collective_ms = (time.perf_counter() - collective_started) * 1000.0
         expert_group_counts: list[torch.Tensor] = []
         sole_expert_counts: list[torch.Tensor] = []
@@ -869,7 +907,7 @@ class CurrentRoutePlanner:
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
         widths = [row.shape[1] for row in level_counts]
         packed = torch.cat((*level_counts, assignments), dim=1)
-        packed = _reduce_sum(packed, self.reducer)
+        packed = self._reduce_with_timing(packed, "route_collective")
         offset = 0
         global_counts: list[torch.Tensor] = []
         for width in widths:
@@ -1082,7 +1120,7 @@ class CurrentRoutePlanner:
 
         packed = torch.cat((*local_level_deltas, assignment_delta), dim=1)
         collective_started = time.perf_counter()
-        reduced = _reduce_sum(packed, self.reducer)
+        reduced = self._reduce_with_timing(packed, "replica_collective")
         self._last_replica_collective_ms = (time.perf_counter() - collective_started) * 1000.0
         offset = 0
         candidate_base_counts: list[torch.Tensor] = []
@@ -1443,6 +1481,8 @@ class CurrentRoutePlanner:
         layer_seed: int = 0,
     ) -> PlacementPlan:
         started = time.perf_counter()
+        self._device_event_pairs = {} if self.record_device_timing else None
+        planning_device_started = self._device_event()
         selected = selected_experts.to(torch.long)
         if selected.ndim == 1:
             selected = selected.unsqueeze(-1)
@@ -1469,6 +1509,7 @@ class CurrentRoutePlanner:
         initial_layout_tensor = virtual_layout.clone()
 
         stats_started = time.perf_counter()
+        stats_device_started = self._device_event()
         swap_budget = max(0, int(max_swaps))
         replica_capacity = max(0, int(virtual_layout.numel() - owners.numel()))
         replica_budget = min(max(0, int(max_replicas)), replica_capacity)
@@ -1494,6 +1535,7 @@ class CurrentRoutePlanner:
             baseline_tensor_cost = self._tensor_cost(global_counts, global_assignment)
             current_base_counts = tuple(counts[0] for counts in global_counts)
             current_assignment_counts = global_assignment[0]
+        self._record_device_interval("route_stats", stats_device_started, self._device_event())
         route_stats_ms = (time.perf_counter() - stats_started) * 1000.0
 
         swap_action_rows: list[torch.Tensor] = []
@@ -1511,6 +1553,7 @@ class CurrentRoutePlanner:
         for swap_round in range(swap_budget):
             assert swap_stats is not None
             score_started = time.perf_counter()
+            score_device_started = self._device_event()
             current = self._current_swap_cost(swap_stats)
             pairs, valid_pairs = self._swap_candidates(swap_stats, current, used)
             if pairs.numel() == 0:
@@ -1525,6 +1568,7 @@ class CurrentRoutePlanner:
             best_total = candidate_total.index_select(0, best_index.view(1))[0]
             pair = pairs.index_select(0, best_index.view(1))[0]
             accepted = best_total < current.total.reshape(-1)[0]
+            self._record_device_interval("swap_score", score_device_started, self._device_event())
             swap_score_ms += (time.perf_counter() - score_started) * 1000.0
             decision_started = time.perf_counter()
             if not bool(accepted.item()):
@@ -1547,7 +1591,9 @@ class CurrentRoutePlanner:
 
             if swap_round + 1 < swap_budget:
                 update_started = time.perf_counter()
+                update_device_started = self._device_event()
                 swap_stats = self._update_swap_stats(token_hits, swap_stats, pair, current_base_counts)
+                self._record_device_interval("swap_update", update_device_started, self._device_event())
                 update_elapsed_ms = (time.perf_counter() - update_started) * 1000.0
                 swap_collective_ms += self._last_swap_collective_ms
                 swap_update_ms += max(0.0, update_elapsed_ms - self._last_swap_collective_ms)
@@ -1560,6 +1606,7 @@ class CurrentRoutePlanner:
         current_layout_cost = post_swap_cost
         replica_stats: _ReplicaStats | None = None
         if replica_budget:
+            replica_init_device_started = self._device_event()
             replica_stats = self._initial_replica_stats(
                 selected,
                 owners,
@@ -1570,6 +1617,7 @@ class CurrentRoutePlanner:
                 base_counts=current_base_counts,
                 assignment_counts=current_assignment_counts,
             )
+            self._record_device_interval("replica_init", replica_init_device_started, self._device_event())
         rank_slot_ids = torch.arange(virtual_layout.numel(), dtype=torch.long, device=device).view(
             self.ep_size, self.slots_per_rank
         )
@@ -1588,6 +1636,7 @@ class CurrentRoutePlanner:
         for _round in range(replica_budget):
             assert replica_stats is not None
             score_started = time.perf_counter()
+            score_device_started = self._device_event()
             bottlenecks = torch.stack(
                 (
                     current_layout_cost.peak_communication_rank.reshape(-1)[0],
@@ -1624,6 +1673,7 @@ class CurrentRoutePlanner:
             best_index = candidate_total.argmin()
             best_total = candidate_total.index_select(0, best_index.view(1))[0]
             accepted = best_total < current_layout_cost.total.reshape(-1)[0]
+            self._record_device_interval("replica_score", score_device_started, self._device_event())
             score_elapsed_ms = (time.perf_counter() - score_started) * 1000.0
             replica_collective_ms += self._last_replica_collective_ms
             replica_score_ms += max(0.0, score_elapsed_ms - self._last_replica_collective_ms)
@@ -1656,6 +1706,7 @@ class CurrentRoutePlanner:
             updated_layout.scatter_(0, chosen_slot, chosen_logical)
             virtual_layout = updated_layout
             update_started = time.perf_counter()
+            update_device_started = self._device_event()
             self._apply_replica_candidate(
                 replica_stats,
                 candidate_batch,
@@ -1664,6 +1715,7 @@ class CurrentRoutePlanner:
                 chosen_rank,
                 chosen_slot,
             )
+            self._record_device_interval("replica_update", update_device_started, self._device_event())
             replica_cursors.scatter_add_(0, chosen_rank, torch.ones_like(chosen_rank))
             current_layout_cost = self._index_cost(candidate_batch.cost, best_index)
             replica_update_ms += (time.perf_counter() - update_started) * 1000.0
@@ -1689,6 +1741,8 @@ class CurrentRoutePlanner:
         initial_layout = tuple(int(value) for value in initial_layout_tensor.detach().cpu().tolist())
         final_layout = tuple(int(value) for value in virtual_layout.detach().cpu().tolist())
         finalization_ms = (time.perf_counter() - finalization_started) * 1000.0
+        self._record_device_interval("planning", planning_device_started, self._device_event())
+        device_timing_ms = self._finalize_device_timing()
         planning_ms = (time.perf_counter() - started) * 1000.0
         return PlacementPlan(
             actions=tuple(actions),
@@ -1710,6 +1764,7 @@ class CurrentRoutePlanner:
             replica_collective_ms=replica_collective_ms,
             decision_sync_ms=decision_sync_ms,
             finalization_ms=finalization_ms,
+            device_timing_ms=device_timing_ms,
         )
 
 

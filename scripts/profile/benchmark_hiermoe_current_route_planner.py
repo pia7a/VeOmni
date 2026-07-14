@@ -5,13 +5,13 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib
 import json
 import math
 import os
 import statistics
 import time
-import zlib
 from pathlib import Path
 
 import torch
@@ -53,6 +53,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--stress-tokens", type=int, default=16384)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--backend", choices=("hccl", "gloo"), default="hccl")
+    parser.add_argument(
+        "--device-timing",
+        action="store_true",
+        help="Record synchronized accelerator-event stage timings for diagnosis.",
+    )
     return parser.parse_args()
 
 
@@ -105,8 +110,13 @@ def _speedup(baseline: float, current: float) -> float:
     return 1.0 if baseline <= 0.0 else math.inf
 
 
-def _plan_digest(plan) -> int:
-    return zlib.crc32(repr((plan.actions, plan.final_layout)).encode("utf-8"))
+def _plan_sha256(plan) -> str:
+    payload = {
+        "actions": [action.format() for action in plan.actions],
+        "final_layout": list(plan.final_layout),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _benchmark_config(
@@ -127,6 +137,7 @@ def _benchmark_config(
     warmup: int,
     iterations: int,
     device: torch.device,
+    record_device_timing: bool,
 ) -> dict[str, object]:
     ep_size = hierarchy.ep_size
     slots_per_rank = num_experts // ep_size + slots_per_rank_increment
@@ -147,6 +158,7 @@ def _benchmark_config(
         communication_scale=communication_scale,
         forward_compute_per_assignment=compute_scale,
         reducer=reducer,
+        record_device_timing=record_device_timing,
     )
     max_replicas = slots_per_rank_increment * ep_size
     metric_names = (
@@ -161,11 +173,33 @@ def _benchmark_config(
         "decision_sync_ms",
         "finalization_ms",
     )
-    samples = {name: [] for name in ("external_ms", *metric_names)}
+    device_metric_names = (
+        "planning",
+        "route_stats",
+        "route_collective",
+        "swap_score",
+        "swap_update",
+        "swap_collective",
+        "replica_init",
+        "replica_score",
+        "replica_update",
+        "replica_collective",
+    )
+    samples = {
+        name: []
+        for name in (
+            "external_ms",
+            *metric_names,
+            *(f"device_{name}_ms" for name in device_metric_names if record_device_timing),
+        )
+    }
     final_plan = None
+    peak_memory_bytes = 0
     for iteration in range(warmup + iterations):
         dist.barrier()
         _synchronize(device)
+        if device.type == "npu":
+            torch.npu.reset_peak_memory_stats(device)
         started = time.perf_counter()
         plan = planner.plan(
             routes,
@@ -179,23 +213,44 @@ def _benchmark_config(
         )
         _synchronize(device)
         external_ms = (time.perf_counter() - started) * 1000.0
+        if device.type == "npu":
+            peak_memory_bytes = max(peak_memory_bytes, int(torch.npu.max_memory_allocated(device)))
+        device_timings = plan.device_timing_ms or {}
         values = torch.tensor(
-            [external_ms, *(float(getattr(plan, name)) for name in metric_names)],
+            [
+                external_ms,
+                *(float(getattr(plan, name)) for name in metric_names),
+                *(float(device_timings.get(name, 0.0)) for name in device_metric_names if record_device_timing),
+            ],
             dtype=torch.float32,
             device=device,
         )
         dist.all_reduce(values, op=dist.ReduceOp.MAX)
-        digest = torch.tensor([_plan_digest(plan)], dtype=torch.int64, device=device)
+        digest = torch.tensor([int(_plan_sha256(plan)[:15], 16)], dtype=torch.int64, device=device)
         gathered = torch.empty((ep_size,), dtype=torch.int64, device=device)
         dist.all_gather_into_tensor(gathered, digest)
         if bool((gathered != gathered[0]).any().item()):
             raise RuntimeError("Distributed planner benchmark produced inconsistent plans.")
+        costs = torch.tensor(
+            [plan.final_cost.communication, plan.final_cost.compute, plan.final_cost.total],
+            dtype=torch.float32,
+            device=device,
+        )
+        minimum_costs = costs.clone()
+        maximum_costs = costs.clone()
+        dist.all_reduce(minimum_costs, op=dist.ReduceOp.MIN)
+        dist.all_reduce(maximum_costs, op=dist.ReduceOp.MAX)
+        if not bool(torch.allclose(minimum_costs, maximum_costs, rtol=0.0, atol=1e-4)):
+            raise RuntimeError("Distributed planner benchmark produced inconsistent costs.")
         if iteration >= warmup:
             for name, value in zip(samples, values.cpu().tolist(), strict=True):
                 samples[name].append(float(value))
         final_plan = plan
 
     assert final_plan is not None
+    peak_memory = torch.tensor([peak_memory_bytes], dtype=torch.int64, device=device)
+    dist.all_reduce(peak_memory, op=dist.ReduceOp.MAX)
+    peak_memory_bytes = int(peak_memory.item())
     baseline_total = final_plan.baseline_cost.total
     final_total = final_plan.final_cost.total
     return {
@@ -205,6 +260,9 @@ def _benchmark_config(
         "accepted_swaps": final_plan.swap_rounds,
         "accepted_replicas": final_plan.replica_rounds,
         "actions": [action.format() for action in final_plan.actions],
+        "final_layout": list(final_plan.final_layout),
+        "plan_sha256": _plan_sha256(final_plan),
+        "peak_memory_bytes": peak_memory_bytes,
         "baseline": {
             "communication_ms": final_plan.baseline_cost.communication,
             "compute_ms": final_plan.baseline_cost.compute,
@@ -253,6 +311,7 @@ def main() -> None:
             warmup=args.warmup,
             iterations=args.iterations,
             device=device,
+            record_device_timing=args.device_timing,
         )
     if args.stress or args.stress_only:
         local_experts = torch.arange(rank * 8, rank * 8 + 8, dtype=torch.long)
@@ -277,6 +336,7 @@ def main() -> None:
             warmup=args.warmup,
             iterations=args.iterations,
             device=device,
+            record_device_timing=args.device_timing,
         )
     output = {
         "snapshot": str(args.snapshot),
