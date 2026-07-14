@@ -125,6 +125,63 @@ def test_hiermoe_replica_round_budget_resolution(configured, slots_per_rank, ep_
     assert hiermoe_state_module._resolve_max_replica_rounds(configured, slots_per_rank, ep_size) == expected
 
 
+def test_placement_metrics_report_configured_capacity_and_effective_replica_rounds():
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=4,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=0,
+        redundant_slot_increment_per_device=1,
+        max_replica_rounds=4,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=4, group_sizes=(4,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+        configured_max_replica_rounds=None,
+        replica_slot_capacity=4,
+    )
+
+    manager._begin_metrics_step(1)
+
+    assert manager.placement_metrics() == {
+        "hiermoe/placement_replica_rounds_configured": "auto",
+        "hiermoe/placement_replica_slot_capacity": 4,
+        "hiermoe/placement_replica_rounds_effective": 4,
+    }
+
+
+def test_plan_consistency_uses_one_digest_gather(monkeypatch):
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=object(),
+        ep_size=2,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=0,
+        max_replica_rounds=0,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=2, group_sizes=(2,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    calls = []
+
+    def gather(output, local, *, group):
+        calls.append(group)
+        output.copy_(local.expand_as(output))
+
+    def fail_all_reduce(*args, **kwargs):
+        raise AssertionError("plan consistency must not use multiple all-reduce collectives")
+
+    monkeypatch.setattr(dist, "all_gather_into_tensor", gather)
+    monkeypatch.setattr(dist, "all_reduce", fail_all_reduce)
+    layer = SimpleNamespace(key="layers.0.mlp.experts", gate_up_proj=torch.zeros((1, 1)))
+    plan = SimpleNamespace(actions=(), final_layout=(0, 1))
+
+    manager._verify_plan_consistency(layer, plan)
+
+    assert calls == [manager.ep_group]
+
+
 def test_hiermoe_env_int_allows_negative_minimum(monkeypatch):
     monkeypatch.setenv("VEOMNI_TEST_ENV_INT", "-1")
     assert expert_swap_module._env_int("VEOMNI_TEST_ENV_INT", 1, minimum=-1) == -1

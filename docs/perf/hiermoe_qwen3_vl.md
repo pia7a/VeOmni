@@ -71,6 +71,14 @@ greedy replica stage. The public budgets select the available actions:
 `P=0,R=0` does not construct a placement manager and therefore does not add
 the current-route gradient-accumulation or `ep_fsdp_size=1` restrictions.
 
+`train.hiermoe.max_slot_op_search_rounds` is an optional experimental cap for
+replica planning. When omitted, the effective budget is
+`redundant_slot_increment_per_device * ep_size`. Explicit `0` reserves the
+configured redundant slots but disables replica planning; a positive value is
+clamped to the same slot capacity. The runtime copy table is sized from the
+copies present in the committed layout and is independent of this search
+budget.
+
 The cost model is `Tcomm + Tcompute`. `Tcomm` is the sum of forward dispatch,
 forward combine, backward dispatch, and backward combine, using deduplicated
 token traffic and the configured hierarchical `alpha + beta * bytes` model.
@@ -88,6 +96,15 @@ The replica stage then evaluates bottleneck experts against available redundant
 slots on the post-swap layout. A token selects one physical copy by preferring
 a rank already needed by another top-k expert, then the nearest hierarchy
 level, then a deterministic route hash.
+
+Both stages retain their global route state across greedy rounds. Swap updates
+only the two owner ranks and affected hierarchy-group columns. Replica scoring
+uses a fixed bottleneck-expert table and one row per unique token-logical route;
+top-k duplicates contribute once to communication and use their multiplicity
+for expert-compute assignments. Accepted replicas update only the selected
+copy set, routed assignments, token-group occupancy, and global cost. Candidate
+statistics use one fused reduction per attempted round; no candidate performs
+its own collective or complete-layout rescore.
 
 An action is accepted only when the predicted communication-plus-compute time
 strictly decreases. There is no EMA, minimum-gain threshold, or transfer-cost
@@ -125,22 +142,46 @@ intermediate mapping.
 
 Placement logs include the accepted actions, predicted communication/compute
 cost, planning time, migration time, redundant-gradient synchronization time,
-and route/swap/replica planning breakdowns.
+and route/swap/replica planning breakdowns. Planner metrics also report the
+configured replica-round value (`auto` when omitted), total slot capacity,
+effective round cap, accepted rounds, score/update/collective time, decision
+synchronization, and finalization.
 
 The EP16 layer-24 replay snapshot used for planner regression has SHA256
 `bb588b7c8aeba46bbb2f88f92f4cd73eeff2b822311022b0fbdeeaa2b025de1c`.
+Run the distributed planner replay once per node with matching rendezvous
+arguments; for example, on a two-node, eight-NPU-per-node cluster:
+
+```bash
+torchrun --nnodes=2 --nproc-per-node=8 --node-rank=<0-or-1> \
+  --master-addr=<rank0-internal-ip> --master-port=29667 \
+  scripts/profile/benchmark_hiermoe_current_route_planner.py \
+  --snapshot <step0_layer24_call0.pt> \
+  --configs P1S0 P4S0 P0S1-auto P1S1-auto P4S1-auto \
+  --warmup 8 --iterations 20 --backend hccl \
+  --output <planner-benchmark.json>
+```
+
 With 16 ranks, 128 experts, top-k 8, and roughly 16K tokens per rank, the
 two-node NPU results below use eight warmups followed by 20 measured plans:
 
-| config | selected actions | predicted MoE speedup | median | P90 | max |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `P1R1` | 1 swap + 1 replica | 1.0222x | 48.10 ms | 68.36 ms | 85.07 ms |
-| `P4R1` | 4 swaps + 1 replica | 1.0300x | 63.33 ms | 68.98 ms | 70.46 ms |
+| config | accepted | comm speedup | compute speedup | modeled MoE speedup | median | P90 | max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `P1S0` | 1 swap | 1.0056x | 1.2597x | 1.0216x | 16.75 ms | 16.94 ms | 25.85 ms |
+| `P4S0` | 4 swaps | 1.0089x | 1.3420x | 1.0287x | 72.13 ms | 74.07 ms | 79.85 ms |
+| `P0S1-auto` | 15 replicas | 1.0146x | 1.4961x | 1.0406x | 3190.73 ms | 3195.49 ms | 3196.71 ms |
+| `P1S1-auto` | 1 swap + 15 replicas | 1.0146x | 1.4358x | 1.0383x | 3208.26 ms | 3211.80 ms | 3212.19 ms |
+| `P4S1-auto` | 4 swaps + 15 replicas | 1.0157x | 1.5142x | 1.0424x | 3255.48 ms | 3258.96 ms | 3261.28 ms |
 
-Both configurations meet the hard per-layer `max < 100 ms` gate. The `P90 <
-50 ms` engineering target remains open. These speedups cover modeled MoE
-communication and expert compute only; they are not end-to-end training
-speedups.
+`P1S0` and `P4S0` meet the hard per-layer `max < 100 ms` gate. The automatic
+replica configurations do not: 15 strict sequential rounds cost roughly 3.2
+seconds per layer, or 153-156 seconds when their median is multiplied by 48
+layers. Candidate collectives account for only a few milliseconds; most device
+work becomes visible at the required per-round decision synchronization. The
+replica path is therefore functionally correct but is not eligible for
+end-to-end integration under the current performance gate. These speedups cover
+modeled MoE communication and expert compute only; they are not end-to-end
+training speedups.
 
 The route-capture analysis script reports a route-count-greedy heuristic and a
 best-found heuristic. Both estimate idealized exclusive communication only;

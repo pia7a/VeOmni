@@ -132,6 +132,8 @@ def configure_hiermoe(
             expert_swap_mode=str(config.expert_swap_mode),
             activation_checkpointing_enabled=activation_checkpointing_enabled,
             gradient_bytes_per_element=gradient_bytes_per_element,
+            configured_max_replica_rounds=configured_replica_rounds,
+            replica_slot_capacity=int(config.redundant_slot_increment_per_device) * ep_size,
         )
 
     _STATE = HierMoEState(

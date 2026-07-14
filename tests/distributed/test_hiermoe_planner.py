@@ -7,7 +7,9 @@ from pathlib import Path
 
 import pytest
 import torch
+import torch.distributed as dist
 
+from tests.tools.launch_utils import torchrun
 from veomni.distributed.moe.hiermoe.oracle import load_route_snapshot
 from veomni.distributed.moe.hiermoe.perf_model import HierMoEPerfModel
 from veomni.distributed.moe.hiermoe.planner import (
@@ -790,6 +792,17 @@ def test_multiround_replica_plan_does_not_use_full_layout_scoring(monkeypatch):
     )
 
     assert plan.replica_rounds >= 2
+    for field in (
+        "swap_score_ms",
+        "swap_update_ms",
+        "swap_collective_ms",
+        "replica_score_ms",
+        "replica_update_ms",
+        "replica_collective_ms",
+        "decision_sync_ms",
+        "finalization_ms",
+    ):
+        assert getattr(plan, field) >= 0.0
 
 
 def test_replica_planning_uses_one_reduction_per_attempted_round_and_stops_on_no_gain():
@@ -826,6 +839,78 @@ def test_replica_planning_uses_one_reduction_per_attempted_round_and_stops_on_no
     assert len(reduction_shapes) == 2
     assert reduction_shapes[0][0] == 1
     assert reduction_shapes[1][0] == owners.numel() * 4
+
+
+def test_replica_scoring_compacts_candidates_to_bottleneck_rank_experts():
+    layout, owners, slots_per_rank = _identity_layout(16, 8, extra_slots=1)
+    selected = torch.zeros((64, 1), dtype=torch.long)
+    reduction_shapes = []
+
+    def counting_reducer(tensor):
+        reduction_shapes.append(tuple(tensor.shape))
+        return tensor
+
+    planner = CurrentRoutePlanner(
+        hierarchy=_hierarchy(16, (8, 16)),
+        perf_model=HierMoEPerfModel.default(),
+        hidden_size=1,
+        bytes_per_element=1,
+        slots_per_rank=slots_per_rank,
+        communication_scale=0.0,
+        forward_compute_per_assignment=1.0,
+        reducer=counting_reducer,
+    )
+    planner.plan(
+        selected,
+        layout,
+        owners,
+        source_ranks=1,
+        max_swaps=0,
+        max_replicas=1,
+        step=7,
+        layer_seed=19,
+    )
+
+    assert reduction_shapes[1][0] == 2 * slots_per_rank * 16
+    assert reduction_shapes[1][0] < owners.numel() * 16
+
+
+def _empty_route_rank_replica_planner_worker():
+    rank = dist.get_rank()
+    layout, owners, slots_per_rank = _identity_layout(2, 1, extra_slots=1)
+    selected = torch.empty((0, 1), dtype=torch.long) if rank == 0 else torch.zeros((32, 1), dtype=torch.long)
+
+    def reducer(tensor):
+        dist.all_reduce(tensor)
+
+    planner = CurrentRoutePlanner(
+        hierarchy=_hierarchy(2),
+        perf_model=HierMoEPerfModel.default(),
+        hidden_size=1,
+        bytes_per_element=1,
+        slots_per_rank=slots_per_rank,
+        communication_scale=0.0,
+        forward_compute_per_assignment=1.0,
+        reducer=reducer,
+    )
+    plan = planner.plan(
+        selected,
+        layout,
+        owners,
+        source_ranks=rank,
+        max_swaps=0,
+        max_replicas=1,
+        step=7,
+        layer_seed=19,
+    )
+
+    gathered_actions = [None, None]
+    dist.all_gather_object(gathered_actions, plan.actions)
+    assert gathered_actions[0] == gathered_actions[1]
+
+
+def test_replica_planner_handles_an_empty_route_rank_without_collective_mismatch():
+    torchrun(_empty_route_rank_replica_planner_worker, world_size=2, backend="gloo")
 
 
 def test_replica_planning_uses_actual_empty_slots_with_noncontiguous_owners():

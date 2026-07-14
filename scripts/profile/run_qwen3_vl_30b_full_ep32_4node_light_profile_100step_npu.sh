@@ -77,7 +77,7 @@ HIERMOE_EXPERT_SWAP=${HIERMOE_EXPERT_SWAP:-true}
 HIERMOE_EXPERT_SWAP_INTERVAL=${HIERMOE_EXPERT_SWAP_INTERVAL:-1}
 HIERMOE_EXPERT_SWAP_MAX_PAIRS_PER_LAYER=${HIERMOE_EXPERT_SWAP_MAX_PAIRS_PER_LAYER:-1}
 HIERMOE_REDUNDANT_SLOT_INCREMENT_PER_DEVICE=${HIERMOE_REDUNDANT_SLOT_INCREMENT_PER_DEVICE:-0}
-HIERMOE_MAX_SLOT_OP_SEARCH_ROUNDS=${HIERMOE_MAX_SLOT_OP_SEARCH_ROUNDS:-1}
+HIERMOE_MAX_SLOT_OP_SEARCH_ROUNDS=${HIERMOE_MAX_SLOT_OP_SEARCH_ROUNDS:-}
 HIERMOE_EXPERT_SWAP_MODE=${HIERMOE_EXPERT_SWAP_MODE:-step}
 HIERMOE_HIERARCHY_GROUP_SIZES=${HIERMOE_HIERARCHY_GROUP_SIZES:-}
 HIERMOE_FIT_PERF_MODEL_ON_STARTUP=${HIERMOE_FIT_PERF_MODEL_ON_STARTUP:-0}
@@ -114,10 +114,12 @@ elif [[ -n "${HIERMOE_ENABLE}" ]]; then
         --train.hiermoe.expert_swap_interval "${HIERMOE_EXPERT_SWAP_INTERVAL}"
         --train.hiermoe.expert_swap_max_pairs_per_layer "${HIERMOE_EXPERT_SWAP_MAX_PAIRS_PER_LAYER}"
         --train.hiermoe.redundant_slot_increment_per_device "${HIERMOE_REDUNDANT_SLOT_INCREMENT_PER_DEVICE}"
-        --train.hiermoe.max_slot_op_search_rounds "${HIERMOE_MAX_SLOT_OP_SEARCH_ROUNDS}"
         --train.hiermoe.expert_swap_mode "${HIERMOE_EXPERT_SWAP_MODE}"
         --train.hiermoe.use_from_step 0
     )
+fi
+if [[ -n "${HIERMOE_MAX_SLOT_OP_SEARCH_ROUNDS}" && "${HIERMOE_SHOULD_PASS_PERF_MODEL}" == "1" ]]; then
+    HIERMOE_ARGS+=(--train.hiermoe.max_slot_op_search_rounds "${HIERMOE_MAX_SLOT_OP_SEARCH_ROUNDS}")
 fi
 if [[ -n "${HIERMOE_PERF_MODEL_PATH}" && "${HIERMOE_SHOULD_PASS_PERF_MODEL}" == "1" ]]; then
     HIERMOE_ARGS+=(--train.hiermoe.perf_model_path "${HIERMOE_PERF_MODEL_PATH}")
@@ -213,7 +215,7 @@ echo "HierMoE enable override: ${HIERMOE_ENABLE:-<yaml default>}"
 echo "HierMoE expert swap interval: ${HIERMOE_EXPERT_SWAP_INTERVAL}"
 echo "HierMoE expert swap max pairs per layer: ${HIERMOE_EXPERT_SWAP_MAX_PAIRS_PER_LAYER}"
 echo "HierMoE redundant slot increment per device: ${HIERMOE_REDUNDANT_SLOT_INCREMENT_PER_DEVICE}"
-echo "HierMoE max slot-op search rounds: ${HIERMOE_MAX_SLOT_OP_SEARCH_ROUNDS}"
+echo "HierMoE max slot-op search rounds: ${HIERMOE_MAX_SLOT_OP_SEARCH_ROUNDS:-auto}"
 echo "HierMoE expert swap mode: ${HIERMOE_EXPERT_SWAP_MODE}"
 echo "HierMoE hierarchy group sizes: ${HIERMOE_HIERARCHY_GROUP_SIZES:-<auto>}"
 echo "HierMoE fit perf model on startup: ${HIERMOE_FIT_PERF_MODEL_ON_STARTUP}"

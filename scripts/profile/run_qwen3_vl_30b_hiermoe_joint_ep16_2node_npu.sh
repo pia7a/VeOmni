@@ -44,7 +44,7 @@ export VEOMNI_MOE_TIMING_SYNC_EVENTS=0
 PAIRS=${PAIRS:-1}
 SLOTS=${SLOTS:-1}
 ROUTE_MODE=${ROUTE_MODE:-step}
-SLOT_ROUNDS=${SLOT_ROUNDS:-1}
+SLOT_ROUNDS=${SLOT_ROUNDS:-}
 
 unset VEOMNI_HIERMOE_ORACLE_CAPTURE_PATH
 unset VEOMNI_HIERMOE_ORACLE_CAPTURE_STEP
@@ -52,14 +52,18 @@ unset VEOMNI_HIERMOE_ORACLE_CAPTURE_LAYER
 unset VEOMNI_HIERMOE_ORACLE_CAPTURE_CALL
 
 cd "${REPO_ROOT}"
-exec bash scripts/profile/run_qwen3_vl_moe_pretrain_profile_npu_4node.sh \
-    --train.hiermoe.enable true \
-    --train.hiermoe.token_dedup true \
-    --train.hiermoe.expert_swap true \
-    --train.hiermoe.expert_swap_mode "${ROUTE_MODE}" \
-    --train.hiermoe.expert_swap_interval 1 \
-    --train.hiermoe.expert_swap_max_pairs_per_layer "${PAIRS}" \
-    --train.hiermoe.redundant_slot_increment_per_device "${SLOTS}" \
-    --train.hiermoe.max_slot_op_search_rounds "${SLOT_ROUNDS}" \
-    --train.hiermoe.hierarchy_group_sizes 8 16 \
+HIERMOE_ARGS=(
+    --train.hiermoe.enable true
+    --train.hiermoe.token_dedup true
+    --train.hiermoe.expert_swap true
+    --train.hiermoe.expert_swap_mode "${ROUTE_MODE}"
+    --train.hiermoe.expert_swap_interval 1
+    --train.hiermoe.expert_swap_max_pairs_per_layer "${PAIRS}"
+    --train.hiermoe.redundant_slot_increment_per_device "${SLOTS}"
+    --train.hiermoe.hierarchy_group_sizes 8 16
     --train.hiermoe.log_interval 1
+)
+if [[ -n "${SLOT_ROUNDS}" ]]; then
+    HIERMOE_ARGS+=(--train.hiermoe.max_slot_op_search_rounds "${SLOT_ROUNDS}")
+fi
+exec bash scripts/profile/run_qwen3_vl_moe_pretrain_profile_npu_4node.sh "${HIERMOE_ARGS[@]}"

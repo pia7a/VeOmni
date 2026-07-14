@@ -1864,6 +1864,8 @@ class ExpertSwapManager:
         expert_swap_mode: str = "step",
         activation_checkpointing_enabled: bool = False,
         gradient_bytes_per_element: int = 4,
+        configured_max_replica_rounds: int | None = None,
+        replica_slot_capacity: int | None = None,
     ) -> None:
         self.ep_group = ep_group
         self.ep_size = int(ep_size)
@@ -1872,6 +1874,14 @@ class ExpertSwapManager:
         self.expert_swap_max_pairs_per_layer = max(0, int(expert_swap_max_pairs_per_layer))
         self.redundant_slot_increment_per_device = max(0, int(redundant_slot_increment_per_device))
         self.max_replica_rounds = max(0, int(max_replica_rounds))
+        self.configured_max_replica_rounds = (
+            None if configured_max_replica_rounds is None else max(0, int(configured_max_replica_rounds))
+        )
+        self.replica_slot_capacity = (
+            self.redundant_slot_increment_per_device * self.ep_size
+            if replica_slot_capacity is None
+            else max(0, int(replica_slot_capacity))
+        )
         self.smooth_max_gamma = float(smooth_max_gamma)
         self.hierarchy = hierarchy
         self.perf_model = perf_model
@@ -1898,7 +1908,13 @@ class ExpertSwapManager:
         if self._metrics_step == int(step):
             return
         self._metrics_step = int(step)
-        self._placement_metrics = {}
+        self._placement_metrics = {
+            "hiermoe/placement_replica_rounds_configured": (
+                "auto" if self.configured_max_replica_rounds is None else self.configured_max_replica_rounds
+            ),
+            "hiermoe/placement_replica_slot_capacity": self.replica_slot_capacity,
+            "hiermoe/placement_replica_rounds_effective": self.max_replica_rounds,
+        }
 
     def _accumulate_metric(self, key: str, value: float | int | str) -> None:
         if isinstance(value, str):
@@ -2817,6 +2833,14 @@ class ExpertSwapManager:
             "hiermoe/placement_route_stats_ms": plan.route_stats_ms,
             "hiermoe/placement_swap_ms": plan.swap_ms,
             "hiermoe/placement_replica_ms": plan.replica_ms,
+            "hiermoe/placement_swap_score_ms": plan.swap_score_ms,
+            "hiermoe/placement_swap_update_ms": plan.swap_update_ms,
+            "hiermoe/placement_swap_collective_ms": plan.swap_collective_ms,
+            "hiermoe/placement_replica_score_ms": plan.replica_score_ms,
+            "hiermoe/placement_replica_update_ms": plan.replica_update_ms,
+            "hiermoe/placement_replica_collective_ms": plan.replica_collective_ms,
+            "hiermoe/placement_decision_sync_ms": plan.decision_sync_ms,
+            "hiermoe/placement_finalization_ms": plan.finalization_ms,
             "hiermoe/placement_swap_count": plan.swap_rounds,
             "hiermoe/placement_replica_count": plan.replica_rounds,
             "hiermoe/placement_predicted_communication_ms": plan.final_cost.communication,
@@ -2892,11 +2916,10 @@ class ExpertSwapManager:
             return
         digest = zlib.crc32(repr((plan.actions, plan.final_layout)).encode("utf-8"))
         device = _local_tensor_view(layer.gate_up_proj).device
-        bounds = torch.tensor([digest, digest], dtype=torch.int64, device=device)
-        lower, upper = bounds[:1], bounds[1:]
-        dist.all_reduce(lower, op=dist.ReduceOp.MIN, group=self.ep_group)
-        dist.all_reduce(upper, op=dist.ReduceOp.MAX, group=self.ep_group)
-        if int(lower.item()) != int(upper.item()):
+        local_digest = torch.tensor([digest], dtype=torch.int64, device=device)
+        gathered_digests = torch.empty((self.ep_size,), dtype=torch.int64, device=device)
+        dist.all_gather_into_tensor(gathered_digests, local_digest, group=self.ep_group)
+        if bool((gathered_digests != gathered_digests[0]).any().item()):
             raise RuntimeError(f"HierMoE planner produced inconsistent plans for layer {layer.key}.")
 
     @torch.no_grad()
