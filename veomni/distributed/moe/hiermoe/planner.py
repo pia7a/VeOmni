@@ -20,9 +20,11 @@ import math
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from types import ModuleType
 from typing import Literal
 
 import torch
+import torch.distributed as dist
 
 from veomni.utils.accelerator_timing import AcceleratorEvent, record_accelerator_event, synchronize_accelerator
 
@@ -31,6 +33,8 @@ from .topology import Hierarchy
 
 
 ReduceSum = Callable[[torch.Tensor], torch.Tensor | None]
+_FUSED_REPLICA_MAX_TOKENS = 16_384
+_FUSED_REPLICA_OPS_CACHE: dict[tuple[str, int, bool], ModuleType | None] = {}
 
 
 @dataclass(frozen=True)
@@ -123,8 +127,6 @@ class _SwapStats:
 class _ReplicaStats:
     selected: torch.Tensor
     flat_logical: torch.Tensor
-    first_occurrence: torch.Tensor
-    multiplicity: torch.Tensor
     route_scores: torch.Tensor
     route_hashes: torch.Tensor
     route_ranks: torch.Tensor
@@ -135,7 +137,13 @@ class _ReplicaStats:
     copy_slots_by_rank: torch.Tensor
     tokens_by_expert: torch.Tensor
     tokens_per_expert: torch.Tensor
+    tokens_per_expert_i32: torch.Tensor
+    route_indices_by_expert: torch.Tensor
+    route_indices_by_expert_i32: torch.Tensor
+    multiplicities_by_expert: torch.Tensor
+    fused_route_tables: bool
     local_token_group_counts: tuple[torch.Tensor, ...]
+    packed_local_token_group_counts: torch.Tensor
     base_counts: tuple[torch.Tensor, ...]
     assignment_counts: torch.Tensor
 
@@ -924,8 +932,8 @@ class CurrentRoutePlanner:
         for size in level_sizes:
             groups = torch.div(route_ranks, size, rounding_mode="floor")
             num_groups = self.ep_size // size
-            level_counts = torch.zeros((num_tokens, num_groups), dtype=torch.float32, device=route_ranks.device)
-            level_counts.scatter_add_(1, groups, torch.ones_like(groups, dtype=torch.float32))
+            level_counts = torch.zeros((num_tokens, num_groups), dtype=torch.int32, device=route_ranks.device)
+            level_counts.scatter_add_(1, groups, torch.ones_like(groups, dtype=torch.int32))
             counts.append(level_counts)
         return tuple(counts)
 
@@ -951,6 +959,46 @@ class CurrentRoutePlanner:
         added = torch.cat(added_chunks, dim=1)
         return (added - removed).reshape(-1, num_bins)
 
+    def _fused_replica_level_sizes(self) -> tuple[int, ...] | None:
+        if self.ep_size > 64:
+            return None
+        level_sizes = tuple(
+            int(size) for size in self.hierarchy.group_sizes[: max(0, self.hierarchy.selected_dim - 1)]
+        ) + (1,)
+        return level_sizes if 1 <= len(level_sizes) <= 3 else None
+
+    def _get_fused_replica_ops(self, device: torch.device) -> ModuleType | None:
+        distributed = dist.is_available() and dist.is_initialized() and self.reducer is not None
+        cache_key = (str(device), self.ep_size, distributed)
+        if cache_key in _FUSED_REPLICA_OPS_CACHE:
+            return _FUSED_REPLICA_OPS_CACHE[cache_key]
+        from veomni.ops.platform.npu.hiermoe_planner_ops import get_hiermoe_planner_npu_ops
+
+        extension = get_hiermoe_planner_npu_ops()
+        available = extension is not None
+        if distributed:
+            local = torch.tensor([int(available)], dtype=torch.int32, device=device)
+            available = bool((_reduce_sum(local, self.reducer) == self.ep_size).item())
+        _FUSED_REPLICA_OPS_CACHE[cache_key] = extension if available else None
+        return _FUSED_REPLICA_OPS_CACHE[cache_key]
+
+    def _fused_replica_route_tables(
+        self,
+        selected: torch.Tensor,
+        num_experts: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        if (
+            selected.device.type != "npu"
+            or selected.shape[0] > _FUSED_REPLICA_MAX_TOKENS
+            or self._fused_replica_level_sizes() is None
+        ):
+            return None
+        extension = self._get_fused_replica_ops(selected.device)
+        if extension is None:
+            return None
+        route_indices, multiplicities, token_counts = extension.replica_prepare(selected.contiguous(), num_experts)
+        return route_indices, multiplicities, token_counts
+
     def _initial_replica_stats(
         self,
         selected: torch.Tensor,
@@ -968,35 +1016,69 @@ class CurrentRoutePlanner:
         owner_ranks = torch.div(owner_slots, self.slots_per_rank, rounding_mode="floor")
         route_ranks = owner_ranks.index_select(0, selected.reshape(-1))
         flat_logical = selected.reshape(-1)
-        same_logical = selected.unsqueeze(2) == selected.unsqueeze(1)
-        positions = torch.arange(top_k, dtype=torch.long, device=selected.device)
-        previous = positions.view(1, 1, -1) < positions.view(1, -1, 1)
-        first_occurrence = ~(same_logical & previous).any(dim=-1)
-        multiplicity = same_logical.sum(dim=-1)
-
-        token_expert_hits = torch.zeros((num_tokens, num_experts), dtype=torch.bool, device=selected.device)
-        token_expert_hits.scatter_(1, selected, True)
-        tokens_per_expert = token_expert_hits.sum(dim=0)
-        max_tokens_per_expert = int(tokens_per_expert.max().item()) if num_tokens else 0
-        token_ids = torch.arange(num_tokens, dtype=torch.long, device=selected.device).view(-1, 1)
-        tokens_by_expert = torch.where(
-            token_expert_hits,
-            token_ids,
-            torch.full_like(token_expert_hits, num_tokens, dtype=torch.long),
-        ).transpose(0, 1)
-        tokens_by_expert = tokens_by_expert.sort(dim=1).values[:, :max_tokens_per_expert]
+        fused_route_tables = self._fused_replica_route_tables(selected, num_experts)
+        if fused_route_tables is not None:
+            route_indices_by_expert_i32, multiplicities_by_expert, tokens_per_expert_i32 = fused_route_tables
+            tokens_by_expert = torch.empty((num_experts, 0), dtype=torch.long, device=selected.device)
+            tokens_per_expert = tokens_per_expert_i32
+            route_indices_by_expert = torch.empty((num_experts, 0), dtype=torch.long, device=selected.device)
+        else:
+            same_logical = selected.unsqueeze(2) == selected.unsqueeze(1)
+            route_multiplicity = same_logical.sum(dim=-1).to(torch.int32)
+            first_positions_by_token_expert = torch.full(
+                (num_tokens, num_experts), top_k, dtype=torch.int32, device=selected.device
+            )
+            route_positions = torch.arange(top_k, dtype=torch.int32, device=selected.device).view(1, -1)
+            first_positions_by_token_expert.scatter_reduce_(
+                1,
+                selected,
+                route_positions.expand_as(selected),
+                reduce="amin",
+                include_self=True,
+            )
+            multiplicities_by_token_expert = torch.zeros(
+                (num_tokens, num_experts), dtype=torch.int32, device=selected.device
+            )
+            multiplicities_by_token_expert.scatter_(1, selected, route_multiplicity)
+            token_expert_hits = multiplicities_by_token_expert > 0
+            tokens_per_expert = token_expert_hits.sum(dim=0)
+            max_tokens_per_expert = int(tokens_per_expert.max().item()) if num_tokens else 0
+            token_ids = torch.arange(num_tokens, dtype=torch.long, device=selected.device).view(-1, 1)
+            tokens_by_expert = torch.where(
+                token_expert_hits,
+                token_ids,
+                torch.full_like(token_expert_hits, num_tokens, dtype=torch.long),
+            ).transpose(0, 1)
+            tokens_by_expert = tokens_by_expert.sort(dim=1).values[:, :max_tokens_per_expert]
+            if max_tokens_per_expert:
+                safe_tokens_by_expert = tokens_by_expert.clamp_max(num_tokens - 1)
+                expert_rows = torch.arange(num_experts, dtype=torch.long, device=selected.device).view(-1, 1)
+                expert_rows = expert_rows.expand_as(safe_tokens_by_expert)
+                multiplicities_by_expert = multiplicities_by_token_expert[safe_tokens_by_expert, expert_rows]
+                positions_by_expert = first_positions_by_token_expert[safe_tokens_by_expert, expert_rows]
+                positions_by_expert = positions_by_expert.clamp_max(max(0, top_k - 1)).to(torch.long)
+                route_indices_by_expert = safe_tokens_by_expert * top_k + positions_by_expert
+            else:
+                route_indices_by_expert = torch.empty((num_experts, 0), dtype=torch.long, device=selected.device)
+                multiplicities_by_expert = torch.empty((num_experts, 0), dtype=torch.int32, device=selected.device)
+            route_indices_by_expert_i32 = route_indices_by_expert.to(torch.int32)
+            tokens_per_expert_i32 = tokens_per_expert.to(torch.int32)
 
         rank_candidates = torch.arange(self.ep_size, dtype=torch.long, device=selected.device)
         candidate_copy_ranks = rank_candidates.view(1, 1, 1, -1).expand(1, num_tokens, top_k, -1)
-        route_scores = _copy_scores(
-            selected,
-            candidate_copy_ranks,
-            source_ranks,
-            owner_slots,
-            slots_per_rank=self.slots_per_rank,
-            num_ranks=self.ep_size,
-            hierarchy_group_sizes=self.hierarchy.group_sizes,
-        ).reshape(-1, self.ep_size)
+        route_scores = (
+            _copy_scores(
+                selected,
+                candidate_copy_ranks,
+                source_ranks,
+                owner_slots,
+                slots_per_rank=self.slots_per_rank,
+                num_ranks=self.ep_size,
+                hierarchy_group_sizes=self.hierarchy.group_sizes,
+            )
+            .reshape(-1, self.ep_size)
+            .to(torch.int32)
+        )
         route_hashes = _route_hash(
             selected,
             token_ordinals=token_ordinals,
@@ -1004,23 +1086,24 @@ class CurrentRoutePlanner:
             layer_seed=layer_seed,
         ).reshape(-1)
         minimum_scores = route_scores.gather(1, route_ranks.view(-1, 1)).squeeze(1)
-        tied_rank_order = torch.full_like(route_scores, self.ep_size)
+        tied_rank_order = torch.full(route_scores.shape, self.ep_size, dtype=torch.long, device=selected.device)
         tied_rank_order[:, 0] = route_ranks
-        tie_count = torch.ones_like(route_ranks)
+        tie_count = torch.ones_like(route_ranks, dtype=torch.int32)
 
         copy_rank_mask = torch.zeros((num_experts, self.ep_size), dtype=torch.bool, device=selected.device)
         copy_rank_mask.scatter_(1, owner_ranks.view(-1, 1), True)
         copy_slots_by_rank = torch.full((num_experts, self.ep_size), -1, dtype=torch.long, device=selected.device)
         copy_slots_by_rank.scatter_(1, owner_ranks.view(-1, 1), owner_slots.view(-1, 1))
-        local_token_group_counts = self._token_group_occupancies(route_ranks.view(num_tokens, top_k))
+        raw_local_token_group_counts = self._token_group_occupancies(route_ranks.view(num_tokens, top_k))
+        local_group_widths = [counts.shape[1] for counts in raw_local_token_group_counts]
+        packed_local_token_group_counts = torch.cat(raw_local_token_group_counts, dim=1)
+        local_token_group_counts = tuple(packed_local_token_group_counts.split(local_group_widths, dim=1))
 
         normalized_counts = tuple(count.reshape(-1, count.shape[-1])[0] for count in base_counts)
         normalized_assignment = assignment_counts.reshape(-1, assignment_counts.shape[-1])[0]
         return _ReplicaStats(
             selected=selected,
             flat_logical=flat_logical,
-            first_occurrence=first_occurrence.reshape(-1),
-            multiplicity=multiplicity.reshape(-1),
             route_scores=route_scores,
             route_hashes=route_hashes,
             route_ranks=route_ranks,
@@ -1031,10 +1114,51 @@ class CurrentRoutePlanner:
             copy_slots_by_rank=copy_slots_by_rank,
             tokens_by_expert=tokens_by_expert,
             tokens_per_expert=tokens_per_expert,
+            tokens_per_expert_i32=tokens_per_expert_i32,
+            route_indices_by_expert=route_indices_by_expert,
+            route_indices_by_expert_i32=route_indices_by_expert_i32,
+            multiplicities_by_expert=multiplicities_by_expert,
+            fused_route_tables=fused_route_tables is not None,
             local_token_group_counts=local_token_group_counts,
+            packed_local_token_group_counts=packed_local_token_group_counts,
             base_counts=normalized_counts,
             assignment_counts=normalized_assignment,
         )
+
+    def _fused_replica_candidate_deltas(
+        self,
+        stats: _ReplicaStats,
+        logical_experts: torch.Tensor,
+    ) -> torch.Tensor | None:
+        if stats.route_ranks.device.type != "npu":
+            return None
+        level_sizes = self._fused_replica_level_sizes()
+        if level_sizes is None:
+            return None
+        extension = self._get_fused_replica_ops(stats.route_ranks.device)
+        if extension is None:
+            return None
+        padded_sizes = level_sizes + (1,) * (3 - len(level_sizes))
+        deltas = extension.replica_score(
+            stats.route_indices_by_expert_i32,
+            stats.multiplicities_by_expert,
+            stats.tokens_per_expert_i32,
+            stats.route_ranks,
+            stats.route_scores,
+            stats.minimum_scores,
+            stats.tie_count,
+            stats.tied_rank_order,
+            stats.route_hashes,
+            stats.packed_local_token_group_counts,
+            logical_experts,
+            len(level_sizes),
+            padded_sizes[0],
+            padded_sizes[1],
+            padded_sizes[2],
+            stats.selected.shape[1],
+        )
+        raw_width = stats.packed_local_token_group_counts.shape[1] + self.ep_size
+        return deltas[:, :raw_width]
 
     def _incremental_replica_candidates(
         self,
@@ -1047,6 +1171,25 @@ class CurrentRoutePlanner:
         num_candidate_experts = int(logical_experts.numel())
         destination_ranks = torch.arange(self.ep_size, dtype=torch.long, device=stats.route_ranks.device)
 
+        fused_deltas = self._fused_replica_candidate_deltas(stats, logical_experts)
+        if fused_deltas is not None:
+            collective_started = time.perf_counter()
+            reduced = self._reduce_with_timing(fused_deltas, "replica_collective").to(torch.float32)
+            self._last_replica_collective_ms = (time.perf_counter() - collective_started) * 1000.0
+            offset = 0
+            candidate_base_counts: list[torch.Tensor] = []
+            for base in stats.base_counts:
+                width = int(base.numel())
+                candidate_base_counts.append(base.view(1, -1) + reduced[:, offset : offset + width])
+                offset += width
+            candidate_assignment = stats.assignment_counts.view(1, -1) + reduced[:, offset : offset + self.ep_size]
+            return _ReplicaCandidateBatch(
+                cost=self._tensor_cost(candidate_base_counts, candidate_assignment),
+                base_counts=tuple(candidate_base_counts),
+                assignment_counts=candidate_assignment,
+                route_ranks_by_destination=stats.route_ranks.new_empty((0,)),
+            )
+
         token_width = int(stats.tokens_by_expert.shape[1])
         token_positions = torch.arange(token_width, dtype=torch.long, device=stats.route_ranks.device)
         group_tokens = stats.tokens_by_expert.index_select(0, logical_experts)
@@ -1054,14 +1197,9 @@ class CurrentRoutePlanner:
             -1, 1
         )
         safe_tokens = group_tokens.clamp_max(max(0, stats.selected.shape[0] - 1))
-        selected_groups = stats.selected.index_select(0, safe_tokens.reshape(-1)).view(
-            num_candidate_experts, token_width, stats.selected.shape[1]
-        )
-        logical_matches = selected_groups == logical_experts.view(-1, 1, 1)
-        group_multiplicity = logical_matches.sum(dim=-1)
+        group_multiplicity = stats.multiplicities_by_expert.index_select(0, logical_experts)
         group_valid &= group_multiplicity > 0
-        group_positions = logical_matches.to(torch.long).argmax(dim=-1)
-        group_route_indices = safe_tokens * stats.selected.shape[1] + group_positions
+        group_route_indices = stats.route_indices_by_expert.index_select(0, logical_experts)
         flat_route_indices = group_route_indices.reshape(-1)
         flat_group_valid = group_valid.reshape(-1)
         flat_multiplicity = group_multiplicity.reshape(-1)
@@ -1209,8 +1347,8 @@ class CurrentRoutePlanner:
             moved = affected_routes & (old_groups != new_groups)
             old_one_hot = torch.nn.functional.one_hot(old_groups, num_classes=num_groups)
             new_one_hot = torch.nn.functional.one_hot(new_groups, num_classes=num_groups)
-            group_delta = (new_one_hot - old_one_hot) * moved.view(-1, 1)
-            counts.add_(group_delta.view(counts.shape[0], -1, num_groups).sum(dim=1))
+            group_delta = ((new_one_hot - old_one_hot) * moved.view(-1, 1)).to(torch.int32)
+            counts.add_(group_delta.view(counts.shape[0], -1, num_groups).sum(dim=1, dtype=torch.int32))
 
         stats.route_ranks = new_ranks
         stats.copy_rank_mask[logical_expert, destination_rank] = True
