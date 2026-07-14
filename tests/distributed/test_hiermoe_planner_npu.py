@@ -132,12 +132,107 @@ def test_fused_replica_planner_matches_exact_eager_fallback():
     eager = make_planner()
     eager._fused_replica_route_tables = types.MethodType(lambda self, routes, experts: None, eager)
     eager._fused_replica_candidate_deltas = types.MethodType(lambda self, stats, experts: None, eager)
+    captured_states = {"fused": [], "eager": []}
+    fused_apply_calls = 0
+
+    original_fused_apply = fused._fused_apply_replica_candidate
+
+    def count_fused_apply(self, stats, logical_expert, destination_rank):
+        nonlocal fused_apply_calls
+        applied = original_fused_apply(stats, logical_expert, destination_rank)
+        fused_apply_calls += int(applied)
+        return applied
+
+    fused._fused_apply_replica_candidate = types.MethodType(count_fused_apply, fused)
+
+    def capture_apply(planner, name):
+        original_apply = planner._apply_replica_candidate
+
+        def wrapped(self, stats, candidates, best_index, logical_expert, destination_rank, destination_slot):
+            original_apply(stats, candidates, best_index, logical_expert, destination_rank, destination_slot)
+            torch.npu.synchronize()
+            captured_states[name].append(
+                tuple(
+                    value.detach().cpu().clone()
+                    for value in (
+                        stats.route_ranks,
+                        stats.minimum_scores,
+                        stats.tie_count,
+                        stats.tied_rank_order,
+                        stats.packed_local_token_group_counts,
+                    )
+                )
+            )
+
+        planner._apply_replica_candidate = types.MethodType(wrapped, planner)
+
+    capture_apply(fused, "fused")
+    capture_apply(eager, "eager")
     kwargs = {
         "source_ranks": 0,
         "max_swaps": 1,
         "max_replicas": 4,
         "step": 3,
         "layer_seed": 11,
+    }
+
+    fused_plan = fused.plan(selected, layout.npu(), owners.npu(), **kwargs)
+    eager_plan = eager.plan(selected, layout.npu(), owners.npu(), **kwargs)
+
+    assert fused_plan.actions == eager_plan.actions
+    assert fused_plan.final_layout == eager_plan.final_layout
+    assert fused_plan.final_cost == eager_plan.final_cost
+    assert fused_plan.replica_rounds > 0
+    assert fused_apply_calls == fused_plan.replica_rounds
+    assert len(captured_states["fused"]) == len(captured_states["eager"])
+    for fused_state, eager_state in zip(captured_states["fused"], captured_states["eager"], strict=True):
+        assert all(torch.equal(fused_value, eager_value) for fused_value, eager_value in zip(fused_state, eager_state))
+
+
+@pytest.mark.parametrize(
+    ("ep_size", "group_sizes"),
+    ((16, (8, 16)), (32, (8, 32)), (64, (8, 16, 64))),
+)
+def test_fused_replica_apply_matches_ep_topologies(ep_size, group_sizes):
+    layout, owners, slots_per_rank = _identity_layout(ep_size, 2, 1)
+    source_ranks = torch.arange(2 * ep_size, dtype=torch.long, device="npu").remainder(ep_size)
+    local_experts = 2 * source_ranks
+    selected = torch.stack(
+        (
+            torch.zeros_like(local_experts),
+            torch.zeros_like(local_experts),
+            local_experts,
+            local_experts,
+            (local_experts + 1).remainder(2 * ep_size),
+            (local_experts + 1).remainder(2 * ep_size),
+            torch.zeros_like(local_experts),
+            local_experts,
+        ),
+        dim=1,
+    )
+
+    def make_planner():
+        return CurrentRoutePlanner(
+            hierarchy=Hierarchy(ep_size=ep_size, group_sizes=group_sizes, source="test"),
+            perf_model=HierMoEPerfModel.from_path(None),
+            hidden_size=64,
+            bytes_per_element=2,
+            slots_per_rank=slots_per_rank,
+            communication_scale=1.0,
+            forward_compute_per_assignment=1.0,
+            reducer=lambda value: value,
+        )
+
+    fused = make_planner()
+    eager = make_planner()
+    eager._fused_replica_route_tables = types.MethodType(lambda self, routes, experts: None, eager)
+    eager._fused_replica_candidate_deltas = types.MethodType(lambda self, stats, experts: None, eager)
+    kwargs = {
+        "source_ranks": source_ranks,
+        "max_swaps": 0,
+        "max_replicas": 2,
+        "step": 5,
+        "layer_seed": 19,
     }
 
     fused_plan = fused.plan(selected, layout.npu(), owners.npu(), **kwargs)

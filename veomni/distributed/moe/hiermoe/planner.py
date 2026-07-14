@@ -1298,6 +1298,42 @@ class CurrentRoutePlanner:
             torch.where(destination_scores == stats.minimum_scores, equal_rank, stats.route_ranks),
         )
 
+    def _fused_apply_replica_candidate(
+        self,
+        stats: _ReplicaStats,
+        logical_expert: torch.Tensor,
+        destination_rank: torch.Tensor,
+    ) -> bool:
+        if not stats.fused_route_tables or stats.route_ranks.device.type != "npu":
+            return False
+        level_sizes = self._fused_replica_level_sizes()
+        if level_sizes is None:
+            return False
+        extension = self._get_fused_replica_ops(stats.route_ranks.device)
+        if extension is None or not hasattr(torch.ops.veomni, "hiermoe_replica_apply"):
+            return False
+        padded_sizes = level_sizes + (1,) * (3 - len(level_sizes))
+        torch.ops.veomni.hiermoe_replica_apply(
+            stats.route_indices_by_expert_i32,
+            stats.tokens_per_expert_i32,
+            stats.flat_logical,
+            stats.route_ranks,
+            stats.route_scores,
+            stats.minimum_scores,
+            stats.tie_count,
+            stats.tied_rank_order,
+            stats.route_hashes,
+            stats.packed_local_token_group_counts,
+            logical_expert,
+            destination_rank,
+            len(level_sizes),
+            padded_sizes[0],
+            padded_sizes[1],
+            padded_sizes[2],
+            stats.selected.shape[1],
+        )
+        return True
+
     def _apply_replica_candidate(
         self,
         stats: _ReplicaStats,
@@ -1307,6 +1343,14 @@ class CurrentRoutePlanner:
         destination_rank: torch.Tensor,
         destination_slot: torch.Tensor,
     ) -> None:
+        if self._fused_apply_replica_candidate(stats, logical_expert, destination_rank):
+            stats.copy_rank_mask[logical_expert, destination_rank] = True
+            stats.copy_slots_by_rank[logical_expert, destination_rank] = destination_slot
+            stats.base_counts = tuple(
+                counts.index_select(0, best_index.view(1)).squeeze(0) for counts in candidates.base_counts
+            )
+            stats.assignment_counts = candidates.assignment_counts.index_select(0, best_index.view(1)).squeeze(0)
+            return
         proposed_ranks = self._replica_route_ranks_for_destination(stats, destination_rank)
         affected_routes = stats.flat_logical == logical_expert
         old_ranks = stats.route_ranks

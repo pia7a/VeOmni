@@ -26,4 +26,23 @@ at::Tensor hiermoe_replica_score_npu(
     int64_t level_size2,
     int64_t top_k);
 
+void hiermoe_replica_apply_npu(
+    const at::Tensor &route_indices,
+    const at::Tensor &token_counts,
+    const at::Tensor &flat_logical,
+    at::Tensor &route_ranks,
+    const at::Tensor &route_scores,
+    at::Tensor &minimum_scores,
+    at::Tensor &tie_count,
+    at::Tensor &tied_rank_order,
+    const at::Tensor &route_hashes,
+    at::Tensor &token_group_counts,
+    const at::Tensor &logical_expert,
+    const at::Tensor &destination_rank,
+    int64_t num_levels,
+    int64_t level_size0,
+    int64_t level_size1,
+    int64_t level_size2,
+    int64_t top_k);
+
 #endif

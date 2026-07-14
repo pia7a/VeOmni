@@ -42,6 +42,11 @@ npu_op_kernel_sources(ascendc_kernels
     KERNEL_FILE replica_prepare_kernel.cpp
 )
 
+npu_op_kernel_sources(ascendc_kernels
+    OP_TYPE HiermoeReplicaApply
+    KERNEL_FILE replica_apply_kernel.cpp
+)
+
 npu_op_package_add(${vendor_name}
     LIBRARY
     cust_opapi

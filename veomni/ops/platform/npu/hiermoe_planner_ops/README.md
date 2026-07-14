@@ -5,6 +5,12 @@ planner. The Python planner loads them automatically when the package-local
 extension has been built; CPU, GPU, and unbuilt NPU environments retain the
 exact PyTorch fallback.
 
+The package contains three exact kernels: route packing, replica candidate
+scoring, and accepted-candidate state application. The state application uses
+one AI vector core because its scalar updates touch neighboring cache lines;
+candidate scoring remains parallel across all available cores. Its mutable
+state is registered explicitly with the PyTorch dispatcher.
+
 Build inside an Ascend development environment:
 
 ```bash
