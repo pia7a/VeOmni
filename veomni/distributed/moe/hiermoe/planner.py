@@ -1651,16 +1651,18 @@ class CurrentRoutePlanner:
             source_on_bottleneck = replica_stats.copy_rank_mask.index_select(1, bottlenecks).any(dim=1)
             expert_ids = torch.arange(owners.numel(), dtype=torch.long, device=device)
             max_candidate_experts = min(owners.numel(), 2 * self.slots_per_rank)
-            candidate_experts = (
-                torch.where(
-                    source_on_bottleneck,
-                    expert_ids,
-                    torch.full_like(expert_ids, owners.numel()),
-                )
-                .sort()
-                .values[:max_candidate_experts]
+            candidate_priority = torch.where(
+                source_on_bottleneck,
+                owners.numel() - expert_ids,
+                -expert_ids - 1,
             )
-            candidate_expert_valid = candidate_experts < owners.numel()
+            candidate_indices = candidate_priority.topk(max_candidate_experts, largest=True, sorted=True).indices
+            candidate_expert_valid = source_on_bottleneck.index_select(0, candidate_indices)
+            candidate_experts = torch.where(
+                candidate_expert_valid,
+                candidate_indices,
+                torch.full_like(candidate_indices, owners.numel()),
+            )
             safe_candidate_experts = candidate_experts.clamp_max(max(0, owners.numel() - 1))
             candidate_logicals = safe_candidate_experts.repeat_interleave(self.ep_size)
             candidate_ranks = torch.arange(self.ep_size, dtype=torch.long, device=device).repeat(max_candidate_experts)
