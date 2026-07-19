@@ -669,6 +669,190 @@ def test_fast_hierarchy_expert_swap_cost_matches_generic_estimator():
     assert costs[1] < current_cost
 
 
+def test_exact_single_swap_stats_preserve_third_expert_group_hits():
+    selected_experts = torch.tensor([[0, 1], [2, 3]], dtype=torch.long)
+    placement = torch.arange(4, dtype=torch.long)
+    group_by_logical = torch.div(placement, 2, rounding_mode="floor")
+    pairs = torch.tensor([[0, 2]], dtype=torch.long)
+
+    token_expert_hits = expert_swap_module._token_expert_hit_matrix(selected_experts, 4)
+    exact_stats = expert_swap_module._exact_single_swap_group_stats(
+        token_expert_hits,
+        group_by_logical,
+        num_groups=2,
+    )
+    exact_max = expert_swap_module._exact_candidate_group_max_from_stats(
+        stats=exact_stats,
+        pairs=pairs,
+        group_by_logical=group_by_logical,
+    )
+
+    expert_counts, base_counts, expert_group_counts = expert_swap_module._selector_stats_2d(
+        selected_experts,
+        4,
+        group_by_logical,
+        2,
+    )
+    pair_counts = expert_swap_module._candidate_pair_token_counts(selected_experts, pairs, 4)
+    approximate_max = expert_swap_module._candidate_group_max_from_global_stats(
+        expert_counts=expert_counts,
+        base_group_counts=base_counts,
+        expert_group_counts=expert_group_counts,
+        pair_counts=pair_counts,
+        pairs=pairs,
+        group_by_logical=group_by_logical,
+    )
+
+    swapped = placement.clone()
+    swapped[0], swapped[2] = swapped[2].clone(), swapped[0].clone()
+    physical_experts = swapped.index_select(0, selected_experts.reshape(-1)).view_as(selected_experts)
+    brute_force_max = expert_swap_module._duplicate_free_counts_by_expert_group_batched(
+        physical_experts,
+        num_experts=4,
+        group_size=2,
+    ).max()
+
+    assert float(approximate_max.item()) == 1.0
+    assert float(exact_max.item()) == 2.0
+    assert float(exact_max.item()) == float(brute_force_max.item())
+
+
+def test_exact_single_swap_costs_match_brute_force_for_topk8_hierarchy():
+    generator = torch.Generator().manual_seed(20260719)
+    num_experts = 16
+    selected_experts = torch.randint(
+        num_experts,
+        (48, 8),
+        generator=generator,
+        dtype=torch.long,
+    )
+    placement = torch.randperm(num_experts, generator=generator)
+    hierarchy = Hierarchy(ep_size=8, group_sizes=(2, 4, 8), source="test-exact-3d")
+    perf_model = HierMoEPerfModel(
+        a2a=LinkCost(alpha=1.0, beta=0.7),
+        inter=(LinkCost(alpha=0.8, beta=0.5), LinkCost(alpha=0.6, beta=0.3)),
+        intra=LinkCost(alpha=0.2, beta=0.1),
+        source="test",
+    )
+    pairs = expert_swap_module._all_candidate_pairs(num_experts, selected_experts.device)
+    token_expert_hits = expert_swap_module._token_expert_hit_matrix(selected_experts, num_experts)
+
+    num_local_experts = num_experts // hierarchy.ep_size
+    group_by_logical = [
+        torch.div(placement, num_local_experts, rounding_mode="floor"),
+    ]
+    num_groups = [hierarchy.ep_size]
+    for u_i, level_num_groups in expert_swap_module._hierarchy_level_group_shapes(
+        hierarchy,
+        num_experts,
+    ):
+        expert_group_size = num_experts // (hierarchy.ep_size // u_i)
+        group_by_logical.append(torch.div(placement, expert_group_size, rounding_mode="floor"))
+        num_groups.append(level_num_groups)
+
+    group_stats = [
+        expert_swap_module._exact_single_swap_group_stats(
+            token_expert_hits,
+            mapping,
+            level_num_groups,
+        )
+        for mapping, level_num_groups in zip(group_by_logical, num_groups, strict=True)
+    ]
+    current_cost, candidate_costs = expert_swap_module._exact_single_swap_costs_from_group_stats(
+        group_stats=group_stats,
+        group_by_logical=group_by_logical,
+        pairs=pairs,
+        num_experts=num_experts,
+        hidden_size=8,
+        bytes_per_element=2,
+        hierarchy=hierarchy,
+        perf_model=perf_model,
+        gamma=10.0,
+    )
+
+    expected_current = expert_swap_module._estimate_mapping_cost(
+        selected_experts,
+        placement,
+        num_experts,
+        8,
+        2,
+        hierarchy,
+        perf_model,
+        10.0,
+    )
+    expected_costs = []
+    for lhs, rhs in pairs.tolist():
+        swapped = placement.clone()
+        swapped[lhs], swapped[rhs] = swapped[rhs].clone(), swapped[lhs].clone()
+        expected_costs.append(
+            expert_swap_module._estimate_mapping_cost(
+                selected_experts,
+                swapped,
+                num_experts,
+                8,
+                2,
+                hierarchy,
+                perf_model,
+                10.0,
+            )
+        )
+
+    assert float(current_cost.item()) == pytest.approx(expected_current)
+    torch.testing.assert_close(
+        candidate_costs.cpu(),
+        torch.tensor(expected_costs, dtype=torch.float32),
+    )
+
+
+@pytest.mark.parametrize(
+    "selected_experts",
+    [
+        torch.empty((0, 2), dtype=torch.long),
+        torch.tensor([[0], [0], [3], [7]], dtype=torch.long),
+        torch.tensor([[0, 0, 1], [2, 2, 6], [7, 7, 7]], dtype=torch.long),
+    ],
+    ids=("empty", "topk1", "duplicate-topk"),
+)
+def test_exact_single_swap_group_max_matches_brute_force_edge_cases(selected_experts):
+    num_experts = 8
+    placement = torch.tensor([2, 1, 0, 3, 5, 4, 7, 6], dtype=torch.long)
+    group_size = 2
+    num_groups = num_experts // group_size
+    group_by_logical = torch.div(placement, group_size, rounding_mode="floor")
+    pairs = expert_swap_module._all_candidate_pairs(num_experts, selected_experts.device)
+    token_expert_hits = expert_swap_module._token_expert_hit_matrix(selected_experts, num_experts)
+    exact_stats = expert_swap_module._exact_single_swap_group_stats(
+        token_expert_hits,
+        group_by_logical,
+        num_groups,
+    )
+    exact_maxima = expert_swap_module._exact_candidate_group_max_from_stats(
+        stats=exact_stats,
+        pairs=pairs,
+        group_by_logical=group_by_logical,
+    )
+
+    expected_maxima = []
+    for lhs, rhs in pairs.tolist():
+        swapped = placement.clone()
+        swapped[lhs], swapped[rhs] = swapped[rhs].clone(), swapped[lhs].clone()
+        physical_experts = swapped.index_select(0, selected_experts.reshape(-1)).view_as(selected_experts)
+        expected_maxima.append(
+            expert_swap_module._duplicate_free_counts_by_expert_group_batched(
+                physical_experts,
+                num_experts,
+                group_size,
+            )
+            .max()
+            .item()
+        )
+
+    torch.testing.assert_close(
+        exact_maxima.cpu(),
+        torch.tensor(expected_maxima, dtype=torch.float32),
+    )
+
+
 def test_candidate_pair_token_counts_match_naive_topk_hits():
     selected_experts = torch.tensor(
         [
@@ -2138,6 +2322,176 @@ def test_expert_swap_pair_list_selection_uses_disjoint_pairs():
     pair_lists = manager._select_pair_lists_from_cost_tensors([layer], cost_tensor, current_costs, pair_tensor)
 
     assert pair_lists["layers.0.mlp.experts"] == [(0, 1), (2, 3)]
+
+
+def test_exact_single_swap_batches_all_layers_into_one_collective(monkeypatch):
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=object(),
+        ep_size=4,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=0,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=4, group_sizes=(2, 4), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    for layer_idx in range(48):
+        key = f"layers.{layer_idx}.mlp.experts"
+        manager.register_layer(
+            key,
+            _FakeExperts(num_experts=8, local_start=0, local_experts=2, hidden_size=4),
+        )
+        layer = manager.layers[key]
+        layer.latest_selected_experts = torch.tensor(
+            [[layer_idx % 8, 4], [1, 5], [2, 6], [3, 7]],
+            dtype=torch.long,
+        )
+        layer.latest_hidden_size = 4
+        layer.latest_bytes_per_element = 2
+
+    collective_shapes = []
+
+    def _record_all_reduce(tensor, op, group):
+        collective_shapes.append(tuple(tensor.shape))
+
+    monkeypatch.setattr(dist, "all_reduce", _record_all_reduce)
+
+    manager._select_global_pair_lists(list(manager.layers.values()))
+
+    assert len(collective_shapes) == 1
+    assert collective_shapes[0][0] == 48
+
+
+def test_exact_single_swap_returns_no_action_for_one_expert():
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=1,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=0,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=1, group_sizes=(1,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    manager.register_layer(
+        "layers.0.mlp.experts",
+        _FakeExperts(num_experts=1, local_start=0, local_experts=1, hidden_size=4),
+    )
+    layer = manager.layers["layers.0.mlp.experts"]
+    layer.latest_selected_experts = torch.zeros((4, 1), dtype=torch.long)
+    layer.latest_hidden_size = 4
+    layer.latest_bytes_per_element = 2
+
+    assert manager._select_global_pair_lists_exact_single_swap([layer]) == {}
+
+
+def test_exact_single_swap_rejects_unsafe_expert_count():
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=1,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=0,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=1, group_sizes=(1,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    num_experts = expert_swap_module._EXACT_SINGLE_SWAP_MAX_EXPERTS + 1
+    manager.register_layer(
+        "layers.0.mlp.experts",
+        _FakeExperts(
+            num_experts=num_experts,
+            local_start=0,
+            local_experts=num_experts,
+            hidden_size=1,
+        ),
+    )
+
+    with pytest.raises(ValueError, match="supports at most"):
+        manager._select_global_pair_lists_exact_single_swap([manager.layers["layers.0.mlp.experts"]])
+
+
+def test_exact_single_swap_rejects_unsafe_payload(monkeypatch):
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=1,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=0,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=1, group_sizes=(1,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    manager.register_layer(
+        "layers.0.mlp.experts",
+        _FakeExperts(num_experts=4, local_start=0, local_experts=4, hidden_size=1),
+    )
+    layer = manager.layers["layers.0.mlp.experts"]
+    layer.latest_selected_experts = torch.tensor([[0, 1]], dtype=torch.long)
+    layer.latest_hidden_size = 1
+    layer.latest_bytes_per_element = 2
+    monkeypatch.setattr(expert_swap_module, "_EXACT_SINGLE_SWAP_MAX_STATS_BYTES", 1)
+
+    with pytest.raises(ValueError, match="fixed payload limit"):
+        manager._select_global_pair_lists_exact_single_swap([layer])
+
+
+def test_layer_single_swap_uses_global_exact_selector_hook(monkeypatch):
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=1,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=1,
+        redundant_slot_increment_per_device=0,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=1, group_sizes=(1,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    layer = type("Layer", (), {"key": "layers.0.mlp.experts"})()
+
+    monkeypatch.setattr(manager, "_select_global_pair", lambda _layer: (0, 1))
+
+    def _unexpected_approximate(_layer):
+        raise AssertionError("Layer-mode P1 must not use the old approximate selector.")
+
+    monkeypatch.setattr(manager, "_select_single_layer_pair_list_fast_2d", _unexpected_approximate)
+
+    assert manager._select_layer_pair_list(layer) == [(0, 1)]
+
+
+def test_multi_pair_selector_does_not_use_exact_single_swap_path(monkeypatch):
+    manager = expert_swap_module.ExpertSwapManager(
+        ep_group=None,
+        ep_size=1,
+        ep_rank=0,
+        expert_swap_interval=1,
+        expert_swap_max_pairs_per_layer=4,
+        redundant_slot_increment_per_device=0,
+        max_slot_op_search_rounds=1,
+        smooth_max_gamma=10.0,
+        hierarchy=Hierarchy(ep_size=1, group_sizes=(1,), source="test"),
+        perf_model=HierMoEPerfModel.default(),
+    )
+    layer = type("Layer", (), {"key": "layers.0.mlp.experts"})()
+    expected = {layer.key: [(0, 1), (2, 3)]}
+
+    def _unexpected_exact(_layers):
+        raise AssertionError("P4 must preserve the existing multi-pair selector.")
+
+    monkeypatch.setattr(manager, "_select_global_pair_lists_exact_single_swap", _unexpected_exact)
+    monkeypatch.setattr(manager, "_select_global_pair_lists_fast_2d", lambda _layers: expected)
+
+    assert manager._select_global_pair_lists([layer]) == expected
 
 
 def _expert_swap_global_selector_worker():

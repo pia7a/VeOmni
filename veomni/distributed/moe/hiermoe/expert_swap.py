@@ -76,6 +76,8 @@ _HOT_EXPERT_CANDIDATES = min(_MAX_SWAP_CANDIDATES, _env_int("VEOMNI_HIERMOE_SWAP
 _COLD_EXPERT_CANDIDATES = min(_MAX_SWAP_CANDIDATES, _env_int("VEOMNI_HIERMOE_SWAP_COLD_CANDIDATES", 12))
 _MAX_SWAP_BUCKET_BYTES = _env_int("VEOMNI_HIERMOE_SWAP_BUCKET_MIB", 1024) * 1024 * 1024
 _MAX_SWAP_WAVE_BYTES = _env_int("VEOMNI_HIERMOE_SWAP_WAVE_MIB", 2048) * 1024 * 1024
+_EXACT_SINGLE_SWAP_MAX_EXPERTS = 256
+_EXACT_SINGLE_SWAP_MAX_STATS_BYTES = 64 * 1024 * 1024
 _SWAP_COST_CHUNK_CANDIDATES = min(
     _MAX_SWAP_CANDIDATES,
     _env_int("VEOMNI_HIERMOE_SWAP_COST_CHUNK_CANDIDATES", _MAX_SWAP_CANDIDATES),
@@ -1300,6 +1302,193 @@ def _token_group_counts_from_hits(
     token_group_counts.scatter_add_(1, group_index, token_expert_hits.to(torch.float32))
     base_group_counts = (token_group_counts > 0).sum(dim=0).to(torch.float32)
     return base_group_counts, token_group_counts
+
+
+@dataclass(frozen=True)
+class _ExactSingleSwapGroupStats:
+    """Additive statistics that exactly score any one expert swap."""
+
+    base_group_counts: torch.Tensor
+    zero_group_expert_hits: torch.Tensor
+    sole_expert_hits: torch.Tensor
+    sole_expert_cohits: torch.Tensor
+
+
+def _exact_single_swap_group_stats(
+    token_expert_hits: torch.Tensor,
+    group_by_logical: torch.Tensor,
+    num_groups: int,
+) -> _ExactSingleSwapGroupStats:
+    """Build exact, token-order-independent statistics for one group layout."""
+
+    num_experts = int(token_expert_hits.shape[1])
+    base_group_counts, token_group_counts = _token_group_counts_from_hits(
+        token_expert_hits,
+        group_by_logical,
+        num_groups,
+    )
+    hit_values = token_expert_hits.to(torch.float32)
+    zero_group_expert_hits = (token_group_counts == 0).to(torch.float32).transpose(0, 1).matmul(hit_values)
+
+    if num_experts == 0:
+        sole_expert_hits = torch.zeros((0,), dtype=torch.float32, device=token_expert_hits.device)
+        sole_expert_cohits = torch.zeros((0, 0), dtype=torch.float32, device=token_expert_hits.device)
+    else:
+        expert_group_counts = token_group_counts.index_select(1, group_by_logical)
+        sole_hit_matrix = hit_values * (expert_group_counts == 1).to(torch.float32)
+        sole_expert_hits = sole_hit_matrix.sum(dim=0)
+        sole_expert_cohits = sole_hit_matrix.transpose(0, 1).matmul(hit_values)
+
+    return _ExactSingleSwapGroupStats(
+        base_group_counts=base_group_counts,
+        zero_group_expert_hits=zero_group_expert_hits,
+        sole_expert_hits=sole_expert_hits,
+        sole_expert_cohits=sole_expert_cohits,
+    )
+
+
+def _flatten_exact_single_swap_group_stats(stats: _ExactSingleSwapGroupStats) -> torch.Tensor:
+    return torch.cat(
+        (
+            stats.base_group_counts.reshape(-1),
+            stats.zero_group_expert_hits.reshape(-1),
+            stats.sole_expert_hits.reshape(-1),
+            stats.sole_expert_cohits.reshape(-1),
+        ),
+        dim=0,
+    )
+
+
+def _unpack_exact_single_swap_group_stats(
+    flat_stats: torch.Tensor,
+    *,
+    offset: int,
+    num_experts: int,
+    num_groups: int,
+) -> tuple[_ExactSingleSwapGroupStats, int]:
+    base_end = offset + num_groups
+    zero_end = base_end + num_groups * num_experts
+    sole_end = zero_end + num_experts
+    cohit_end = sole_end + num_experts * num_experts
+    return (
+        _ExactSingleSwapGroupStats(
+            base_group_counts=flat_stats[offset:base_end],
+            zero_group_expert_hits=flat_stats[base_end:zero_end].view(num_groups, num_experts),
+            sole_expert_hits=flat_stats[zero_end:sole_end],
+            sole_expert_cohits=flat_stats[sole_end:cohit_end].view(num_experts, num_experts),
+        ),
+        cohit_end,
+    )
+
+
+def _exact_candidate_group_max_from_stats(
+    *,
+    stats: _ExactSingleSwapGroupStats,
+    pairs: torch.Tensor,
+    group_by_logical: torch.Tensor,
+) -> torch.Tensor:
+    """Return the exact post-swap maximum duplicate-free count for every pair."""
+
+    if pairs.numel() == 0:
+        return torch.full(
+            (0,),
+            float("inf"),
+            dtype=torch.float32,
+            device=stats.base_group_counts.device,
+        )
+
+    lhs = pairs[:, 0]
+    rhs = pairs[:, 1]
+    lhs_group = group_by_logical.index_select(0, lhs)
+    rhs_group = group_by_logical.index_select(0, rhs)
+    same_group = lhs_group == rhs_group
+
+    lhs_loss = stats.sole_expert_hits.index_select(0, lhs) - stats.sole_expert_cohits[lhs, rhs]
+    rhs_loss = stats.sole_expert_hits.index_select(0, rhs) - stats.sole_expert_cohits[rhs, lhs]
+    lhs_gain = stats.zero_group_expert_hits[lhs_group, rhs]
+    rhs_gain = stats.zero_group_expert_hits[rhs_group, lhs]
+    lhs_delta = torch.where(same_group, torch.zeros_like(lhs_gain), lhs_gain - lhs_loss)
+    rhs_delta = torch.where(same_group, torch.zeros_like(rhs_gain), rhs_gain - rhs_loss)
+
+    candidate_group_counts = stats.base_group_counts.unsqueeze(0).expand(pairs.shape[0], -1).clone()
+    candidate_group_counts.scatter_add_(1, lhs_group.unsqueeze(1), lhs_delta.unsqueeze(1))
+    candidate_group_counts.scatter_add_(1, rhs_group.unsqueeze(1), rhs_delta.unsqueeze(1))
+    return candidate_group_counts.max(dim=1).values
+
+
+def _exact_single_swap_costs_from_group_stats(
+    *,
+    group_stats: list[_ExactSingleSwapGroupStats],
+    group_by_logical: list[torch.Tensor],
+    pairs: torch.Tensor,
+    num_experts: int,
+    hidden_size: int,
+    bytes_per_element: int,
+    hierarchy: Hierarchy,
+    perf_model: HierMoEPerfModel,
+    gamma: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply the existing cost model to exact post-swap group counts."""
+
+    if not group_stats or len(group_stats) != len(group_by_logical):
+        raise ValueError("Exact HierMoE single-swap statistics are incomplete.")
+
+    rank_stats = group_stats[0]
+    current_rank_max = rank_stats.base_group_counts.max()
+    candidate_rank_max = _exact_candidate_group_max_from_stats(
+        stats=rank_stats,
+        pairs=pairs,
+        group_by_logical=group_by_logical[0],
+    )
+    current_dim_costs: list[torch.Tensor] = [
+        perf_model.a2a.alpha
+        + float(hierarchy.ep_size * hidden_size * bytes_per_element) * current_rank_max * perf_model.a2a.beta
+    ]
+    candidate_dim_costs: list[torch.Tensor] = [
+        perf_model.a2a.alpha
+        + float(hierarchy.ep_size * hidden_size * bytes_per_element) * candidate_rank_max * perf_model.a2a.beta
+    ]
+
+    level_shapes = _hierarchy_level_group_shapes(hierarchy, num_experts)
+    max_dim = max(1, int(hierarchy.selected_dim))
+    if len(group_stats) != 1 + len(level_shapes):
+        raise ValueError("Exact HierMoE single-swap hierarchy statistics have an invalid shape.")
+
+    for dim in range(2, max_dim + 1):
+        current_total = torch.zeros((), dtype=torch.float32, device=pairs.device)
+        candidate_total = torch.zeros((pairs.shape[0],), dtype=torch.float32, device=pairs.device)
+        previous_u = 1
+        for level_idx, (u_i, _num_groups) in enumerate(level_shapes[: dim - 1]):
+            level_stats = group_stats[level_idx + 1]
+            link = perf_model.inter[min(level_idx, len(perf_model.inter) - 1)]
+            scale = float((u_i / previous_u) * hidden_size * bytes_per_element)
+            current_total = current_total + link.alpha + scale * level_stats.base_group_counts.max() * link.beta
+            candidate_level_max = _exact_candidate_group_max_from_stats(
+                stats=level_stats,
+                pairs=pairs,
+                group_by_logical=group_by_logical[level_idx + 1],
+            )
+            candidate_total = candidate_total + link.alpha + scale * candidate_level_max * link.beta
+            previous_u = u_i
+
+        intra_scale = float((hierarchy.ep_size / previous_u) * hidden_size * bytes_per_element)
+        current_total = current_total + perf_model.intra.alpha + intra_scale * current_rank_max * perf_model.intra.beta
+        candidate_total = (
+            candidate_total + perf_model.intra.alpha + intra_scale * candidate_rank_max * perf_model.intra.beta
+        )
+        current_dim_costs.append(current_total)
+        candidate_dim_costs.append(candidate_total)
+
+    current_cost = _smooth_cost_tensor(torch.stack(current_dim_costs, dim=0).unsqueeze(0), gamma)[0]
+    if pairs.numel() == 0:
+        return current_cost.to(torch.float32), torch.full(
+            (0,),
+            float("inf"),
+            dtype=torch.float32,
+            device=current_cost.device,
+        )
+    candidate_costs = _smooth_cost_tensor(torch.stack(candidate_dim_costs, dim=1), gamma)
+    return current_cost.to(torch.float32), candidate_costs.to(torch.float32)
 
 
 def _candidate_group_max_from_token_counts(
@@ -3655,6 +3844,167 @@ class ExpertSwapManager:
                     pair_lists[layer.key] = chosen
         return pair_lists
 
+    def _select_global_pair_lists_exact_single_swap(
+        self,
+        layers: list[ExpertLayerState],
+    ) -> dict[str, list[tuple[int, int]]]:
+        """Select one pair per layer from exact additive route statistics."""
+
+        if max(1, int(self.expert_swap_max_pairs_per_layer)) != 1:
+            raise ValueError("Exact HierMoE single-swap selection only supports one pair per layer.")
+        if not layers:
+            return {}
+
+        with _full_timing_range("hiermoe_expert_swap_exact_stats"):
+            local_rows: list[torch.Tensor] = []
+            row_lengths: list[int] = []
+            group_rows: list[list[int]] = []
+            group_mappings: list[list[torch.Tensor]] = []
+            common_device: torch.device | None = None
+
+            for layer in layers:
+                if layer.num_experts > _EXACT_SINGLE_SWAP_MAX_EXPERTS:
+                    raise ValueError(
+                        "Exact HierMoE single-swap selection supports at most "
+                        f"{_EXACT_SINGLE_SWAP_MAX_EXPERTS} experts per layer, got {layer.num_experts}."
+                    )
+                selected = layer.latest_selected_experts
+                layer_device = (
+                    selected.device
+                    if selected is not None and selected.numel() > 0
+                    else _local_tensor_view(layer.gate_up_proj).device
+                )
+                if common_device is None:
+                    common_device = layer_device
+                elif layer_device != common_device:
+                    raise ValueError("Exact HierMoE single-swap layers must reside on one device.")
+
+                if selected is None or selected.numel() == 0:
+                    selected = torch.empty((0, 1), dtype=torch.long, device=layer_device)
+                selected = selected.to(device=layer_device, dtype=torch.long, non_blocking=True)
+                token_expert_hits = _token_expert_hit_matrix(selected, layer.num_experts)
+                logical_to_physical = layer.mapping_for_device(layer_device)
+
+                num_local_experts = max(1, layer.num_experts // self.hierarchy.ep_size)
+                rank_by_logical = torch.div(logical_to_physical, num_local_experts, rounding_mode="floor")
+                mappings = [rank_by_logical]
+                num_group_rows = [self.hierarchy.ep_size]
+
+                level_shapes = _hierarchy_level_group_shapes(self.hierarchy, layer.num_experts)
+                if len(level_shapes) != max(0, max(1, int(self.hierarchy.selected_dim)) - 1):
+                    raise ValueError("Exact HierMoE single-swap hierarchy is incompatible with the expert count.")
+                for u_i, num_groups in level_shapes:
+                    expert_group_size = max(
+                        1,
+                        layer.num_experts // max(1, self.hierarchy.ep_size // u_i),
+                    )
+                    mappings.append(torch.div(logical_to_physical, expert_group_size, rounding_mode="floor"))
+                    num_group_rows.append(num_groups)
+
+                flat_parts = [
+                    _flatten_exact_single_swap_group_stats(
+                        _exact_single_swap_group_stats(
+                            token_expert_hits,
+                            group_by_logical,
+                            num_groups,
+                        )
+                    )
+                    for group_by_logical, num_groups in zip(mappings, num_group_rows, strict=True)
+                ]
+                flat_row = torch.cat(flat_parts, dim=0)
+                local_rows.append(flat_row)
+                row_lengths.append(int(flat_row.numel()))
+                group_rows.append(num_group_rows)
+                group_mappings.append(mappings)
+
+            if common_device is None:
+                return {}
+            max_stats = max(row_lengths)
+            stats_bytes = len(layers) * max_stats * 4
+            if stats_bytes > _EXACT_SINGLE_SWAP_MAX_STATS_BYTES:
+                raise ValueError(
+                    "Exact HierMoE single-swap statistics exceed the fixed payload limit: "
+                    f"{stats_bytes} > {_EXACT_SINGLE_SWAP_MAX_STATS_BYTES} bytes."
+                )
+            global_stats = torch.zeros(
+                (len(layers), max_stats),
+                dtype=torch.float32,
+                device=common_device,
+            )
+            for layer_idx, row in enumerate(local_rows):
+                global_stats[layer_idx, : row.numel()] = row
+
+        with _full_timing_range("hiermoe_expert_swap_exact_global"):
+            if self.ep_group is not None and self.ep_size > 1:
+                dist.all_reduce(global_stats, op=dist.ReduceOp.SUM, group=self.ep_group)
+
+        with _full_timing_range("hiermoe_expert_swap_exact_score"):
+            pair_rows: list[torch.Tensor] = []
+            current_cost_rows: list[torch.Tensor] = []
+            candidate_cost_rows: list[torch.Tensor] = []
+            max_candidates = 0
+
+            for layer_idx, layer in enumerate(layers):
+                flat_row = global_stats[layer_idx, : row_lengths[layer_idx]]
+                offset = 0
+                exact_stats: list[_ExactSingleSwapGroupStats] = []
+                for num_groups in group_rows[layer_idx]:
+                    stats, offset = _unpack_exact_single_swap_group_stats(
+                        flat_row,
+                        offset=offset,
+                        num_experts=layer.num_experts,
+                        num_groups=num_groups,
+                    )
+                    exact_stats.append(stats)
+                if offset != row_lengths[layer_idx]:
+                    raise RuntimeError("Exact HierMoE single-swap statistics were unpacked incorrectly.")
+
+                pairs = _all_candidate_pairs(layer.num_experts, common_device)
+                current_cost, candidate_costs = _exact_single_swap_costs_from_group_stats(
+                    group_stats=exact_stats,
+                    group_by_logical=group_mappings[layer_idx],
+                    pairs=pairs,
+                    num_experts=layer.num_experts,
+                    hidden_size=layer.latest_hidden_size,
+                    bytes_per_element=layer.latest_bytes_per_element,
+                    hierarchy=self.hierarchy,
+                    perf_model=self.perf_model,
+                    gamma=self.smooth_max_gamma,
+                )
+                pair_rows.append(pairs)
+                current_cost_rows.append(current_cost)
+                candidate_cost_rows.append(candidate_costs)
+                max_candidates = max(max_candidates, int(pairs.shape[0]))
+
+            if max_candidates == 0:
+                return {}
+            cost_tensor = torch.full(
+                (len(layers), max_candidates),
+                float("inf"),
+                dtype=torch.float32,
+                device=common_device,
+            )
+            current_costs = torch.stack(current_cost_rows, dim=0)
+            pair_tensor = torch.full(
+                (len(layers), max_candidates, 2),
+                -1,
+                dtype=torch.long,
+                device=common_device,
+            )
+            for layer_idx, (pairs, costs) in enumerate(zip(pair_rows, candidate_cost_rows, strict=True)):
+                num_candidates = int(pairs.shape[0])
+                if num_candidates == 0:
+                    continue
+                pair_tensor[layer_idx, :num_candidates] = pairs
+                cost_tensor[layer_idx, :num_candidates] = costs
+
+        return self._select_pair_lists_from_cost_tensors(
+            layers,
+            cost_tensor,
+            current_costs,
+            pair_tensor,
+        )
+
     def _select_global_pair_lists_fast_2d(
         self, layers: list[ExpertLayerState]
     ) -> dict[str, list[tuple[int, int]]] | None:
@@ -4095,6 +4445,8 @@ class ExpertSwapManager:
     def _select_global_pairs(self, layers: list[ExpertLayerState]) -> dict[str, tuple[int, int]]:
         if not layers:
             return {}
+        if max(1, int(self.expert_swap_max_pairs_per_layer)) == 1:
+            return self._first_pair_by_layer(self._select_global_pair_lists_exact_single_swap(layers)) or {}
         fast_pairs = self._select_global_pairs_fast_2d(layers)
         if fast_pairs is not None:
             return fast_pairs
@@ -4134,6 +4486,9 @@ class ExpertSwapManager:
         return self._select_global_pairs([layer]).get(layer.key)
 
     def _select_layer_pair_list(self, layer: ExpertLayerState) -> list[tuple[int, int]]:
+        if max(1, int(self.expert_swap_max_pairs_per_layer)) == 1:
+            pair = self._select_global_pair(layer)
+            return [] if pair is None else [pair]
         fast_pairs = self._select_single_layer_pair_list_fast_2d(layer)
         if fast_pairs is not None:
             return fast_pairs
