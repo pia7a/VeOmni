@@ -15,6 +15,7 @@ from veomni.distributed.moe.hiermoe.perf_model import HierMoEPerfModel
 from veomni.distributed.moe.hiermoe.planner import (
     CurrentRoutePlanner,
     assign_tokens_to_copies,
+    assign_tokens_to_mirrored_r2,
     plan_routes_by_rank,
 )
 from veomni.distributed.moe.hiermoe.topology import Hierarchy
@@ -45,7 +46,263 @@ def _plan_sha256(plan) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def test_token_to_copy_prefers_an_already_needed_rank():
+def _exhaustive_copy_assignment(
+    selected: torch.Tensor,
+    layout: torch.Tensor,
+    *,
+    slots_per_rank: int,
+    source_ranks: torch.Tensor,
+    hierarchy_group_sizes: tuple[int, ...],
+    max_copies: int,
+    token_ordinals: torch.Tensor,
+    step: int,
+    layer_seed: int,
+) -> torch.Tensor:
+    num_ranks = layout.numel() // slots_per_rank
+    hierarchy_levels = sorted(
+        {
+            int(group_size)
+            for group_size in hierarchy_group_sizes
+            if 1 < int(group_size) < num_ranks
+        },
+        reverse=True,
+    )
+    hierarchy_levels.append(1)
+    output = torch.empty_like(selected)
+    for token_index, logical_routes in enumerate(selected.tolist()):
+        copies = [
+            torch.nonzero(layout == logical_expert, as_tuple=False).flatten().tolist()[:max_copies]
+            for logical_expert in logical_routes
+        ]
+        copy_limit = min(max_copies, layout.numel())
+        combination_count = copy_limit ** len(logical_routes)
+        scored = []
+        for combination_id in range(combination_count):
+            choices = [
+                (combination_id // (copy_limit**route_index)) % copy_limit
+                for route_index in range(len(logical_routes))
+            ]
+            if any(choice >= len(copies[route_index]) for route_index, choice in enumerate(choices)):
+                continue
+            slots = tuple(copies[route_index][choice] for route_index, choice in enumerate(choices))
+            if any(
+                logical_routes[lhs] == logical_routes[rhs] and slots[lhs] != slots[rhs]
+                for lhs in range(len(logical_routes))
+                for rhs in range(lhs + 1, len(logical_routes))
+            ):
+                continue
+            destination_ranks = tuple(slot // slots_per_rank for slot in slots)
+            source_rank = int(source_ranks[token_index])
+            score = tuple(
+                len(
+                    {
+                        destination_rank // group_size
+                        for destination_rank in destination_ranks
+                        if destination_rank // group_size != source_rank // group_size
+                    }
+                )
+                for group_size in hierarchy_levels
+            )
+            scored.append((score, combination_id, slots))
+
+        minimum_score = min(score for score, _combination_id, _slots in scored)
+        tied = [item for item in scored if item[0] == minimum_score]
+        route_hash_sum = 0
+        for logical_expert in logical_routes:
+            value = (
+                int(token_ordinals[token_index]) * 1_000_003
+                + int(logical_expert) * 65_537
+                + step * 131
+                + layer_seed * 17
+            )
+            route_hash_sum += ((value * 48_271 + 1) % 2_147_483_647) % 1_048_573
+        tie_modulus = 2_147_483_647
+        tie_target = route_hash_sum % tie_modulus
+        candidate_hashes = {}
+        for _score, combination_id, slots in tied:
+            candidate_hash = 0
+            for physical_slot in slots:
+                candidate_hash = (candidate_hash * 1_000_003 + physical_slot + 1) % tie_modulus
+            candidate_hashes[combination_id] = candidate_hash
+
+        scored_ties = []
+        for item in tied:
+            combination_id = item[1]
+            mixed = (
+                candidate_hashes[combination_id] * (tie_target + 1_000_003)
+                + tie_target * 48_271
+                + 1
+            ) % tie_modulus
+            tie_score = (mixed * 48_271 + 1) % tie_modulus
+            scored_ties.append((tie_score, combination_id, item))
+        _tie_score, _combination_id, (_score, _original_id, best_slots) = min(scored_ties)
+        output[token_index] = torch.tensor(best_slots, dtype=output.dtype)
+    return output
+
+
+@pytest.mark.parametrize(
+    "selected",
+    (
+        torch.tensor([[0], [2], [4], [7]], dtype=torch.long),
+        torch.tensor([[0, 4], [2, 0], [5, 7], [4, 5]], dtype=torch.long),
+        torch.tensor(
+            [
+                [0, 2, 4, 5, 6, 7, 0, 2],
+                [5, 4, 2, 0, 7, 6, 5, 4],
+            ],
+            dtype=torch.long,
+        ),
+    ),
+)
+def test_vectorized_copy_assignment_matches_exhaustive_oracle(selected):
+    slots_per_rank = 3
+    layout = torch.tensor([0, 1, 4, 2, 3, 5, 4, 5, 6, 0, 7, 2], dtype=torch.long)
+    source_ranks = torch.arange(selected.shape[0], dtype=torch.long).remainder(4)
+    token_ordinals = torch.arange(selected.shape[0], dtype=torch.long) * 3 + 1
+    expected = _exhaustive_copy_assignment(
+        selected,
+        layout,
+        slots_per_rank=slots_per_rank,
+        source_ranks=source_ranks,
+        hierarchy_group_sizes=(2, 4),
+        max_copies=2,
+        token_ordinals=token_ordinals,
+        step=11,
+        layer_seed=23,
+    )
+
+    actual = assign_tokens_to_copies(
+        selected,
+        layout,
+        slots_per_rank=slots_per_rank,
+        source_ranks=source_ranks,
+        hierarchy_group_sizes=(2, 4),
+        token_ordinals=token_ordinals,
+        step=11,
+        layer_seed=23,
+        max_copies=2,
+    )
+
+    torch.testing.assert_close(actual, expected)
+    for token_routes, physical_routes in zip(selected.tolist(), actual.tolist()):
+        chosen_by_expert = {}
+        for logical_expert, physical_slot in zip(token_routes, physical_routes):
+            assert chosen_by_expert.setdefault(logical_expert, physical_slot) == physical_slot
+
+
+def test_vectorized_copy_assignment_supports_three_nonuniform_copies():
+    layout = torch.tensor([0, 1, 0, 2, 0, 3, 1, 2], dtype=torch.long)
+    selected = torch.tensor([[0, 1], [2, 3], [0, 2]], dtype=torch.long)
+    source_ranks = torch.tensor([0, 2, 3], dtype=torch.long)
+    token_ordinals = torch.tensor([5, 7, 11], dtype=torch.long)
+    expected = _exhaustive_copy_assignment(
+        selected,
+        layout,
+        slots_per_rank=2,
+        source_ranks=source_ranks,
+        hierarchy_group_sizes=(2, 4),
+        max_copies=3,
+        token_ordinals=token_ordinals,
+        step=13,
+        layer_seed=29,
+    )
+
+    actual = assign_tokens_to_copies(
+        selected,
+        layout,
+        slots_per_rank=2,
+        source_ranks=source_ranks,
+        hierarchy_group_sizes=(2, 4),
+        token_ordinals=token_ordinals,
+        step=13,
+        layer_seed=29,
+        max_copies=3,
+    )
+
+    torch.testing.assert_close(actual, expected)
+
+
+def _communication_objectives(
+    physical_slots: torch.Tensor,
+    source_ranks: torch.Tensor,
+    *,
+    slots_per_rank: int,
+    hierarchy_group_sizes: tuple[int, ...],
+) -> list[tuple[int, ...]]:
+    physical_ranks = torch.div(physical_slots, slots_per_rank, rounding_mode="floor")
+    objectives = []
+    for token_index, ranks in enumerate(physical_ranks.tolist()):
+        source_rank = int(source_ranks[token_index])
+        objectives.append(
+            tuple(
+                len(
+                    {
+                        rank // group_size
+                        for rank in ranks
+                        if rank // group_size != source_rank // group_size
+                    }
+                )
+                for group_size in (*hierarchy_group_sizes[:-1], 1)
+            )
+        )
+    return objectives
+
+
+@pytest.mark.parametrize("top_k", [1, 2, 8])
+def test_mirrored_r2_fast_path_matches_exhaustive_communication_optimum(top_k):
+    ep_size = 8
+    num_experts = 16
+    slots_per_rank = 4
+    logical = torch.arange(num_experts, dtype=torch.long)
+    first_slots = torch.div(logical, slots_per_rank, rounding_mode="floor") * slots_per_rank
+    first_slots += torch.remainder(logical, slots_per_rank)
+    copy_slots = torch.stack((first_slots, first_slots + (ep_size // 2) * slots_per_rank), dim=-1)
+    layout = torch.full((ep_size * slots_per_rank,), -1, dtype=torch.long)
+    layout[copy_slots[:, 0]] = logical
+    layout[copy_slots[:, 1]] = logical
+    selected = torch.stack(
+        [torch.remainder(torch.arange(top_k, dtype=torch.long) * 3 + token, num_experts) for token in range(ep_size)]
+    )
+    if top_k == 8:
+        selected[0, -1] = selected[0, 0]
+    source_ranks = torch.arange(ep_size, dtype=torch.long)
+    token_ordinals = torch.arange(ep_size, dtype=torch.long) * 5
+    oracle = _exhaustive_copy_assignment(
+        selected,
+        layout,
+        slots_per_rank=slots_per_rank,
+        source_ranks=source_ranks,
+        hierarchy_group_sizes=(2, ep_size),
+        max_copies=2,
+        token_ordinals=token_ordinals,
+        step=17,
+        layer_seed=31,
+    )
+
+    actual = assign_tokens_to_mirrored_r2(
+        selected,
+        copy_slots,
+        source_ranks=source_ranks,
+        num_ranks=ep_size,
+    )
+
+    expected_half = (source_ranks >= ep_size // 2).view(-1, 1)
+    selected_copies = copy_slots.index_select(0, selected.reshape(-1)).view(*selected.shape, 2)
+    torch.testing.assert_close(actual, torch.where(expected_half, selected_copies[..., 1], selected_copies[..., 0]))
+    assert _communication_objectives(
+        actual,
+        source_ranks,
+        slots_per_rank=slots_per_rank,
+        hierarchy_group_sizes=(2, ep_size),
+    ) == _communication_objectives(
+        oracle,
+        source_ranks,
+        slots_per_rank=slots_per_rank,
+        hierarchy_group_sizes=(2, ep_size),
+    )
+
+
+def test_token_to_copy_minimizes_unique_remote_ranks_before_hash_tie_break():
     layout, _owners, slots_per_rank = _identity_layout(2, 2, extra_slots=1)
     layout[5] = 0
     selected = torch.tensor([[0, 2], [0, 1]])
@@ -59,11 +316,12 @@ def test_token_to_copy_prefers_an_already_needed_rank():
         max_copies=2,
     )
 
-    assert physical[0, 0].item() == 5
+    assert physical[0, 0].item() in (0, 5)
+    assert physical[0, 1].item() == 3
     assert physical[1, 0].item() == 0
 
 
-def test_token_to_copy_existing_rank_priority_is_strict():
+def test_token_to_copy_existing_rank_is_only_preferred_when_it_reduces_dedup_cost():
     layout, owners, slots_per_rank = _identity_layout(4, 1, extra_slots=1)
     layout[7] = 0  # rank 3 is farther from source rank 0, but expert 3 already requires it.
 
@@ -77,7 +335,11 @@ def test_token_to_copy_existing_rank_priority_is_strict():
         max_copies=2,
     )
 
-    assert physical[0, 0].item() == 7
+    # Both choices communicate with exactly one remote rank: expert 0 can stay
+    # local while expert 3 goes to rank 3, or both can go to rank 3.  Exact
+    # dedup scoring therefore leaves the decision to the stable hash.
+    assert physical[0, 0].item() in (0, 7)
+    assert physical[0, 1].item() == 6
 
 
 def test_token_to_copy_prefers_the_nearer_hierarchy_then_is_deterministic():
@@ -312,6 +574,42 @@ def test_swap_uses_compute_bottleneck_and_stops_on_non_improvement():
     assert plan.swaps[0].src_logical == 0
     assert plan.swaps[0].dst_logical in {2, 3}
     assert plan.final_cost.compute < plan.baseline_cost.compute
+
+
+def test_swap_preserves_existing_replicas_when_replica_budget_is_zero():
+    layout, owners, slots_per_rank = _identity_layout(2, 2, extra_slots=1)
+    layout[2] = 2
+    layout[5] = 0
+    routes = (
+        torch.tensor([[0]] * 10 + [[1]] * 8),
+        torch.tensor([[2], [3]]),
+    )
+    plan = plan_routes_by_rank(
+        routes,
+        layout,
+        owners,
+        hierarchy=_hierarchy(2),
+        perf_model=HierMoEPerfModel.default(),
+        hidden_size=1,
+        bytes_per_element=1,
+        slots_per_rank=slots_per_rank,
+        max_swaps=1,
+        max_replicas=0,
+        communication_scale=0.0,
+        forward_compute_per_assignment=1.0,
+    )
+
+    assert plan.swap_rounds == 1
+    assert plan.initial_layout == tuple(layout.tolist())
+    replayed = layout.clone()
+    for action in plan.swaps:
+        replayed[action.src_slot], replayed[action.dst_slot] = (
+            replayed[action.dst_slot].clone(),
+            replayed[action.src_slot].clone(),
+        )
+    assert plan.final_layout == tuple(replayed.tolist())
+    assert plan.final_layout[2] == 2
+    assert plan.final_layout[5] == 0
 
 
 def test_equal_cost_keeps_no_op():

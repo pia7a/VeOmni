@@ -141,18 +141,49 @@ def component_color(component: str) -> str:
     }.get(component, "#64748b")
 
 
-def load_profile(run_dir: Path) -> dict[str, Any]:
+def _matches_measurement(
+    row: dict[str, Any],
+    *,
+    measurement_rank: int | None,
+    start_step: int | None,
+    end_step: int | None,
+) -> bool:
+    rank = row.get("rank", row.get("global_rank"))
+    step = row.get("step")
+    if measurement_rank is not None and (rank is None or int(rank) != measurement_rank):
+        return False
+    if start_step is not None and (step is None or int(step) < start_step):
+        return False
+    return end_step is None or (step is not None and int(step) <= end_step)
+
+
+def load_profile(
+    run_dir: Path,
+    *,
+    measurement_rank: int | None = None,
+    start_step: int | None = None,
+    end_step: int | None = None,
+    require_train_steps: int | None = None,
+) -> dict[str, Any]:
     full_dir = run_dir / "full_timing"
     moe_dir = run_dir / "moe_timing"
 
     step_summary: dict[tuple[Any, ...], dict[str, Any]] = {}
     step_by_rank: dict[tuple[Any, Any, Any], float] = defaultdict(float)
     sampled_pairs: set[tuple[str, str]] = set()
+    train_step_keys: set[tuple[int, int]] = set()
     logical_section: dict[tuple[Any, ...], dict[str, Any]] = {}
     logical_section_by_step: dict[tuple[Any, ...], dict[str, Any]] = {}
 
     for row in iter_jsonl(full_dir.glob("step_timing_rank*.jsonl")):
         if row.get("record_type") != "step":
+            continue
+        if not _matches_measurement(
+            row,
+            measurement_rank=measurement_rank,
+            start_step=start_step,
+            end_step=end_step,
+        ):
             continue
         section = row.get("section")
         step = row.get("step")
@@ -179,7 +210,17 @@ def load_profile(run_dir: Path) -> dict[str, Any]:
                 calls=1.0,
             )
         if section == "train_step_total":
+            key = (int(step), int(rank))
+            if key in train_step_keys:
+                raise ValueError(f"Duplicate train_step_total record for step={step}, rank={rank}.")
+            train_step_keys.add(key)
             sampled_pairs.add((str(step), str(rank)))
+
+    if require_train_steps is not None and len(train_step_keys) != require_train_steps:
+        raise ValueError(
+            f"Expected {require_train_steps} train_step_total records, found {len(train_step_keys)} "
+            f"under {full_dir}."
+        )
 
     span_summary: dict[tuple[Any, ...], dict[str, Any]] = {}
     span_component: dict[tuple[Any, ...], dict[str, Any]] = {}
@@ -191,6 +232,13 @@ def load_profile(run_dir: Path) -> dict[str, Any]:
     sampled_component_totals: dict[str, float] = defaultdict(float)
 
     for payload in iter_jsonl(moe_dir.glob("moe_timing_rank*.jsonl")):
+        if not _matches_measurement(
+            payload,
+            measurement_rank=measurement_rank,
+            start_step=start_step,
+            end_step=end_step,
+        ):
+            continue
         step = payload.get("step")
         rank = payload.get("rank")
         spans = payload.get("span_layers_by_phase") or payload.get("span_layers") or []
@@ -263,6 +311,12 @@ def load_profile(run_dir: Path) -> dict[str, Any]:
             value for (step, rank, section), value in step_by_rank.items() if section == "train_step_total"
         ),
         "sampled_pairs": sampled_pairs,
+        "measurement": {
+            "rank": measurement_rank,
+            "start_step": start_step,
+            "end_step": end_step,
+            "train_step_records": len(train_step_keys),
+        },
     }
 
 
@@ -301,8 +355,16 @@ def composition_rows(profile: dict[str, Any]) -> list[dict[str, Any]]:
     all_to_all = float(profile["sampled_component_totals"].get("all_to_all", 0.0))
     expert = float(profile["sampled_component_totals"].get("expert_compute", 0.0))
     others = max(0.0, total - all_to_all - expert)
+    measurement = profile["measurement"]
+    basis = "sampled full_timing train_step_total accelerator-event ms"
+    if measurement["rank"] is None:
+        basis += " across included ranks"
+    else:
+        basis += f" on global rank {measurement['rank']}"
+    if measurement["start_step"] is not None or measurement["end_step"] is not None:
+        basis += f" for steps {measurement['start_step']}..{measurement['end_step']}"
     row = {
-        "basis": "sampled full_timing train_step_total accelerator-event ms across ranks",
+        "basis": basis,
         "train_step_total_ms_sum": total,
         "all_to_all_ms_sum": all_to_all,
         "expert_compute_ms_sum": expert,
@@ -498,11 +560,22 @@ def plot_outputs(fig_dir: Path, outputs: dict[str, list[dict[str, Any]]]) -> Non
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--run-dir", required=True, type=Path)
+    parser.add_argument("--baseline-run-dir", type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--figure-dir", required=True, type=Path)
+    parser.add_argument("--measurement-rank", type=int)
+    parser.add_argument("--start-step", type=int)
+    parser.add_argument("--end-step", type=int)
+    parser.add_argument("--require-train-steps", type=int)
     args = parser.parse_args()
 
-    profile = load_profile(args.run_dir)
+    load_kwargs = {
+        "measurement_rank": args.measurement_rank,
+        "start_step": args.start_step,
+        "end_step": args.end_step,
+        "require_train_steps": args.require_train_steps,
+    }
+    profile = load_profile(args.run_dir, **load_kwargs)
     outputs = {
         "step_timing_summary": profile["step_summary"],
         "moe_span_summary": profile["span_summary"],
@@ -531,7 +604,19 @@ def main() -> None:
         "train_step_total_ms": profile["train_step_total_ms"],
         "all_to_all_ms": profile["sampled_component_totals"].get("all_to_all", 0.0),
         "expert_compute_ms": profile["sampled_component_totals"].get("expert_compute", 0.0),
+        "measurement": profile["measurement"],
     }
+    if args.baseline_run_dir is not None:
+        baseline = load_profile(args.baseline_run_dir, **load_kwargs)
+        baseline_train = float(baseline["train_step_total_ms"])
+        baseline_a2a = float(baseline["sampled_component_totals"].get("all_to_all", 0.0))
+        current_train = float(profile["train_step_total_ms"])
+        current_a2a = float(profile["sampled_component_totals"].get("all_to_all", 0.0))
+        summary["baseline_run_dir"] = str(args.baseline_run_dir)
+        summary["baseline_train_step_total_ms"] = baseline_train
+        summary["baseline_all_to_all_ms"] = baseline_a2a
+        summary["e2e_speedup_vs_baseline"] = baseline_train / current_train if current_train > 0.0 else None
+        summary["all_to_all_speedup_vs_baseline"] = baseline_a2a / current_a2a if current_a2a > 0.0 else None
     args.output_dir.mkdir(parents=True, exist_ok=True)
     (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
 

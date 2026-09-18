@@ -154,7 +154,11 @@ def npu_ep_fused_moe_forward(
             )
             else None
         )
-        capture_placement_timing = placement_manager is not None and state.layer_swap_forward_enabled
+        capture_placement_timing = (
+            placement_manager is not None
+            and state.layer_swap_forward_enabled
+            and placement_manager.layer_calibration_enabled()
+        )
         record_metrics = (
             state is not None and state.layer_swap_forward_enabled and state.current_step % state.log_interval == 0
         )
