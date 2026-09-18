@@ -35,11 +35,13 @@ from .topology import Hierarchy
 ReduceSum = Callable[[torch.Tensor], torch.Tensor | None]
 _FUSED_REPLICA_MAX_TOKENS = 16_384
 _FUSED_REPLICA_OPS_CACHE: dict[tuple[str, int, bool], ModuleType | None] = {}
+_EXACT_COPY_MAX_COMBINATIONS = 4_096
+_COPY_CHOICE_CACHE: dict[tuple[str, int, int], torch.Tensor] = {}
 
 
 @dataclass(frozen=True)
 class PlacementAction:
-    kind: Literal["swap", "replica"]
+    kind: Literal["swap", "replica", "empty"]
     src_slot: int
     dst_slot: int
     src_logical: int
@@ -48,6 +50,8 @@ class PlacementAction:
     def format(self) -> str:
         if self.kind == "swap":
             return f"swap({self.src_logical}<->{self.dst_logical})"
+        if self.kind == "empty":
+            return f"empty({self.src_logical}@{self.src_slot})"
         return f"replica({self.src_logical}->{self.dst_slot})"
 
 
@@ -59,10 +63,12 @@ class PlacementCost:
     peak_communication_rank: int
     peak_compute_rank: int
     selected_dim: int
+    state_move_exposed: float = 0.0
+    gradient_sync: float = 0.0
 
     @property
     def total(self) -> float:
-        return self.communication + self.compute
+        return self.communication + self.compute + self.state_move_exposed + self.gradient_sync
 
 
 @dataclass(frozen=True)
@@ -87,6 +93,11 @@ class PlacementPlan:
     decision_sync_ms: float
     finalization_ms: float
     device_timing_ms: dict[str, float] | None = None
+    algorithm_version: str = "hiermoe-incremental-v1"
+    quota_policy: tuple[tuple[int, ...], ...] = ()
+    layout_digest: str = ""
+    local_physical_routes: torch.Tensor | None = None
+    final_owner_slots: tuple[int, ...] = ()
 
     @property
     def swaps(self) -> tuple[PlacementAction, ...]:
@@ -165,6 +176,8 @@ def apply_placement_action(layout: torch.Tensor, action: PlacementAction) -> tor
         )
     elif action.kind == "replica":
         updated[action.dst_slot] = int(action.src_logical)
+    elif action.kind == "empty":
+        updated[action.dst_slot] = -1
     else:  # pragma: no cover - Literal protects normal callers
         raise ValueError(f"Unknown placement action kind: {action.kind!r}.")
     return updated
@@ -212,6 +225,43 @@ def _route_hash(
     return torch.remainder(value, 1_048_573)
 
 
+def assign_tokens_to_mirrored_r2(
+    selected_experts: torch.Tensor,
+    copy_slots: torch.Tensor,
+    *,
+    source_ranks: int | torch.Tensor,
+    num_ranks: int,
+) -> torch.Tensor:
+    """Map a mirrored R2 layout to the copy in the source rank's EP half."""
+
+    original_ndim = selected_experts.ndim
+    selected = selected_experts.to(torch.long)
+    if selected.ndim == 1:
+        selected = selected.unsqueeze(-1)
+    if num_ranks <= 1 or num_ranks % 2 != 0:
+        raise ValueError(f"Mirrored R2 requires a positive even rank count, got {num_ranks}.")
+    if copy_slots.ndim != 2 or copy_slots.shape[1] != 2:
+        raise ValueError(f"Mirrored R2 copy_slots must have shape [experts, 2], got {tuple(copy_slots.shape)}.")
+
+    copies = copy_slots.to(device=selected.device, dtype=torch.long, non_blocking=True)
+    routed_copies = copies.index_select(0, selected.reshape(-1)).view(*selected.shape, 2)
+    num_tokens = int(selected.shape[0])
+    if isinstance(source_ranks, int):
+        use_second_half = torch.full(
+            (num_tokens, 1),
+            int(source_ranks) >= num_ranks // 2,
+            dtype=torch.bool,
+            device=selected.device,
+        )
+    else:
+        source = source_ranks.to(device=selected.device, dtype=torch.long, non_blocking=True).reshape(-1)
+        if int(source.numel()) != num_tokens:
+            raise ValueError(f"source_ranks has {source.numel()} values for {num_tokens} tokens.")
+        use_second_half = (source >= num_ranks // 2).view(-1, 1)
+    physical = torch.where(use_second_half, routed_copies[..., 1], routed_copies[..., 0])
+    return physical.squeeze(-1) if original_ndim == 1 else physical
+
+
 def _copy_scores(
     selected: torch.Tensor,
     copy_ranks: torch.Tensor,
@@ -240,6 +290,146 @@ def _copy_scores(
     distance = _hierarchy_distance(source_ranks, copy_ranks, hierarchy_group_sizes)
     distance_scale = len(hierarchy_group_sizes) + 2
     return (~already_needed).to(torch.long) * distance_scale + distance
+
+
+def _copy_choice_table(top_k: int, num_copies: int, device: torch.device) -> torch.Tensor:
+    cache_key = (str(device), int(top_k), int(num_copies))
+    cached = _COPY_CHOICE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    combinations = int(num_copies) ** int(top_k)
+    combination_ids = torch.arange(combinations, dtype=torch.long, device=device).view(-1, 1)
+    powers = torch.tensor(
+        [int(num_copies) ** index for index in range(int(top_k))],
+        dtype=torch.long,
+        device=device,
+    ).view(1, -1)
+    cached = torch.remainder(torch.div(combination_ids, powers, rounding_mode="floor"), int(num_copies))
+    _COPY_CHOICE_CACHE[cache_key] = cached
+    return cached
+
+
+def _remote_group_count_for_choices(
+    selected_copy_slots: torch.Tensor,
+    choices: torch.Tensor,
+    source_groups: torch.Tensor,
+    *,
+    slots_per_rank: int,
+    group_size: int,
+) -> torch.Tensor:
+    num_tokens, top_k, _num_copies = selected_copy_slots.shape
+    num_combinations = int(choices.shape[0])
+    counts = torch.zeros((num_tokens, num_combinations), dtype=torch.long, device=selected_copy_slots.device)
+    previous_groups = []
+    for route_index in range(top_k):
+        option_indices = choices[:, route_index]
+        chosen_slots = selected_copy_slots[:, route_index].index_select(1, option_indices)
+        chosen_ranks = torch.div(chosen_slots, int(slots_per_rank), rounding_mode="floor")
+        chosen_groups = torch.div(chosen_ranks, int(group_size), rounding_mode="floor")
+        is_first_remote = chosen_groups != source_groups.view(-1, 1)
+        for previous in previous_groups:
+            is_first_remote.logical_and_(chosen_groups != previous)
+        counts.add_(is_first_remote)
+        previous_groups.append(chosen_groups)
+    return counts
+
+
+def _assign_tokens_to_copies_exact_vectorized(
+    selected: torch.Tensor,
+    selected_copy_slots: torch.Tensor,
+    selected_copy_valid: torch.Tensor,
+    *,
+    slots_per_rank: int,
+    source_ranks: torch.Tensor,
+    hierarchy_group_sizes: Sequence[int],
+    num_ranks: int,
+    token_ordinals: torch.Tensor | None,
+    step: int,
+    layer_seed: int,
+) -> torch.Tensor | None:
+    num_tokens, top_k = selected.shape
+    num_copies = int(selected_copy_slots.shape[-1])
+    combinations = num_copies**top_k
+    if combinations > _EXACT_COPY_MAX_COMBINATIONS:
+        return None
+    if num_tokens == 0:
+        return selected.clone()
+
+    choices = _copy_choice_table(top_k, num_copies, selected.device)
+    num_combinations = int(choices.shape[0])
+    valid = torch.ones((num_tokens, num_combinations), dtype=torch.bool, device=selected.device)
+    for route_index in range(top_k):
+        valid.logical_and_(
+            selected_copy_valid[:, route_index].index_select(1, choices[:, route_index])
+        )
+
+    sorted_selected = selected.sort(dim=-1).values
+    if top_k > 1 and bool((sorted_selected[:, 1:] == sorted_selected[:, :-1]).any().item()):
+        for lhs in range(top_k):
+            lhs_slots = selected_copy_slots[:, lhs].index_select(1, choices[:, lhs])
+            for rhs in range(lhs + 1, top_k):
+                same_logical = selected[:, lhs] == selected[:, rhs]
+                if bool(same_logical.any().item()):
+                    rhs_slots = selected_copy_slots[:, rhs].index_select(1, choices[:, rhs])
+                    valid.logical_and_(
+                        torch.logical_or(
+                            torch.logical_not(same_logical.view(-1, 1)),
+                            lhs_slots == rhs_slots,
+                        )
+                    )
+
+    hierarchy_levels = sorted(
+        {
+            max(1, int(group_size))
+            for group_size in hierarchy_group_sizes
+            if 1 < int(group_size) < int(num_ranks)
+        },
+        reverse=True,
+    )
+    hierarchy_levels.append(1)
+    score = torch.zeros((num_tokens, num_combinations), dtype=torch.long, device=selected.device)
+    score_base = top_k + 1
+    for group_size in hierarchy_levels:
+        source_groups = torch.div(source_ranks, int(group_size), rounding_mode="floor")
+        group_count = _remote_group_count_for_choices(
+            selected_copy_slots,
+            choices,
+            source_groups,
+            slots_per_rank=slots_per_rank,
+            group_size=group_size,
+        )
+        score.mul_(score_base).add_(group_count)
+
+    invalid_score = torch.iinfo(torch.long).max
+    score = torch.where(valid, score, torch.full_like(score, invalid_score))
+    minimum = score.min(dim=-1, keepdim=True).values
+    tied = valid & (score == minimum)
+    route_hash = _route_hash(
+        selected,
+        token_ordinals=token_ordinals,
+        step=step,
+        layer_seed=layer_seed,
+    )
+    tie_modulus = 2_147_483_647
+    tie_target = torch.remainder(route_hash.sum(dim=-1, keepdim=True), tie_modulus)
+    candidate_hash = torch.zeros_like(score)
+    for route_index in range(top_k):
+        option_indices = choices[:, route_index]
+        chosen_slots = selected_copy_slots[:, route_index].index_select(1, option_indices)
+        candidate_hash.mul_(1_000_003).add_(chosen_slots + 1)
+        candidate_hash.remainder_(tie_modulus)
+    tie_mixed = torch.remainder(
+        candidate_hash * (tie_target + 1_000_003) + tie_target * 48_271 + 1,
+        tie_modulus,
+    )
+    tie_score = torch.remainder(tie_mixed * 48_271 + 1, tie_modulus)
+    best_combination = torch.where(
+        tied,
+        tie_score,
+        torch.full_like(tie_score, tie_modulus),
+    ).argmin(dim=-1)
+    best_choices = choices.index_select(0, best_combination)
+    return selected_copy_slots.gather(2, best_choices.unsqueeze(-1)).squeeze(-1)
 
 
 def assign_tokens_to_copies(
@@ -352,6 +542,22 @@ def assign_tokens_to_copies(
         source = source_ranks.to(device=selected.device, dtype=torch.long, non_blocking=True).reshape(-1)
         if int(source.numel()) != num_tokens:
             raise ValueError(f"source_ranks has {source.numel()} values for {num_tokens} tokens.")
+
+    if squeeze_layout:
+        exact = _assign_tokens_to_copies_exact_vectorized(
+            selected,
+            safe_slots[0],
+            valid[0],
+            slots_per_rank=max(1, int(slots_per_rank)),
+            source_ranks=source,
+            hierarchy_group_sizes=hierarchy_group_sizes,
+            num_ranks=max(1, num_slots // max(1, int(slots_per_rank))),
+            token_ordinals=token_ordinals,
+            step=step,
+            layer_seed=layer_seed,
+        )
+        if exact is not None:
+            return exact.squeeze(-1) if original_ndim == 1 else exact
 
     score = _copy_scores(
         selected,
@@ -1688,17 +1894,21 @@ class CurrentRoutePlanner:
         if ordinals.numel() != selected.shape[0]:
             raise ValueError(f"token_ordinals has {ordinals.numel()} values for {selected.shape[0]} tokens.")
 
-        # Replica placement is recomputed for every observed route. Keep only one
-        # owner copy per logical expert as the virtual input to swap planning.
-        virtual_layout = torch.full_like(layout, -1)
         logical_ids = torch.arange(owners.numel(), device=device, dtype=torch.long)
-        virtual_layout.scatter_(0, owners, logical_ids)
+        preserve_existing_replicas = max(0, int(max_replicas)) == 0
+        if preserve_existing_replicas:
+            virtual_layout = layout.clone()
+        else:
+            # Replica placement is recomputed for every observed route. Keep only
+            # one owner copy per logical expert as the virtual input.
+            virtual_layout = torch.full_like(layout, -1)
+            virtual_layout.scatter_(0, owners, logical_ids)
         initial_layout_tensor = virtual_layout.clone()
 
         stats_started = time.perf_counter()
         stats_device_started = self._device_event()
         swap_budget = max(0, int(max_swaps))
-        replica_capacity = max(0, int(virtual_layout.numel() - owners.numel()))
+        replica_capacity = int((virtual_layout < 0).sum().item())
         replica_budget = min(max(0, int(max_replicas)), replica_capacity)
         token_hits: torch.Tensor | None = None
         swap_stats: _SwapStats | None = None
@@ -1766,6 +1976,8 @@ class CurrentRoutePlanner:
             chosen_slots = owners.index_select(0, pair)
             swap_action_rows.append(torch.cat((torch.ones((1,), dtype=torch.long, device=device), chosen_slots, pair)))
 
+            if preserve_existing_replicas:
+                virtual_layout.scatter_(0, chosen_slots, virtual_layout.index_select(0, chosen_slots).flip(0))
             owners.scatter_(0, pair, chosen_slots.flip(0))
             used.scatter_(0, pair, True)
             current_base_counts = tuple(
@@ -1785,8 +1997,9 @@ class CurrentRoutePlanner:
                 swap_collective_ms += self._last_swap_collective_ms
                 swap_update_ms += max(0.0, update_elapsed_ms - self._last_swap_collective_ms)
 
-        virtual_layout.fill_(-1)
-        virtual_layout.scatter_(0, owners, logical_ids)
+        if not preserve_existing_replicas:
+            virtual_layout.fill_(-1)
+            virtual_layout.scatter_(0, owners, logical_ids)
         swap_ms = (time.perf_counter() - swap_started) * 1000.0
 
         replica_started = time.perf_counter()

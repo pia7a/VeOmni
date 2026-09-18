@@ -9,7 +9,7 @@ cd "${REPO_ROOT}"
 RUN_NAME=${RUN_NAME:-qwen3vl_full48_sharegpt4v_ep32_lightprof_400step_$(date +%Y%m%d_%H%M%S)}
 RUN_ROOT=${RUN_ROOT:-"${REPO_ROOT}/pretrain_runs/${RUN_NAME}"}
 MODEL_PATH=${MODEL_PATH:-/workspace/model/Qwen3-VL-30B-A3B-Instruct}
-DATA_PATH=${DATA_PATH:-"${REPO_ROOT}/pretrain_runs/data/sharegpt4v_instruct_gpt4-vision_cap100k_coco_abs_share_full.json"}
+DATA_PATH=${DATA_PATH:-"/workspace/dataset/ShareGPT4V/sharegpt4v_instruct_gpt4-vision_cap100k_coco_abs_share_full_shards"}
 
 NNODES=${NNODES:-4}
 NODE_RANK=${NODE_RANK:?NODE_RANK must be set to 0, 1, 2, or 3}
@@ -22,7 +22,8 @@ MAX_STEPS=${MAX_STEPS:-400}
 MICRO_BATCH_SIZE=${MICRO_BATCH_SIZE:-1}
 GLOBAL_BATCH_SIZE=${GLOBAL_BATCH_SIZE:-32}
 MAX_SEQ_LEN=${MAX_SEQ_LEN:-4096}
-DATA_NUM_WORKERS=${DATA_NUM_WORKERS:-2}
+DATA_NUM_WORKERS=${DATA_NUM_WORKERS:-4}
+DATA_PREFETCH_FACTOR=${DATA_PREFETCH_FACTOR:-2}
 DP_REPLICATE_SIZE=${DP_REPLICATE_SIZE:-1}
 DP_SHARD_SIZE=${DP_SHARD_SIZE:-${TOTAL_PROCS}}
 EP_SIZE=${EP_SIZE:-32}
@@ -77,6 +78,8 @@ RUN_NAME=${RUN_NAME}
 RUN_ROOT=${RUN_ROOT}
 MODEL_PATH=${MODEL_PATH}
 DATA_PATH=${DATA_PATH}
+DATA_NUM_WORKERS=${DATA_NUM_WORKERS}
+DATA_PREFETCH_FACTOR=${DATA_PREFETCH_FACTOR}
 NNODES=${NNODES}
 NODE_RANK=${NODE_RANK}
 NPROC_PER_NODE=${NPROC_PER_NODE}
@@ -117,7 +120,7 @@ export HCCL_BUFFSIZE=${HCCL_BUFFSIZE:-16}
 export HCCL_CONNECT_TIMEOUT=${HCCL_CONNECT_TIMEOUT:-7200}
 export HCCL_EXEC_TIMEOUT=${HCCL_EXEC_TIMEOUT:-7200}
 
-if [[ ! -f "${DATA_PATH}" ]]; then
+if [[ ! -e "${DATA_PATH}" ]]; then
     echo "DATA_PATH does not exist: ${DATA_PATH}" >&2
     echo "Run profile/scripts/prepare_sharegpt4v_coco_abs.py first." >&2
     exit 2
@@ -153,6 +156,7 @@ torchrun \
     --data.datasets_type iterable \
     --data.source_name sharegpt4v_sft \
     --data.dataloader.num_workers "${DATA_NUM_WORKERS}" \
+    --data.dataloader.prefetch_factor "${DATA_PREFETCH_FACTOR}" \
     --data.max_seq_len "${MAX_SEQ_LEN}" \
     --train.micro_batch_size "${MICRO_BATCH_SIZE}" \
     --train.global_batch_size "${GLOBAL_BATCH_SIZE}" \

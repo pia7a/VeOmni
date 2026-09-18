@@ -2,6 +2,8 @@ import importlib.util
 import json
 from pathlib import Path
 
+import pytest
+
 
 def _load_summarizer_module():
     repo_root = Path(__file__).resolve().parents[2]
@@ -96,3 +98,94 @@ def test_npu_moe_summarizer_normalizes_baseline_hiermoe_sections(tmp_path):
     assert rows[("hiermoe", "combine")]["cuda_ms_sum"] == 13.0
     assert rows[("hiermoe", "expert_compute")]["cuda_ms_sum"] == 17.0
     assert rows[("hiermoe", "expert_swap")]["cuda_ms_sum"] == 7.0
+
+
+def test_npu_moe_summarizer_filters_historical_rank_and_steps(tmp_path):
+    module = _load_summarizer_module()
+    run_dir = tmp_path / "run"
+    rows = []
+    moe_rows = []
+    for rank in (0, 8):
+        for step in range(1, 7):
+            rows.append(
+                {
+                    "record_type": "step",
+                    "section": "train_step_total",
+                    "step": step,
+                    "rank": rank,
+                    "cuda_ms": float(rank + step),
+                    "wall_ms": float(rank + step + 1),
+                }
+            )
+            moe_rows.append(
+                {
+                    "step": step,
+                    "rank": rank,
+                    "span_layers_by_phase": [
+                        {
+                            "phase": "forward",
+                            "direction": "forward",
+                            "component": "all_to_all",
+                            "section": "hiermoe_pre_all_to_all",
+                            "layer": 0,
+                            "cuda_ms_sum": float(rank + step),
+                            "calls": 1,
+                        }
+                    ],
+                }
+            )
+    _write_jsonl(run_dir / "full_timing" / "step_timing_rank0.jsonl", rows)
+    _write_jsonl(run_dir / "moe_timing" / "moe_timing_rank0.jsonl", moe_rows)
+
+    profile = module.load_profile(
+        run_dir,
+        measurement_rank=0,
+        start_step=3,
+        end_step=6,
+        require_train_steps=4,
+    )
+
+    assert profile["train_step_total_ms"] == 18.0
+    assert profile["sampled_component_totals"]["all_to_all"] == 18.0
+    assert profile["sampled_pairs"] == {("3", "0"), ("4", "0"), ("5", "0"), ("6", "0")}
+    assert profile["measurement"] == {
+        "rank": 0,
+        "start_step": 3,
+        "end_step": 6,
+        "train_step_records": 4,
+    }
+
+
+def test_npu_moe_summarizer_rejects_incomplete_or_duplicate_historical_steps(tmp_path):
+    module = _load_summarizer_module()
+    run_dir = tmp_path / "run"
+    rows = [
+        {
+            "record_type": "step",
+            "section": "train_step_total",
+            "step": step,
+            "rank": 0,
+            "cuda_ms": 1.0,
+        }
+        for step in (3, 4, 5)
+    ]
+    _write_jsonl(run_dir / "full_timing" / "step_timing_rank0.jsonl", rows)
+
+    with pytest.raises(ValueError, match="Expected 4"):
+        module.load_profile(
+            run_dir,
+            measurement_rank=0,
+            start_step=3,
+            end_step=6,
+            require_train_steps=4,
+        )
+
+    rows.append(dict(rows[-1]))
+    _write_jsonl(run_dir / "full_timing" / "step_timing_rank0.jsonl", rows)
+    with pytest.raises(ValueError, match="Duplicate train_step_total"):
+        module.load_profile(
+            run_dir,
+            measurement_rank=0,
+            start_step=3,
+            end_step=6,
+        )
