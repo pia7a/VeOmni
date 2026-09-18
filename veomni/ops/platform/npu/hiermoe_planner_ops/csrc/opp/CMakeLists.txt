@@ -47,6 +47,41 @@ npu_op_kernel_sources(ascendc_kernels
     KERNEL_FILE replica_apply_kernel.cpp
 )
 
+npu_op_kernel_sources(ascendc_kernels
+    OP_TYPE HiermoeDualMap
+    KERNEL_FILE dual_map_kernel.cpp
+)
+
+npu_op_kernel_sources(ascendc_kernels
+    OP_TYPE HiermoeQuotaMap
+    KERNEL_FILE quota_map_kernel.cpp
+)
+
+npu_op_kernel_sources(ascendc_kernels
+    OP_TYPE HiermoeSwapSearch
+    KERNEL_FILE swap_search_kernel.cpp
+)
+
+npu_op_kernel_sources(ascendc_kernels
+    OP_TYPE HiermoeSwapSelect
+    KERNEL_FILE swap_select_kernel.cpp
+)
+
+npu_op_kernel_sources(ascendc_kernels
+    OP_TYPE HiermoeReplicaMatch
+    KERNEL_FILE replica_match_kernel.cpp
+)
+
+npu_op_kernel_sources(ascendc_kernels
+    OP_TYPE HiermoeReplicaProject
+    KERNEL_FILE replica_project_kernel.cpp
+)
+
+npu_op_kernel_sources(ascendc_kernels
+    OP_TYPE HiermoeQuotaPolicy
+    KERNEL_FILE quota_policy_kernel.cpp
+)
+
 npu_op_package_add(${vendor_name}
     LIBRARY
     cust_opapi

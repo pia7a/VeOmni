@@ -457,6 +457,19 @@ class HierMoEConfig:
         default=1,
         metadata={"help": "Maximum disjoint expert pairs to swap per MoE layer; 0 disables swaps."},
     )
+    expert_swap_selector: Literal["current_joint", "hiermoe_exact_p1", "legacy_batched"] = field(
+        default="current_joint",
+        metadata={
+            "help": (
+                "Expert-swap selector. current_joint uses the current communication-plus-compute planner; "
+                "hiermoe_exact_p1 evaluates every expert pair with HierMoE exact duplicate-free "
+                "hierarchical communication cost and applies the globally best improving pair in either "
+                "step or current-route layer mode; "
+                "legacy_batched restores the approximate batched fast-2D/fast-hierarchy P1 selector and "
+                "the compact route-summary P4 selector used by the historical implementation."
+            )
+        },
+    )
     redundant_slot_increment_per_device: int = field(
         default=0,
         metadata={
@@ -470,8 +483,17 @@ class HierMoEConfig:
         default=None,
         metadata={
             "help": (
-                "Maximum accepted replica placements per MoE layer. None uses the total redundant-slot capacity "
-                "(redundant_slot_increment_per_device * ep_size); 0 disables replica planning."
+                "Maximum non-KEEP redundant-slot actions per MoE layer. None uses the total redundant-slot "
+                "capacity (redundant_slot_increment_per_device * ep_size); 0 disables replica planning."
+            )
+        },
+    )
+    planner_route_sample_size: int = field(
+        default=1024,
+        metadata={
+            "help": (
+                "Per-rank deterministic token sample budget used by the current-route placement planner. "
+                "The planner samples min(local_token_count, planner_route_sample_size) complete top-k routes."
             )
         },
     )
@@ -522,10 +544,35 @@ class HierMoEConfig:
             raise ValueError("train.hiermoe.expert_swap_interval must be >= 1.")
         if self.expert_swap_max_pairs_per_layer < 0:
             raise ValueError("train.hiermoe.expert_swap_max_pairs_per_layer must be >= 0.")
+        if self.expert_swap_selector not in {"current_joint", "hiermoe_exact_p1", "legacy_batched"}:
+            raise ValueError(
+                "train.hiermoe.expert_swap_selector must be current_joint, hiermoe_exact_p1, or legacy_batched."
+            )
+        if self.expert_swap_selector == "hiermoe_exact_p1":
+            if self.expert_swap_max_pairs_per_layer != 1:
+                raise ValueError(
+                    "train.hiermoe.expert_swap_selector=hiermoe_exact_p1 requires "
+                    "expert_swap_max_pairs_per_layer=1."
+                )
+            if self.redundant_slot_increment_per_device != 0:
+                raise ValueError(
+                    "train.hiermoe.expert_swap_selector=hiermoe_exact_p1 does not support redundant slots."
+                )
+        if self.expert_swap_selector == "legacy_batched":
+            if self.redundant_slot_increment_per_device != 0:
+                raise ValueError(
+                    "train.hiermoe.expert_swap_selector=legacy_batched does not support redundant slots."
+                )
+            if self.expert_swap_mode != "step":
+                raise ValueError(
+                    "train.hiermoe.expert_swap_selector=legacy_batched requires expert_swap_mode=step."
+                )
         if self.redundant_slot_increment_per_device < 0:
             raise ValueError("train.hiermoe.redundant_slot_increment_per_device must be >= 0.")
         if self.max_slot_op_search_rounds is not None and self.max_slot_op_search_rounds < 0:
             raise ValueError("train.hiermoe.max_slot_op_search_rounds must be >= 0.")
+        if self.planner_route_sample_size <= 0:
+            raise ValueError("train.hiermoe.planner_route_sample_size must be > 0.")
         if self.expert_swap_mode not in {"step", "layer"}:
             raise ValueError("train.hiermoe.expert_swap_mode must be 'step' or 'layer'.")
         if self.use_from_step != 0:

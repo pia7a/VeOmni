@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import time
@@ -36,8 +37,21 @@ except ImportError:  # pragma: no cover - older torch fallback
 from ....utils import logging
 from ....utils.accelerator_timing import AcceleratorEvent, record_accelerator_event
 from ....utils.device import get_device_type
+from .core_planner import (
+    CORE_MOE_ALGORITHM_VERSION,
+    CoReMoEPlanner,
+    QuotaPolicyEntry,
+    assign_tokens_to_copies_with_quota,
+)
 from .perf_model import HierMoEPerfModel
-from .planner import CurrentRoutePlanner, PlacementPlan, assign_tokens_to_copies
+from .planner import (
+    CurrentRoutePlanner,
+    PlacementAction,
+    PlacementCost,
+    PlacementPlan,
+    assign_tokens_to_copies,
+    assign_tokens_to_mirrored_r2,
+)
 from .topology import Hierarchy
 
 
@@ -82,6 +96,9 @@ _HOT_EXPERT_CANDIDATES = min(_MAX_SWAP_CANDIDATES, _env_int("VEOMNI_HIERMOE_SWAP
 _COLD_EXPERT_CANDIDATES = min(_MAX_SWAP_CANDIDATES, _env_int("VEOMNI_HIERMOE_SWAP_COLD_CANDIDATES", 12))
 _MAX_SWAP_BUCKET_BYTES = _env_int("VEOMNI_HIERMOE_SWAP_BUCKET_MIB", 1024) * 1024 * 1024
 _MAX_SWAP_WAVE_BYTES = _env_int("VEOMNI_HIERMOE_SWAP_WAVE_MIB", 2048) * 1024 * 1024
+_EXACT_SINGLE_SWAP_MAX_EXPERTS = 256
+_EXACT_SINGLE_SWAP_MAX_STATS_BYTES = 64 * 1024 * 1024
+_EXACT_SINGLE_SWAP_ALGORITHM_VERSION = "hiermoe-exact-p1-v1"
 _SWAP_COST_CHUNK_CANDIDATES = min(
     _MAX_SWAP_CANDIDATES,
     _env_int("VEOMNI_HIERMOE_SWAP_COST_CHUNK_CANDIDATES", _MAX_SWAP_CANDIDATES),
@@ -98,9 +115,9 @@ _USE_GLOBAL_2D_SELECTOR = not _env_flag("VEOMNI_HIERMOE_SWAP_DISABLE_GLOBAL_2D")
 _USE_GLOBAL_HIERARCHY_SELECTOR = not _env_flag("VEOMNI_HIERMOE_SWAP_DISABLE_GLOBAL_HIERARCHY")
 _USE_LOCAL_CANDIDATE_COUNTS = _env_flag("VEOMNI_HIERMOE_SWAP_LOCAL_CANDIDATES")
 _SWAP_CANDIDATE_SHARDS = _env_candidate_shards("VEOMNI_HIERMOE_SWAP_CANDIDATE_SHARDS")
-_USE_BATCHED_REDUNDANT_GRAD_SYNC = _env_flag("VEOMNI_HIERMOE_REDUNDANT_GRAD_SYNC_BATCH_P2P")
 _DEBUG_REDUNDANT_COPY_STATS = _env_flag("VEOMNI_HIERMOE_DEBUG_REDUNDANT_COPY_STATS")
 _DEBUG_REDUNDANT_COPY_STATS_MAX_LAYERS = _env_int("VEOMNI_HIERMOE_DEBUG_REDUNDANT_COPY_STATS_MAX_LAYERS", 2)
+_FIXED_R2_LAYOUT = _env_flag("VEOMNI_HIERMOE_FIXED_R2_LAYOUT")
 
 
 def _full_timing_range(section: str):
@@ -115,6 +132,12 @@ def _full_timing_range(section: str):
     if profiler is None:
         return nullcontext()
     return profiler.cuda_range(section)
+
+
+def _placement_timing_range(prefix: str | None, phase: str):
+    if prefix is None:
+        return nullcontext()
+    return _full_timing_range(f"{prefix}_{phase}")
 
 
 @dataclass
@@ -201,15 +224,21 @@ class ExpertLayerState:
         default_factory=dict
     )
     _redundant_copy_groups_cache: tuple[tuple[int, tuple[int, ...]], ...] | None = None
+    _replica_grad_schedule_cache: _ReplicaGradSchedule | None = None
     pending_timing: _PendingLayerTiming | None = None
     planner_calibration: _PlannerCalibration | None = None
     last_plan: PlacementPlan | None = None
+    pending_physical_routes: torch.Tensor | None = None
+    pending_route_data_ptr: int = 0
+    active_quota_policy: tuple[QuotaPolicyEntry, ...] = ()
+    fixed_r2_layout: bool = False
 
     def invalidate_cache(self) -> None:
         self._device_mapping_cache.clear()
         self._device_slot_layout_cache.clear()
         self._device_redundant_groups_cache.clear()
         self._redundant_copy_groups_cache = None
+        self._replica_grad_schedule_cache = None
 
     def refresh_identity(self) -> None:
         if self.slot_to_logical is not None:
@@ -364,6 +393,33 @@ class _RedundantGradBucket:
     items: tuple[_RedundantGradBucketItem, ...]
     send_buffer: torch.Tensor
     accum_buffer: torch.Tensor | None = None
+
+
+@dataclass(frozen=True)
+class _ReplicaGradGroup:
+    logical_expert: int
+    owner_rank: int
+    copy_ranks: tuple[int, ...]
+    local_slots: tuple[int, ...]
+
+
+@dataclass
+class _ReplicaGradSchedule:
+    groups: tuple[_ReplicaGradGroup, ...]
+    pairwise: bool
+
+
+@dataclass(frozen=True)
+class _ReplicaGradContribution:
+    logical_expert: int
+    param_index: int
+    local_grad: torch.Tensor
+    local_slots: tuple[int, ...]
+    local_sum: torch.Tensor
+
+    @property
+    def numel(self) -> int:
+        return int(self.local_sum.numel())
 
 
 _SwapBucketItem = tuple[torch.Tensor, int, torch.Tensor, int, int]
@@ -781,6 +837,227 @@ def _cover_slot_entries(
             for _local_tensor, _dst_slot, view, numel in bucket:
                 view.copy_(recv_buffer[offset : offset + numel].view_as(view))
                 offset += numel
+
+
+@torch.no_grad()
+def _placement_group_succeeded(
+    local_success: bool,
+    *,
+    device: torch.device,
+    ep_size: int,
+    ep_group: dist.ProcessGroup | None,
+) -> bool:
+    if ep_size <= 1 or ep_group is None:
+        return bool(local_success)
+    backend = str(dist.get_backend(ep_group)).lower().rsplit(".", maxsplit=1)[-1]
+    status_device = torch.device("cpu") if backend == "gloo" else device
+    status = torch.tensor([int(local_success)], dtype=torch.int32, device=status_device)
+    dist.all_reduce(status, op=dist.ReduceOp.MIN, group=ep_group)
+    return bool(status.item())
+
+
+@torch.no_grad()
+def _cover_grouped_slot_entries_atomic(
+    grouped_entries: dict[tuple[int, int], list[_CoverTensorEntry]],
+    ep_rank: int,
+    ep_size: int,
+    ep_group: dist.ProcessGroup | None,
+    *,
+    zero_entry_groups: Iterable[tuple[int, Iterable[_CoverTensorEntry]]] = (),
+) -> None:
+    """Stage all directed slot copies, then publish their destination tensors.
+
+    Placement combines bidirectional swaps and one-way replica copies.  Treating
+    both as directed copies lets us batch by peer, dtype, and slot shape while
+    keeping destination tensors untouched until every communication succeeds.
+    """
+
+    zero_groups = tuple((int(rank), tuple(entries)) for rank, entries in zero_entry_groups)
+    all_entries = tuple(entry for entries in grouped_entries.values() for entry in entries) + tuple(
+        entry for _rank, entries in zero_groups for entry in entries
+    )
+    if not all_entries:
+        return
+    if ep_size > 1 and ep_group is None and any(src_rank != dst_rank for src_rank, dst_rank in grouped_entries):
+        raise RuntimeError("HierMoE placement state migration requires an EP process group.")
+    status_device = _local_tensor_view(all_entries[0].tensor).device
+
+    bucket_keys: set[tuple[torch.device, torch.dtype, tuple[int, ...]]] = set()
+    send_buckets: dict[
+        tuple[torch.device, torch.dtype, tuple[int, ...]], dict[int, list[tuple[torch.Tensor, int]]]
+    ] = defaultdict(lambda: defaultdict(list))
+    recv_buckets: dict[
+        tuple[torch.device, torch.dtype, tuple[int, ...]], dict[int, list[tuple[torch.Tensor, int, int]]]
+    ] = defaultdict(lambda: defaultdict(list))
+    local_copies: list[tuple[torch.Tensor, int, torch.Tensor | None]] = []
+    has_remote = False
+    stage_error: Exception | None = None
+
+    try:
+        for (src_rank, dst_rank), entries in sorted(grouped_entries.items()):
+            for entry in entries:
+                local_tensor = _local_tensor_view(entry.tensor)
+                src_view = local_tensor.detach()[entry.src_slot]
+                dst_view = local_tensor.detach()[entry.dst_slot]
+                if tuple(src_view.shape) != tuple(dst_view.shape):
+                    raise RuntimeError("HierMoE placement tried to copy between incompatible expert slot shapes.")
+                key = (src_view.device, src_view.dtype, tuple(int(value) for value in src_view.shape))
+                bucket_keys.add(key)
+                if src_rank == dst_rank:
+                    if ep_rank == src_rank:
+                        local_copies.append((local_tensor, int(entry.dst_slot), src_view.clone()))
+                    continue
+                has_remote = True
+                if ep_rank == src_rank:
+                    send_buckets[key][int(dst_rank)].append((src_view.contiguous().view(-1), int(src_view.numel())))
+                elif ep_rank == dst_rank:
+                    recv_buckets[key][int(src_rank)].append((local_tensor, int(entry.dst_slot), int(dst_view.numel())))
+        for dst_rank, entries in zero_groups:
+            for entry in entries:
+                local_tensor = _local_tensor_view(entry.tensor)
+                dst_view = local_tensor.detach()[entry.dst_slot]
+                bucket_keys.add((dst_view.device, dst_view.dtype, tuple(int(value) for value in dst_view.shape)))
+                if ep_rank == dst_rank:
+                    # A ``None`` staged value below represents transactional zeroing.
+                    local_copies.append((local_tensor, int(entry.dst_slot), None))
+    except Exception as error:
+        stage_error = error
+
+    if not _placement_group_succeeded(
+        stage_error is None,
+        device=status_device,
+        ep_size=ep_size,
+        ep_group=ep_group,
+    ):
+        if stage_error is not None:
+            raise RuntimeError("HierMoE placement transaction preflight failed.") from stage_error
+        raise RuntimeError("Another EP rank rejected the HierMoE placement transaction preflight.")
+
+    def bucket_sort_key(
+        key: tuple[torch.device, torch.dtype, tuple[int, ...]],
+    ) -> tuple[str, int, str, tuple[int, ...]]:
+        device, dtype, shape = key
+        return (device.type, -1 if device.index is None else int(device.index), str(dtype), shape)
+
+    remote_commits: list[tuple[torch.Tensor, int, torch.Tensor]] = []
+    try:
+        if has_remote:
+            for key in sorted(bucket_keys, key=bucket_sort_key):
+                device, dtype, _shape = key
+                peer_sends = send_buckets.get(key, {})
+                peer_recvs = recv_buckets.get(key, {})
+                send_splits_tensor = torch.zeros((ep_size,), dtype=torch.long, device=device)
+                for peer_rank, items in peer_sends.items():
+                    send_splits_tensor[int(peer_rank)] = sum(item[1] for item in items)
+                recv_splits_tensor = torch.empty_like(send_splits_tensor)
+                if ep_size > 1:
+                    dist.all_to_all_single(recv_splits_tensor, send_splits_tensor, group=ep_group)
+                else:
+                    recv_splits_tensor.copy_(send_splits_tensor)
+                input_splits = [int(value) for value in send_splits_tensor.detach().cpu().tolist()]
+                output_splits = [int(value) for value in recv_splits_tensor.detach().cpu().tolist()]
+
+                send_buffer = torch.empty((sum(input_splits),), dtype=dtype, device=device)
+                offset = 0
+                for peer_rank in range(ep_size):
+                    items = peer_sends.get(peer_rank, ())
+                    if not items:
+                        continue
+                    packed = torch.cat([item[0] for item in items], dim=0) if len(items) > 1 else items[0][0]
+                    send_buffer[offset : offset + packed.numel()].copy_(packed)
+                    offset += int(packed.numel())
+                recv_buffer = torch.empty((sum(output_splits),), dtype=dtype, device=device)
+                if ep_size > 1:
+                    dist.all_to_all_single(
+                        recv_buffer,
+                        send_buffer,
+                        output_split_sizes=output_splits,
+                        input_split_sizes=input_splits,
+                        group=ep_group,
+                    )
+                elif send_buffer.numel():
+                    recv_buffer.copy_(send_buffer)
+
+                offset = 0
+                for peer_rank, split_size in enumerate(output_splits):
+                    items = peer_recvs.get(peer_rank, ())
+                    expected = sum(item[2] for item in items)
+                    if int(split_size) != int(expected):
+                        raise RuntimeError(
+                            f"HierMoE placement state migration from rank {peer_rank} expected {expected} values, "
+                            f"received {split_size}."
+                        )
+                    inner_offset = offset
+                    for local_tensor, dst_slot, numel in items:
+                        staged = recv_buffer[inner_offset : inner_offset + numel].view_as(
+                            local_tensor.detach()[dst_slot]
+                        )
+                        remote_commits.append((local_tensor, dst_slot, staged))
+                        inner_offset += numel
+                    offset += split_size
+    except Exception as error:
+        stage_error = error
+
+    if not _placement_group_succeeded(
+        stage_error is None,
+        device=status_device,
+        ep_size=ep_size,
+        ep_group=ep_group,
+    ):
+        if stage_error is not None:
+            raise RuntimeError("HierMoE placement state migration staging failed.") from stage_error
+        raise RuntimeError("Another EP rank failed to stage the HierMoE placement state migration.")
+
+    publish_ops: list[tuple[torch.Tensor, int, torch.Tensor | None]] = [*local_copies, *remote_commits]
+    destinations: set[tuple[int, int]] = set()
+    backups: list[tuple[torch.Tensor, int, torch.Tensor]] = []
+    publish_preflight_error: Exception | None = None
+    try:
+        for local_tensor, dst_slot, _staged in publish_ops:
+            key = (id(local_tensor), int(dst_slot))
+            if key in destinations:
+                raise RuntimeError("HierMoE placement transaction writes one tensor slot more than once.")
+            destinations.add(key)
+            backups.append((local_tensor, int(dst_slot), local_tensor.detach()[dst_slot].clone()))
+    except Exception as error:
+        publish_preflight_error = error
+    if not _placement_group_succeeded(
+        publish_preflight_error is None,
+        device=status_device,
+        ep_size=ep_size,
+        ep_group=ep_group,
+    ):
+        if publish_preflight_error is not None:
+            raise RuntimeError("HierMoE placement publish preflight failed.") from publish_preflight_error
+        raise RuntimeError("Another EP rank rejected the HierMoE placement publish preflight.")
+
+    publish_error: Exception | None = None
+    try:
+        for local_tensor, dst_slot, staged in publish_ops:
+            if staged is None:
+                local_tensor.detach()[dst_slot].zero_()
+            else:
+                local_tensor.detach()[dst_slot].copy_(staged)
+    except Exception as error:
+        publish_error = error
+        for local_tensor, dst_slot, backup in backups:
+            local_tensor.detach()[dst_slot].copy_(backup)
+
+    publish_succeeded = _placement_group_succeeded(
+        publish_error is None,
+        device=status_device,
+        ep_size=ep_size,
+        ep_group=ep_group,
+    )
+    if not publish_succeeded:
+        if publish_error is None:
+            for local_tensor, dst_slot, backup in backups:
+                local_tensor.detach()[dst_slot].copy_(backup)
+        if publish_error is not None:
+            raise RuntimeError(
+                "HierMoE placement state migration publish failed and was rolled back."
+            ) from publish_error
+        raise RuntimeError("Another EP rank failed to publish the HierMoE placement state migration; rolled back.")
 
 
 @torch.no_grad()
@@ -1302,6 +1579,192 @@ def _token_group_counts_from_hits(
     token_group_counts.scatter_add_(1, group_index, token_expert_hits.to(torch.float32))
     base_group_counts = (token_group_counts > 0).sum(dim=0).to(torch.float32)
     return base_group_counts, token_group_counts
+
+
+@dataclass(frozen=True)
+class _ExactSingleSwapGroupStats:
+    """Additive statistics that exactly score any one expert swap."""
+
+    base_group_counts: torch.Tensor
+    zero_group_expert_hits: torch.Tensor
+    sole_expert_hits: torch.Tensor
+    sole_expert_cohits: torch.Tensor
+
+
+def _exact_single_swap_group_stats(
+    token_expert_hits: torch.Tensor,
+    group_by_logical: torch.Tensor,
+    num_groups: int,
+) -> _ExactSingleSwapGroupStats:
+    """Build exact, token-order-independent statistics for one group layout."""
+
+    num_experts = int(token_expert_hits.shape[1])
+    base_group_counts, token_group_counts = _token_group_counts_from_hits(
+        token_expert_hits,
+        group_by_logical,
+        num_groups,
+    )
+    hit_values = token_expert_hits.to(torch.float32)
+    zero_group_expert_hits = (token_group_counts == 0).to(torch.float32).transpose(0, 1).matmul(hit_values)
+
+    if num_experts == 0:
+        sole_expert_hits = torch.zeros((0,), dtype=torch.float32, device=token_expert_hits.device)
+        sole_expert_cohits = torch.zeros((0, 0), dtype=torch.float32, device=token_expert_hits.device)
+    else:
+        expert_group_counts = token_group_counts.index_select(1, group_by_logical)
+        sole_hit_matrix = hit_values * (expert_group_counts == 1).to(torch.float32)
+        sole_expert_hits = sole_hit_matrix.sum(dim=0)
+        sole_expert_cohits = sole_hit_matrix.transpose(0, 1).matmul(hit_values)
+
+    return _ExactSingleSwapGroupStats(
+        base_group_counts=base_group_counts,
+        zero_group_expert_hits=zero_group_expert_hits,
+        sole_expert_hits=sole_expert_hits,
+        sole_expert_cohits=sole_expert_cohits,
+    )
+
+
+def _flatten_exact_single_swap_group_stats(stats: _ExactSingleSwapGroupStats) -> torch.Tensor:
+    return torch.cat(
+        (
+            stats.base_group_counts.reshape(-1),
+            stats.zero_group_expert_hits.reshape(-1),
+            stats.sole_expert_hits.reshape(-1),
+            stats.sole_expert_cohits.reshape(-1),
+        ),
+        dim=0,
+    )
+
+
+def _unpack_exact_single_swap_group_stats(
+    flat_stats: torch.Tensor,
+    *,
+    offset: int,
+    num_experts: int,
+    num_groups: int,
+) -> tuple[_ExactSingleSwapGroupStats, int]:
+    base_end = offset + num_groups
+    zero_end = base_end + num_groups * num_experts
+    sole_end = zero_end + num_experts
+    cohit_end = sole_end + num_experts * num_experts
+    return (
+        _ExactSingleSwapGroupStats(
+            base_group_counts=flat_stats[offset:base_end],
+            zero_group_expert_hits=flat_stats[base_end:zero_end].view(num_groups, num_experts),
+            sole_expert_hits=flat_stats[zero_end:sole_end],
+            sole_expert_cohits=flat_stats[sole_end:cohit_end].view(num_experts, num_experts),
+        ),
+        cohit_end,
+    )
+
+
+def _exact_candidate_group_max_from_stats(
+    *,
+    stats: _ExactSingleSwapGroupStats,
+    pairs: torch.Tensor,
+    group_by_logical: torch.Tensor,
+) -> torch.Tensor:
+    """Return the exact post-swap maximum duplicate-free count for every pair."""
+
+    if pairs.numel() == 0:
+        return torch.full(
+            (0,),
+            float("inf"),
+            dtype=torch.float32,
+            device=stats.base_group_counts.device,
+        )
+
+    lhs = pairs[:, 0]
+    rhs = pairs[:, 1]
+    lhs_group = group_by_logical.index_select(0, lhs)
+    rhs_group = group_by_logical.index_select(0, rhs)
+    same_group = lhs_group == rhs_group
+
+    lhs_loss = stats.sole_expert_hits.index_select(0, lhs) - stats.sole_expert_cohits[lhs, rhs]
+    rhs_loss = stats.sole_expert_hits.index_select(0, rhs) - stats.sole_expert_cohits[rhs, lhs]
+    lhs_gain = stats.zero_group_expert_hits[lhs_group, rhs]
+    rhs_gain = stats.zero_group_expert_hits[rhs_group, lhs]
+    lhs_delta = torch.where(same_group, torch.zeros_like(lhs_gain), lhs_gain - lhs_loss)
+    rhs_delta = torch.where(same_group, torch.zeros_like(rhs_gain), rhs_gain - rhs_loss)
+
+    candidate_group_counts = stats.base_group_counts.unsqueeze(0).expand(pairs.shape[0], -1).clone()
+    candidate_group_counts.scatter_add_(1, lhs_group.unsqueeze(1), lhs_delta.unsqueeze(1))
+    candidate_group_counts.scatter_add_(1, rhs_group.unsqueeze(1), rhs_delta.unsqueeze(1))
+    return candidate_group_counts.max(dim=1).values
+
+
+def _exact_single_swap_costs_from_group_stats(
+    *,
+    group_stats: list[_ExactSingleSwapGroupStats],
+    group_by_logical: list[torch.Tensor],
+    pairs: torch.Tensor,
+    num_experts: int,
+    hidden_size: int,
+    bytes_per_element: int,
+    hierarchy: Hierarchy,
+    perf_model: HierMoEPerfModel,
+    gamma: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply the existing cost model to exact post-swap group counts."""
+
+    if not group_stats or len(group_stats) != len(group_by_logical):
+        raise ValueError("Exact HierMoE single-swap statistics are incomplete.")
+
+    level_shapes = _hierarchy_level_group_shapes(hierarchy, num_experts)
+    max_dim = max(1, int(hierarchy.selected_dim))
+    if len(group_stats) != 1 + len(level_shapes):
+        raise ValueError("Exact HierMoE single-swap hierarchy statistics have an invalid shape.")
+
+    current_group_maxes = [stats.base_group_counts.max() for stats in group_stats]
+    candidate_group_maxes = [
+        _exact_candidate_group_max_from_stats(
+            stats=stats,
+            pairs=pairs,
+            group_by_logical=mapping,
+        )
+        for stats, mapping in zip(group_stats, group_by_logical, strict=True)
+    ]
+    current_rank_max = current_group_maxes[0]
+    candidate_rank_max = candidate_group_maxes[0]
+    current_dim_costs: list[torch.Tensor] = [
+        perf_model.a2a.alpha
+        + float(hierarchy.ep_size * hidden_size * bytes_per_element) * current_rank_max * perf_model.a2a.beta
+    ]
+    candidate_dim_costs: list[torch.Tensor] = [
+        perf_model.a2a.alpha
+        + float(hierarchy.ep_size * hidden_size * bytes_per_element) * candidate_rank_max * perf_model.a2a.beta
+    ]
+
+    for dim in range(2, max_dim + 1):
+        current_total = torch.zeros((), dtype=torch.float32, device=pairs.device)
+        candidate_total = torch.zeros((pairs.shape[0],), dtype=torch.float32, device=pairs.device)
+        previous_u = 1
+        for level_idx, (u_i, _num_groups) in enumerate(level_shapes[: dim - 1]):
+            link = perf_model.inter[min(level_idx, len(perf_model.inter) - 1)]
+            scale = float((u_i / previous_u) * hidden_size * bytes_per_element)
+            current_total = current_total + link.alpha + scale * current_group_maxes[level_idx + 1] * link.beta
+            candidate_level_max = candidate_group_maxes[level_idx + 1]
+            candidate_total = candidate_total + link.alpha + scale * candidate_level_max * link.beta
+            previous_u = u_i
+
+        intra_scale = float((hierarchy.ep_size / previous_u) * hidden_size * bytes_per_element)
+        current_total = current_total + perf_model.intra.alpha + intra_scale * current_rank_max * perf_model.intra.beta
+        candidate_total = (
+            candidate_total + perf_model.intra.alpha + intra_scale * candidate_rank_max * perf_model.intra.beta
+        )
+        current_dim_costs.append(current_total)
+        candidate_dim_costs.append(candidate_total)
+
+    current_cost = _smooth_cost_tensor(torch.stack(current_dim_costs, dim=0).unsqueeze(0), gamma)[0]
+    if pairs.numel() == 0:
+        return current_cost.to(torch.float32), torch.full(
+            (0,),
+            float("inf"),
+            dtype=torch.float32,
+            device=current_cost.device,
+        )
+    candidate_costs = _smooth_cost_tensor(torch.stack(candidate_dim_costs, dim=1), gamma)
+    return current_cost.to(torch.float32), candidate_costs.to(torch.float32)
 
 
 def _candidate_group_max_from_token_counts(
@@ -1862,10 +2325,13 @@ class ExpertSwapManager:
         hierarchy: Hierarchy,
         perf_model: HierMoEPerfModel,
         expert_swap_mode: str = "step",
+        expert_swap_selector: str = "current_joint",
         activation_checkpointing_enabled: bool = False,
         gradient_bytes_per_element: int = 4,
         configured_max_replica_rounds: int | None = None,
         replica_slot_capacity: int | None = None,
+        planner_route_sample_size: int = 1024,
+        debug_validate: bool = False,
     ) -> None:
         self.ep_group = ep_group
         self.ep_size = int(ep_size)
@@ -1882,17 +2348,39 @@ class ExpertSwapManager:
             if replica_slot_capacity is None
             else max(0, int(replica_slot_capacity))
         )
+        if planner_route_sample_size <= 0:
+            raise ValueError("planner_route_sample_size must be positive.")
+        self.planner_route_sample_size = int(planner_route_sample_size)
         self.smooth_max_gamma = float(smooth_max_gamma)
         self.hierarchy = hierarchy
         self.perf_model = perf_model
         self.expert_swap_mode = str(expert_swap_mode)
+        self.expert_swap_selector = str(expert_swap_selector)
+        if self.expert_swap_selector not in {"current_joint", "hiermoe_exact_p1", "legacy_batched"}:
+            raise ValueError("expert_swap_selector must be current_joint, hiermoe_exact_p1, or legacy_batched.")
+        if self.expert_swap_selector == "hiermoe_exact_p1":
+            if self.expert_swap_max_pairs_per_layer != 1:
+                raise ValueError("hiermoe_exact_p1 requires expert_swap_max_pairs_per_layer=1.")
+            if self.redundant_slot_increment_per_device != 0 or self.max_replica_rounds != 0:
+                raise ValueError("hiermoe_exact_p1 does not support redundant expert slots.")
+        if self.expert_swap_selector == "legacy_batched":
+            if self.redundant_slot_increment_per_device != 0 or self.max_replica_rounds != 0:
+                raise ValueError("legacy_batched does not support redundant expert slots.")
+            if self.expert_swap_mode != "step":
+                raise ValueError("legacy_batched requires expert_swap_mode=step.")
         self.activation_checkpointing_enabled = bool(activation_checkpointing_enabled)
         self.gradient_bytes_per_element = max(1, int(gradient_bytes_per_element))
+        self.debug_validate = bool(debug_validate)
         self.layers: dict[str, ExpertLayerState] = {}
         self.module_id_to_key: dict[int, str] = {}
         self.param_id_to_key: dict[int, str] = {}
         self.optimizer: Any = None
         self._optimizer_param_bindings: dict[int, tuple[_OptimizerParamBinding, ...]] = {}
+        # Replica-gradient waves are executed layer by layer and synchronously
+        # waited. Reuse one manager-wide staging pool instead of retaining a
+        # send/receive pair for every layer.
+        self._replica_grad_buffers: dict[tuple[str, int, str, str, int], torch.Tensor] = {}
+        self._exact_candidate_pair_cache: dict[tuple[int, torch.device], torch.Tensor] = {}
         self.latest_pair: str = "none"
         self._pending_state: dict[str, Any] | None = None
         self._placement_metrics: dict[str, float | int | str] = {}
@@ -1900,6 +2388,9 @@ class ExpertSwapManager:
 
     def placement_planning_enabled(self) -> bool:
         return self.expert_swap_max_pairs_per_layer > 0 or self.redundant_slot_increment_per_device > 0
+
+    def layer_calibration_enabled(self) -> bool:
+        return self.expert_swap_selector == "current_joint"
 
     def placement_metrics(self) -> dict[str, float | int | str]:
         return dict(self._placement_metrics)
@@ -1914,6 +2405,9 @@ class ExpertSwapManager:
             ),
             "hiermoe/placement_replica_slot_capacity": self.replica_slot_capacity,
             "hiermoe/placement_replica_rounds_effective": self.max_replica_rounds,
+            "hiermoe/placement_route_sample_size": self.planner_route_sample_size,
+            "hiermoe/placement_runtime_cost_model": self.perf_model.runtime_cost_status,
+            "hiermoe/expert_swap_selector": self.expert_swap_selector,
         }
 
     def _accumulate_metric(self, key: str, value: float | int | str) -> None:
@@ -2055,9 +2549,98 @@ class ExpertSwapManager:
         for key, module in model.named_modules():
             if self._is_expert_module(module):
                 self.register_layer(key, module)
+        if _FIXED_R2_LAYOUT:
+            self.install_fixed_r2_layout()
         if self._pending_state is not None:
             self.load_state_dict(self._pending_state)
             self._pending_state = None
+
+    @torch.no_grad()
+    def install_fixed_r2_layout(self) -> None:
+        """Install the static two-copy experiment layout before the first forward."""
+
+        if self.ep_size <= 1 or self.ep_size % 2 != 0:
+            raise ValueError(f"Fixed R2 requires a positive even EP size, got {self.ep_size}.")
+        half_ep = self.ep_size // 2
+        incompatible_groups = tuple(
+            int(group_size)
+            for group_size in self.hierarchy.group_sizes
+            if 1 < int(group_size) < self.ep_size and half_ep % int(group_size) != 0
+        )
+        if incompatible_groups:
+            raise ValueError(
+                f"Fixed R2 requires every proper hierarchy group size to divide half EP={half_ep}, "
+                f"got {incompatible_groups}."
+            )
+        for key, layer in self.layers.items():
+            if not layer.slot_layout_enabled or layer.slot_to_logical is None:
+                raise ValueError(f"Fixed R2 requires reserved redundant slots for layer {key}.")
+            if layer.num_experts % half_ep != 0:
+                raise ValueError(
+                    f"Fixed R2 requires num_experts={layer.num_experts} divisible by half EP={half_ep}."
+                )
+            expected_slots_per_rank = layer.num_experts // half_ep
+            if layer.num_local_experts != expected_slots_per_rank:
+                raise ValueError(
+                    f"Fixed R2 layer {key} requires {expected_slots_per_rank} slots per rank, "
+                    f"got {layer.num_local_experts}."
+                )
+
+            logical = torch.arange(layer.num_experts, dtype=torch.long)
+            rank_in_half = torch.div(logical, layer.num_local_experts, rounding_mode="floor")
+            local_slot = torch.remainder(logical, layer.num_local_experts)
+            first_slots = rank_in_half * layer.num_local_experts + local_slot
+            second_slots = (half_ep + rank_in_half) * layer.num_local_experts + local_slot
+            target_layout = torch.full((layer.num_physical_slots,), -1, dtype=torch.long)
+            target_layout[first_slots] = logical
+            target_layout[second_slots] = logical
+
+            current_layout = layer.slot_to_logical.detach().cpu()
+            if torch.equal(current_layout, target_layout):
+                self._refresh_layer_mapping_from_slots(layer, tuple(int(slot) for slot in first_slots.tolist()))
+                layer.fixed_r2_layout = True
+                continue
+
+            state_tensors = (
+                [layer.gate_up_proj, layer.down_proj]
+                if self.optimizer is None
+                else self._slot_op_state_tensors(layer)
+            )
+            grouped_entries: dict[tuple[int, int], list[_CoverTensorEntry]] = defaultdict(list)
+            for dst_slot, logical_expert in enumerate(target_layout.tolist()):
+                if int(current_layout[dst_slot].item()) == logical_expert:
+                    continue
+                source_slots = torch.nonzero(current_layout == logical_expert, as_tuple=False).flatten()
+                if source_slots.numel() == 0:
+                    raise RuntimeError(
+                        f"Fixed R2 cannot find source state for logical expert {logical_expert} in layer {key}."
+                    )
+                src_slot = int(source_slots[0].item())
+                src_rank = src_slot // layer.num_local_experts
+                dst_rank = dst_slot // layer.num_local_experts
+                grouped_entries[(src_rank, dst_rank)].extend(
+                    self._slot_op_cover_entries_from_tensors(
+                        state_tensors,
+                        num_local_experts=layer.num_local_experts,
+                        src_slot=src_slot,
+                        dst_slot=dst_slot,
+                    )
+                )
+
+            _cover_grouped_slot_entries_atomic(
+                grouped_entries,
+                self.ep_rank,
+                self.ep_size,
+                self.ep_group,
+            )
+            layer.slot_to_logical = target_layout
+            self._refresh_layer_mapping_from_slots(layer, tuple(int(slot) for slot in first_slots.tolist()))
+            layer.active_quota_policy = ()
+            layer.pending_physical_routes = None
+            layer.pending_route_data_ptr = 0
+            layer.fixed_r2_layout = True
+
+        logger.info_rank0("HierMoE installed the fixed R2 layout for %s layer(s).", len(self.layers))
 
     def _is_expert_module(self, module: nn.Module) -> bool:
         return (
@@ -2152,10 +2735,59 @@ class ExpertSwapManager:
     def _uses_compact_identity_dispatch(layer: ExpertLayerState) -> bool:
         return layer.slot_layout_enabled and layer.is_identity and not layer.redundant_copy_groups()
 
-    def map_logical_to_physical(self, layer_key: str, selected_experts: torch.Tensor) -> torch.Tensor:
+    @staticmethod
+    def _validate_checkpoint_replay(
+        layer: ExpertLayerState,
+        selected_experts: torch.Tensor,
+        planned_routes: torch.Tensor,
+    ) -> torch.Tensor:
+        if ExpertSwapManager._uses_compact_identity_dispatch(layer):
+            return selected_experts
+        selected = selected_experts.to(torch.long)
+        owner = layer.mapping_for_device(selected.device).index_select(0, selected.reshape(-1)).view_as(selected)
+        if not layer.slot_layout_enabled:
+            return owner
+        copy_slots, copy_mask = layer.copy_slots_for_device(selected.device)
+        selected_copy_slots = copy_slots.index_select(0, selected.reshape(-1))
+        selected_copy_mask = copy_mask.index_select(0, selected.reshape(-1))
+        planned = planned_routes.to(dtype=torch.long)
+        valid = ((selected_copy_slots == planned.reshape(-1, 1)) & selected_copy_mask).any(dim=-1)
+        return torch.where(valid.view_as(selected), planned, owner)
+
+    def map_logical_to_physical(
+        self,
+        layer_key: str,
+        selected_experts: torch.Tensor,
+        *,
+        checkpoint_recompute: bool = False,
+        checkpoint_replay: Any | None = None,
+    ) -> torch.Tensor:
         layer = self.layers.get(layer_key)
         if layer is None:
             return selected_experts
+        if checkpoint_recompute and checkpoint_replay is not None:
+            replay = checkpoint_replay.next(layer_key)
+            if (
+                replay is not None
+                and replay.device == selected_experts.device
+                and replay.shape == selected_experts.shape
+            ):
+                return self._validate_checkpoint_replay(layer, selected_experts, replay)
+        pending = layer.pending_physical_routes
+        if (
+            pending is not None
+            and pending.device == selected_experts.device
+            and pending.shape == selected_experts.shape
+            and layer.pending_route_data_ptr == selected_experts.data_ptr()
+        ):
+            layer.pending_physical_routes = None
+            layer.pending_route_data_ptr = 0
+            dispatched_routes = selected_experts if self._uses_compact_identity_dispatch(layer) else pending
+            if checkpoint_replay is not None and not checkpoint_recompute:
+                checkpoint_replay.record(layer_key, dispatched_routes)
+            return dispatched_routes
+        if checkpoint_replay is not None and not checkpoint_recompute:
+            checkpoint_replay.record(layer_key, None)
         if layer.slot_layout_enabled:
             if self._uses_compact_identity_dispatch(layer):
                 return selected_experts
@@ -2198,7 +2830,29 @@ class ExpertSwapManager:
         del chosen, redundant_groups
         if layer.slot_to_logical is None:
             raise RuntimeError(f"HierMoE layer {layer.key} has no physical slot layout.")
+        if layer.active_quota_policy:
+            mapping = assign_tokens_to_copies_with_quota(
+                selected,
+                layer.slot_to_logical,
+                slots_per_rank=layer.num_local_experts,
+                source_ranks=self.ep_rank,
+                hierarchy=self.hierarchy,
+                owner_slots=layer.logical_to_physical,
+                quota_policy=layer.active_quota_policy,
+                step=max(0, int(layer.latest_route_step)),
+                layer_seed=zlib.crc32(layer.key.encode("utf-8")),
+            )
+            physical = mapping.physical_slots
+            return physical.squeeze(-1) if original_ndim == 1 else physical
         copy_slots, copy_mask = layer.copy_slots_for_device(selected.device)
+        if layer.fixed_r2_layout:
+            physical = assign_tokens_to_mirrored_r2(
+                selected,
+                copy_slots,
+                source_ranks=self.ep_rank,
+                num_ranks=self.ep_size,
+            )
+            return physical.squeeze(-1) if original_ndim == 1 else physical
         physical = assign_tokens_to_copies(
             selected,
             layer.slot_to_logical,
@@ -2364,6 +3018,90 @@ class ExpertSwapManager:
                 seen.add(logical)
         return True
 
+    def _validate_placement_layout(
+        self,
+        layer: ExpertLayerState,
+        slot_to_logical: torch.Tensor | Iterable[int],
+        owner_slots: torch.Tensor | Iterable[int] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        layout = torch.as_tensor(slot_to_logical, dtype=torch.long).detach().cpu().reshape(-1).clone()
+        if layout.numel() != layer.num_physical_slots:
+            raise ValueError(
+                f"HierMoE slot layout for {layer.key} has {layout.numel()} slots, expected {layer.num_physical_slots}."
+            )
+        if bool(((layout < -1) | (layout >= layer.num_experts)).any().item()):
+            raise ValueError(f"HierMoE slot layout for {layer.key} contains an invalid logical expert.")
+        active = layout[layout >= 0]
+        counts = (
+            torch.bincount(active, minlength=layer.num_experts)
+            if active.numel()
+            else torch.zeros((layer.num_experts,), dtype=torch.long)
+        )
+        if bool((counts <= 0).any().item()):
+            raise ValueError(f"HierMoE slot layout for {layer.key} drops at least one logical expert.")
+        if not self._slot_layout_is_device_unique(layer, layout):
+            raise ValueError(f"HierMoE slot layout for {layer.key} duplicates an expert on one device.")
+
+        if owner_slots is None:
+            return layout, None
+        owners = torch.as_tensor(owner_slots, dtype=torch.long).detach().cpu().reshape(-1).clone()
+        if owners.numel() != layer.num_experts:
+            raise ValueError(
+                f"HierMoE owner mapping for {layer.key} has {owners.numel()} entries, expected {layer.num_experts}."
+            )
+        if bool(((owners < 0) | (owners >= layout.numel())).any().item()):
+            raise ValueError(f"HierMoE owner mapping for {layer.key} contains an invalid slot.")
+        if len({int(value) for value in owners.tolist()}) != layer.num_experts:
+            raise ValueError(f"HierMoE owner mapping for {layer.key} contains duplicate owner slots.")
+        for logical_expert, physical_slot in enumerate(owners.tolist()):
+            if int(layout[int(physical_slot)].item()) != logical_expert:
+                raise ValueError(
+                    f"HierMoE owner slot {physical_slot} for logical expert {logical_expert} "
+                    "does not contain that expert."
+                )
+        return layout, owners
+
+    def _validate_quota_policy(
+        self,
+        layer: ExpertLayerState,
+        slot_to_logical: torch.Tensor | Iterable[int],
+        quota_policy: Iterable[QuotaPolicyEntry],
+    ) -> tuple[QuotaPolicyEntry, ...]:
+        layout = torch.as_tensor(slot_to_logical, dtype=torch.long).detach().cpu().reshape(-1)
+        entries = tuple(quota_policy)
+        policy_keys: set[tuple[int, int, tuple[int, ...], int | None]] = set()
+        for entry in entries:
+            if not 0 <= entry.source_rank < self.ep_size:
+                raise ValueError(f"HierMoE quota policy for {layer.key} has an invalid source rank.")
+            if not 0 <= entry.logical_expert < layer.num_experts:
+                raise ValueError(f"HierMoE quota policy for {layer.key} has an invalid expert.")
+            if not entry.destination_ranks or len(entry.destination_ranks) != len(entry.quotas):
+                raise ValueError(f"HierMoE quota policy for {layer.key} has inconsistent quota widths.")
+            if tuple(sorted(set(entry.destination_ranks))) != entry.destination_ranks or any(
+                not 0 <= rank < self.ep_size for rank in entry.destination_ranks
+            ):
+                raise ValueError(f"HierMoE quota policy for {layer.key} has invalid destination ranks.")
+            if any(quota < 0 for quota in entry.quotas):
+                raise ValueError(f"HierMoE quota policy for {layer.key} has a negative quota.")
+            if entry.multiplicity is not None and entry.multiplicity <= 0:
+                raise ValueError(f"HierMoE quota policy for {layer.key} has an invalid multiplicity.")
+            policy_key = (
+                entry.source_rank,
+                entry.logical_expert,
+                entry.destination_ranks,
+                entry.multiplicity,
+            )
+            if policy_key in policy_keys:
+                raise ValueError(f"HierMoE quota policy for {layer.key} contains duplicate rows.")
+            policy_keys.add(policy_key)
+            copy_ranks = {
+                slot // layer.num_local_experts
+                for slot in torch.nonzero(layout == entry.logical_expert, as_tuple=False).flatten().tolist()
+            }
+            if any(rank not in copy_ranks for rank in entry.destination_ranks):
+                raise ValueError(f"HierMoE quota policy for {layer.key} references a rank without a copy.")
+        return entries
+
     def _optimizer_state_slot_tensors_for_slot_op(self, param: torch.nn.Parameter) -> list[torch.Tensor]:
         tensors = _optimizer_state_slot_tensors_from_bindings(self._optimizer_param_bindings.get(id(param), ()), param)
         if not tensors:
@@ -2372,11 +3110,82 @@ class ExpertSwapManager:
             return tensors
 
         count = len(tensors)
-        bounds = torch.tensor((count, -count), dtype=torch.long, device=_local_tensor_view(param).device)
+        signature_rows = tuple(
+            (str(_local_tensor_view(tensor).dtype), tuple(int(value) for value in _local_tensor_view(tensor).shape))
+            for tensor in tensors
+        )
+        signature = zlib.crc32(repr(signature_rows).encode("utf-8"))
+        bounds = torch.tensor(
+            (count, -count, signature, -signature),
+            dtype=torch.long,
+            device=_local_tensor_view(param).device,
+        )
         dist.all_reduce(bounds, op=dist.ReduceOp.MIN, group=self.ep_group)
         min_count = int(bounds[0].detach().cpu().item())
         max_count = -int(bounds[1].detach().cpu().item())
-        return tensors if min_count == max_count == count else []
+        min_signature = int(bounds[2].detach().cpu().item())
+        max_signature = -int(bounds[3].detach().cpu().item())
+        if (
+            min_count != max_count
+            or min_count != count
+            or min_signature != max_signature
+            or min_signature != signature
+        ):
+            raise RuntimeError(
+                "HierMoE cannot migrate asymmetric optimizer state across the EP group; "
+                "ordered slot-state counts, dtypes, and shapes must match on every rank."
+            )
+        return tensors
+
+    def _slot_op_state_tensors(self, layer: ExpertLayerState) -> list[torch.Tensor]:
+        params = (layer.gate_up_proj, layer.down_proj)
+        optimizer_tensors = tuple(self._optimizer_state_slot_tensors_for_slot_op(param) for param in params)
+        gradient_states: list[tuple[int, torch.Tensor | None]] = []
+        for param in params:
+            grad = getattr(param, "grad", None)
+            local_state = 0
+            if torch.is_tensor(grad):
+                local_state = (
+                    1 if tuple(_local_tensor_view(grad).shape) == tuple(_local_tensor_view(param).shape) else 2
+                )
+            global_state = local_state
+            if self.ep_group is not None and self.ep_size > 1:
+                state = torch.tensor(
+                    [local_state],
+                    dtype=torch.int32,
+                    device=_local_tensor_view(param).device,
+                )
+                dist.all_reduce(state, op=dist.ReduceOp.MAX, group=self.ep_group)
+                global_state = int(state.detach().cpu().item())
+            if global_state == 2:
+                raise RuntimeError(
+                    f"HierMoE cannot migrate a gradient whose shape differs from parameter {tuple(param.shape)}."
+                )
+            gradient_states.append((global_state, grad if torch.is_tensor(grad) else None))
+
+        tensors: list[torch.Tensor] = []
+        for param, state_tensors, (global_state, grad) in zip(params, optimizer_tensors, gradient_states, strict=True):
+            tensors.append(param)
+            if global_state == 1:
+                if grad is None:
+                    param.grad = torch.zeros_like(param)
+                    grad = param.grad
+                assert torch.is_tensor(grad)
+                tensors.append(grad)
+            tensors.extend(state_tensors)
+        return tensors
+
+    @staticmethod
+    def _slot_op_cover_entries_from_tensors(
+        tensors: Iterable[torch.Tensor],
+        *,
+        num_local_experts: int,
+        src_slot: int,
+        dst_slot: int,
+    ) -> list[_CoverTensorEntry]:
+        src_local = int(src_slot) % int(num_local_experts)
+        dst_local = int(dst_slot) % int(num_local_experts)
+        return [_CoverTensorEntry(tensor, src_slot=src_local, dst_slot=dst_local) for tensor in tensors]
 
     def _apply_slot_op_to_layout(self, slot_to_logical: torch.Tensor, op: _SlotOpCandidate) -> torch.Tensor:
         updated = slot_to_logical.clone()
@@ -2389,38 +3198,21 @@ class ExpertSwapManager:
         return updated
 
     def _slot_op_cover_entries(self, layer: ExpertLayerState, src_slot: int, dst_slot: int) -> list[_CoverTensorEntry]:
-        src_local = int(src_slot) % layer.num_local_experts
-        dst_local = int(dst_slot) % layer.num_local_experts
-        entries: list[_CoverTensorEntry] = []
-        for param in (layer.gate_up_proj, layer.down_proj):
-            entries.append(_CoverTensorEntry(param, src_slot=src_local, dst_slot=dst_local))
-            grad = getattr(param, "grad", None)
-            if torch.is_tensor(grad) and tuple(_local_tensor_view(grad).shape) == tuple(
-                _local_tensor_view(param).shape
-            ):
-                entries.append(_CoverTensorEntry(grad, src_slot=src_local, dst_slot=dst_local))
-            optimizer_state_tensors = self._optimizer_state_slot_tensors_for_slot_op(param)
-            entries.extend(
-                _CoverTensorEntry(tensor, src_slot=src_local, dst_slot=dst_local) for tensor in optimizer_state_tensors
-            )
-        return entries
+        return self._slot_op_cover_entries_from_tensors(
+            self._slot_op_state_tensors(layer),
+            num_local_experts=layer.num_local_experts,
+            src_slot=src_slot,
+            dst_slot=dst_slot,
+        )
 
     def _slot_op_swap_plan(self, layer_key: str, op: _SlotOpCandidate) -> _LayerSwapPlan:
         layer = self.layers[layer_key]
         lhs_rank, lhs_slot = divmod(int(op.src_slot), layer.num_local_experts)
         rhs_rank, rhs_slot = divmod(int(op.dst_slot), layer.num_local_experts)
-        entries: list[_SwapTensorEntry] = []
-        for param in (layer.gate_up_proj, layer.down_proj):
-            entries.append(_SwapTensorEntry(param, lhs_slot=lhs_slot, rhs_slot=rhs_slot))
-            grad = getattr(param, "grad", None)
-            if torch.is_tensor(grad) and tuple(_local_tensor_view(grad).shape) == tuple(
-                _local_tensor_view(param).shape
-            ):
-                entries.append(_SwapTensorEntry(grad, lhs_slot=lhs_slot, rhs_slot=rhs_slot))
-            optimizer_state_tensors = self._optimizer_state_slot_tensors_for_slot_op(param)
-            entries.extend(
-                _SwapTensorEntry(tensor, lhs_slot=lhs_slot, rhs_slot=rhs_slot) for tensor in optimizer_state_tensors
-            )
+        entries = [
+            _SwapTensorEntry(tensor, lhs_slot=lhs_slot, rhs_slot=rhs_slot)
+            for tensor in self._slot_op_state_tensors(layer)
+        ]
         return _LayerSwapPlan(
             layer_key=layer_key,
             logical_lhs=int(op.src_slot),
@@ -2430,8 +3222,32 @@ class ExpertSwapManager:
             entries=tuple(entries),
         )
 
-    def _refresh_layer_mapping_from_slots(self, layer: ExpertLayerState) -> None:
+    def _refresh_layer_mapping_from_slots(
+        self,
+        layer: ExpertLayerState,
+        owner_slots: torch.Tensor | Iterable[int] | None = None,
+    ) -> None:
         if layer.slot_to_logical is None:
+            return
+        if owner_slots is not None:
+            mapping = torch.as_tensor(owner_slots, dtype=torch.long).detach().cpu().reshape(-1).clone()
+            if mapping.numel() != layer.num_experts:
+                raise RuntimeError(
+                    f"HierMoE owner mapping for {layer.key} has {mapping.numel()} entries, "
+                    f"expected {layer.num_experts}."
+                )
+            for logical_expert, physical_slot in enumerate(mapping.tolist()):
+                if not 0 <= int(physical_slot) < layer.num_physical_slots:
+                    raise RuntimeError(
+                        f"HierMoE owner slot {physical_slot} for logical expert {logical_expert} is out of range."
+                    )
+                if int(layer.slot_to_logical[int(physical_slot)].item()) != logical_expert:
+                    raise RuntimeError(
+                        f"HierMoE owner slot {physical_slot} does not contain logical expert {logical_expert}."
+                    )
+            layer.logical_to_physical = mapping
+            layer.refresh_identity()
+            layer.invalidate_cache()
             return
         mapping = torch.empty((layer.num_experts,), dtype=torch.long)
         for logical_expert in range(layer.num_experts):
@@ -2447,15 +3263,36 @@ class ExpertSwapManager:
         layer.refresh_identity()
         layer.invalidate_cache()
 
+    def _layer_has_accumulated_grad(self, layer: ExpertLayerState) -> bool:
+        local_has_grad = any(
+            torch.is_tensor(getattr(param, "grad", None)) for param in (layer.gate_up_proj, layer.down_proj)
+        )
+        if self.ep_group is None or self.ep_size <= 1:
+            return local_has_grad
+        has_grad = torch.tensor(
+            [int(local_has_grad)],
+            dtype=torch.int32,
+            device=_local_tensor_view(layer.gate_up_proj).device,
+        )
+        dist.all_reduce(has_grad, op=dist.ReduceOp.MAX, group=self.ep_group)
+        return bool(has_grad.detach().cpu().item())
+
     @staticmethod
-    def _layer_has_accumulated_grad(layer: ExpertLayerState) -> bool:
-        for param in (layer.gate_up_proj, layer.down_proj):
-            grad = getattr(param, "grad", None)
-            if torch.is_tensor(grad) and tuple(_local_tensor_view(grad).shape) == tuple(
-                _local_tensor_view(param).shape
-            ):
-                return True
-        return False
+    def _owner_rank_for_copy_group(
+        layer: ExpertLayerState,
+        logical_expert: int,
+        slots: Iterable[int],
+    ) -> int:
+        logical = int(logical_expert)
+        if not 0 <= logical < layer.num_experts:
+            raise RuntimeError(f"HierMoE redundant gradient sync received invalid logical expert {logical}.")
+        slot_values = tuple(int(slot) for slot in slots)
+        owner_slot = int(layer.logical_to_physical[logical].item())
+        if owner_slot not in slot_values:
+            raise RuntimeError(
+                f"HierMoE owner slot {owner_slot} for logical expert {logical} is not in its copy group."
+            )
+        return owner_slot // layer.num_local_experts
 
     @torch.no_grad()
     def _commit_layer_slot_ops(
@@ -2483,6 +3320,7 @@ class ExpertSwapManager:
             else:
                 raise ValueError(f"Unknown HierMoE slot op kind: {op.kind}")
             layer.slot_to_logical = self._apply_slot_op_to_layout(layer.slot_to_logical, op)
+            layer.fixed_r2_layout = False
             self._refresh_layer_mapping_from_slots(layer)
             committed.append(f"{layer_key}:{op.format()}[{src_rank}:{src_local},{dst_rank}:{dst_local}]")
         return committed
@@ -2492,9 +3330,10 @@ class ExpertSwapManager:
         self,
         params: Iterable[torch.nn.Parameter],
         layer: ExpertLayerState,
+        logical_expert: int,
         slots: list[int],
     ) -> list[_RedundantGradBucket]:
-        owner_rank = min(int(slot) // layer.num_local_experts for slot in slots)
+        owner_rank = self._owner_rank_for_copy_group(layer, logical_expert, slots)
         local_slots = [
             int(slot) % layer.num_local_experts
             for slot in slots
@@ -2625,9 +3464,10 @@ class ExpertSwapManager:
         self,
         params: Iterable[torch.nn.Parameter],
         layer: ExpertLayerState,
+        logical_expert: int,
         slots: list[int],
     ) -> None:
-        owner_rank = min(int(slot) // layer.num_local_experts for slot in slots)
+        owner_rank = self._owner_rank_for_copy_group(layer, logical_expert, slots)
         local_slots = [
             int(slot) % layer.num_local_experts
             for slot in slots
@@ -2694,6 +3534,317 @@ class ExpertSwapManager:
                 dist.recv(synced, src=owner_global_rank)
                 _unpack_synced(synced, bucket)
 
+    def _replica_grad_schedule_for_layer(self, layer: ExpertLayerState) -> _ReplicaGradSchedule:
+        cached = layer._replica_grad_schedule_cache
+        if cached is not None:
+            return cached
+
+        groups = []
+        for logical_expert, slots in layer.redundant_copy_groups():
+            copy_ranks = tuple(sorted({int(slot) // layer.num_local_experts for slot in slots}))
+            local_slots = tuple(
+                int(slot) % layer.num_local_experts
+                for slot in slots
+                if int(slot) // layer.num_local_experts == self.ep_rank
+            )
+            groups.append(
+                _ReplicaGradGroup(
+                    logical_expert=int(logical_expert),
+                    owner_rank=self._owner_rank_for_copy_group(layer, int(logical_expert), list(slots)),
+                    copy_ranks=copy_ranks,
+                    local_slots=local_slots,
+                )
+            )
+        cached = _ReplicaGradSchedule(
+            groups=tuple(groups),
+            pairwise=all(len(group.copy_ranks) <= 2 for group in groups),
+        )
+        layer._replica_grad_schedule_cache = cached
+        return cached
+
+    def _replica_grad_contributions(
+        self,
+        layer: ExpertLayerState,
+        schedule: _ReplicaGradSchedule,
+    ) -> dict[tuple[torch.device, torch.dtype], dict[tuple[int, int], _ReplicaGradContribution]]:
+        params = (layer.gate_up_proj, layer.down_proj)
+        local_grads = tuple(self._local_grad_for_redundant_sync(param) for param in params)
+        contributions: dict[
+            tuple[torch.device, torch.dtype],
+            dict[tuple[int, int], _ReplicaGradContribution],
+        ] = defaultdict(dict)
+        for group in schedule.groups:
+            if not group.local_slots:
+                continue
+            for param_index, local_grad in enumerate(local_grads):
+                if local_grad is None:
+                    raise RuntimeError(
+                        f"HierMoE redundant gradient for layer {layer.key} does not match its local parameter shape."
+                    )
+                local_sum = local_grad.detach()[group.local_slots[0]].clone()
+                for local_slot in group.local_slots[1:]:
+                    local_sum.add_(local_grad.detach()[local_slot])
+                contributions[(local_sum.device, local_sum.dtype)][
+                    (group.logical_expert, param_index)
+                ] = _ReplicaGradContribution(
+                    logical_expert=group.logical_expert,
+                    param_index=param_index,
+                    local_grad=local_grad,
+                    local_slots=group.local_slots,
+                    local_sum=local_sum,
+                )
+        return contributions
+
+    @staticmethod
+    def _replica_grad_bucket_sort_key(
+        key: tuple[torch.device, torch.dtype],
+    ) -> tuple[str, int, str]:
+        device, dtype = key
+        return (device.type, -1 if device.index is None else int(device.index), str(dtype))
+
+    @staticmethod
+    def _unpack_replica_grad(total: torch.Tensor, contribution: _ReplicaGradContribution) -> None:
+        synced = total.view_as(contribution.local_sum)
+        for local_slot in contribution.local_slots:
+            contribution.local_grad.detach()[local_slot].copy_(synced)
+
+    def _replica_grad_buffer(
+        self,
+        *,
+        kind: str,
+        peer_rank: int,
+        numel: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor:
+        key = (kind, int(peer_rank), str(device), str(dtype), int(numel))
+        cached = self._replica_grad_buffers.get(key)
+        if cached is None:
+            cached = torch.empty((numel,), dtype=dtype, device=device)
+            self._replica_grad_buffers[key] = cached
+        return cached
+
+    def _pack_replica_grad_items(
+        self,
+        *,
+        kind: str,
+        peer_rank: int,
+        items: Iterable[torch.Tensor],
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor:
+        parts = tuple(item.reshape(-1) for item in items)
+        numel = sum(int(part.numel()) for part in parts)
+        buffer = self._replica_grad_buffer(
+            kind=kind,
+            peer_rank=peer_rank,
+            numel=numel,
+            dtype=dtype,
+            device=device,
+        )
+        offset = 0
+        for part in parts:
+            buffer[offset : offset + part.numel()].copy_(part)
+            offset += int(part.numel())
+        return buffer
+
+    def _run_replica_grad_p2p_wave(
+        self,
+        *,
+        phase: str,
+        send_buffers: dict[int, torch.Tensor],
+        recv_specs: dict[int, tuple[int, torch.dtype, torch.device]],
+    ) -> dict[int, torch.Tensor]:
+        if self.ep_group is None or self.ep_size <= 1:
+            if send_buffers or recv_specs:
+                raise RuntimeError("HierMoE redundant gradient synchronization requires an EP process group.")
+            return {}
+
+        recv_buffers = {
+            peer_rank: self._replica_grad_buffer(
+                kind=f"{phase}_recv",
+                peer_rank=peer_rank,
+                numel=numel,
+                dtype=dtype,
+                device=device,
+            )
+            for peer_rank, (numel, dtype, device) in recv_specs.items()
+        }
+        ops: list[dist.P2POp] = []
+        for peer_rank in sorted(set(send_buffers) | set(recv_buffers)):
+            peer_global_rank = _ep_global_rank(self.ep_group, peer_rank)
+            send_buffer = send_buffers.get(peer_rank)
+            if send_buffer is not None:
+                ops.append(dist.P2POp(dist.isend, send_buffer, peer_global_rank))
+            recv_buffer = recv_buffers.get(peer_rank)
+            if recv_buffer is not None:
+                ops.append(dist.P2POp(dist.irecv, recv_buffer, peer_global_rank))
+        if ops:
+            works = dist.batch_isend_irecv(ops)
+            for work in works:
+                work.wait()
+        return recv_buffers
+
+    def _sync_pairwise_replica_gradients(
+        self,
+        schedule: _ReplicaGradSchedule,
+        contributions_by_bucket: dict[
+            tuple[torch.device, torch.dtype],
+            dict[tuple[int, int], _ReplicaGradContribution],
+        ],
+    ) -> None:
+        for bucket_key in sorted(contributions_by_bucket, key=self._replica_grad_bucket_sort_key):
+            device, dtype = bucket_key
+            contributions = contributions_by_bucket[bucket_key]
+            peer_items: dict[int, list[_ReplicaGradContribution]] = defaultdict(list)
+            for group in schedule.groups:
+                if not group.local_slots:
+                    continue
+                for param_index in (0, 1):
+                    contribution = contributions.get((group.logical_expert, param_index))
+                    if contribution is None:
+                        continue
+                    remote_ranks = tuple(rank for rank in group.copy_ranks if rank != self.ep_rank)
+                    if not remote_ranks:
+                        self._unpack_replica_grad(contribution.local_sum, contribution)
+                        continue
+                    if len(remote_ranks) != 1:
+                        raise RuntimeError("Pairwise redundant gradient schedule contains more than one remote copy.")
+                    peer_items[remote_ranks[0]].append(contribution)
+
+            send_buffers = {
+                peer_rank: self._pack_replica_grad_items(
+                    kind="pairwise_send",
+                    peer_rank=peer_rank,
+                    items=(item.local_sum for item in items),
+                    dtype=dtype,
+                    device=device,
+                )
+                for peer_rank, items in peer_items.items()
+            }
+            recv_specs = {
+                peer_rank: (int(send_buffer.numel()), dtype, device)
+                for peer_rank, send_buffer in send_buffers.items()
+            }
+            recv_buffers = self._run_replica_grad_p2p_wave(
+                phase="pairwise",
+                send_buffers=send_buffers,
+                recv_specs=recv_specs,
+            )
+            for peer_rank, items in peer_items.items():
+                recv_buffer = recv_buffers[peer_rank]
+                offset = 0
+                for item in items:
+                    remote = recv_buffer[offset : offset + item.numel].view_as(item.local_sum)
+                    total = item.local_sum + remote
+                    self._unpack_replica_grad(total, item)
+                    offset += item.numel
+
+    def _sync_owner_replica_gradients(
+        self,
+        schedule: _ReplicaGradSchedule,
+        contributions_by_bucket: dict[
+            tuple[torch.device, torch.dtype],
+            dict[tuple[int, int], _ReplicaGradContribution],
+        ],
+    ) -> None:
+        for bucket_key in sorted(contributions_by_bucket, key=self._replica_grad_bucket_sort_key):
+            device, dtype = bucket_key
+            contributions = contributions_by_bucket[bucket_key]
+            reduce_send_items: dict[int, list[_ReplicaGradContribution]] = defaultdict(list)
+            reduce_recv_items: dict[int, list[_ReplicaGradContribution]] = defaultdict(list)
+            owner_totals: dict[tuple[int, int], torch.Tensor] = {}
+
+            for group in schedule.groups:
+                if self.ep_rank not in group.copy_ranks:
+                    continue
+                for param_index in (0, 1):
+                    contribution = contributions.get((group.logical_expert, param_index))
+                    if contribution is None:
+                        continue
+                    item_key = (group.logical_expert, param_index)
+                    if self.ep_rank == group.owner_rank:
+                        owner_totals[item_key] = contribution.local_sum.clone()
+                        for source_rank in group.copy_ranks:
+                            if source_rank != group.owner_rank:
+                                reduce_recv_items[source_rank].append(contribution)
+                    else:
+                        reduce_send_items[group.owner_rank].append(contribution)
+
+            reduce_send_buffers = {
+                peer_rank: self._pack_replica_grad_items(
+                    kind="reduce_send",
+                    peer_rank=peer_rank,
+                    items=(item.local_sum for item in items),
+                    dtype=dtype,
+                    device=device,
+                )
+                for peer_rank, items in reduce_send_items.items()
+            }
+            reduce_recv_specs = {
+                peer_rank: (sum(item.numel for item in items), dtype, device)
+                for peer_rank, items in reduce_recv_items.items()
+            }
+            reduce_recv_buffers = self._run_replica_grad_p2p_wave(
+                phase="reduce",
+                send_buffers=reduce_send_buffers,
+                recv_specs=reduce_recv_specs,
+            )
+            for peer_rank, items in reduce_recv_items.items():
+                recv_buffer = reduce_recv_buffers[peer_rank]
+                offset = 0
+                for item in items:
+                    remote = recv_buffer[offset : offset + item.numel].view_as(item.local_sum)
+                    owner_totals[(item.logical_expert, item.param_index)].add_(remote)
+                    offset += item.numel
+
+            broadcast_send_keys: dict[int, list[tuple[int, int]]] = defaultdict(list)
+            broadcast_recv_items: dict[int, list[_ReplicaGradContribution]] = defaultdict(list)
+            for group in schedule.groups:
+                if self.ep_rank not in group.copy_ranks:
+                    continue
+                for param_index in (0, 1):
+                    contribution = contributions.get((group.logical_expert, param_index))
+                    if contribution is None:
+                        continue
+                    item_key = (group.logical_expert, param_index)
+                    if self.ep_rank == group.owner_rank:
+                        for destination_rank in group.copy_ranks:
+                            if destination_rank != group.owner_rank:
+                                broadcast_send_keys[destination_rank].append(item_key)
+                    else:
+                        broadcast_recv_items[group.owner_rank].append(contribution)
+
+            broadcast_send_buffers = {
+                peer_rank: self._pack_replica_grad_items(
+                    kind="broadcast_send",
+                    peer_rank=peer_rank,
+                    items=(owner_totals[item_key] for item_key in item_keys),
+                    dtype=dtype,
+                    device=device,
+                )
+                for peer_rank, item_keys in broadcast_send_keys.items()
+            }
+            broadcast_recv_specs = {
+                peer_rank: (sum(item.numel for item in items), dtype, device)
+                for peer_rank, items in broadcast_recv_items.items()
+            }
+            broadcast_recv_buffers = self._run_replica_grad_p2p_wave(
+                phase="broadcast",
+                send_buffers=broadcast_send_buffers,
+                recv_specs=broadcast_recv_specs,
+            )
+
+            for item_key, total in owner_totals.items():
+                self._unpack_replica_grad(total, contributions[item_key])
+            for peer_rank, items in broadcast_recv_items.items():
+                recv_buffer = broadcast_recv_buffers[peer_rank]
+                offset = 0
+                for item in items:
+                    total = recv_buffer[offset : offset + item.numel]
+                    self._unpack_replica_grad(total, item)
+                    offset += item.numel
+
     @torch.no_grad()
     def sync_redundant_gradients(self) -> None:
         with _full_timing_range("hiermoe_redundant_grad_sync"):
@@ -2702,16 +3853,14 @@ class ExpertSwapManager:
             for layer in self.layers.values():
                 if layer.slot_to_logical is None:
                     continue
-                for _logical_expert, slots in layer.redundant_copy_groups():
-                    if _USE_BATCHED_REDUNDANT_GRAD_SYNC:
-                        buckets = self._redundant_grad_buckets_for_group(
-                            (layer.gate_up_proj, layer.down_proj), layer, list(slots)
-                        )
-                        self._sync_redundant_grad_bucket_wave(buckets)
-                    else:
-                        self._sync_redundant_grads_for_params_blocking(
-                            (layer.gate_up_proj, layer.down_proj), layer, list(slots)
-                        )
+                schedule = self._replica_grad_schedule_for_layer(layer)
+                if not schedule.groups:
+                    continue
+                contributions = self._replica_grad_contributions(layer, schedule)
+                if schedule.pairwise:
+                    self._sync_pairwise_replica_gradients(schedule, contributions)
+                else:
+                    self._sync_owner_replica_gradients(schedule, contributions)
             self._debug_log_redundant_copy_stats("after_grad_sync", include_grads=True)
             self._clear_accumulated_token_counts()
 
@@ -2729,10 +3878,58 @@ class ExpertSwapManager:
                 masks[id(param)] = mask
         return masks
 
+    def _planner_collective_backend(self) -> str | None:
+        if self.ep_group is None or self.ep_size <= 1:
+            return None
+        return str(dist.get_backend(self.ep_group)).lower().rsplit(".", maxsplit=1)[-1]
+
     def _planner_reduce_sum(self, tensor: torch.Tensor) -> torch.Tensor:
         if self.ep_group is not None and self.ep_size > 1:
-            dist.all_reduce(tensor, op=dist.ReduceOp.SUM, group=self.ep_group)
+            backend = self._planner_collective_backend()
+            if backend == "gloo" and tensor.device.type != "cpu":
+                reduced = tensor.detach().to(device="cpu")
+                dist.all_reduce(reduced, op=dist.ReduceOp.SUM, group=self.ep_group)
+                tensor.copy_(reduced.to(device=tensor.device))
+            else:
+                dist.all_reduce(tensor, op=dist.ReduceOp.SUM, group=self.ep_group)
         return tensor
+
+    def _planner_gather_fixed(self, tensor: torch.Tensor) -> torch.Tensor:
+        if self.ep_group is None or self.ep_size <= 1:
+            return tensor.unsqueeze(0)
+        backend = self._planner_collective_backend()
+        local = tensor.contiguous()
+        if backend == "gloo" and local.device.type != "cpu":
+            local = local.to(device="cpu")
+        gathered = torch.empty(
+            (self.ep_size * local.numel(),),
+            dtype=local.dtype,
+            device=local.device,
+        )
+        dist.all_gather_into_tensor(gathered, local, group=self.ep_group)
+        result = gathered.view(self.ep_size, local.numel())
+        return result if result.device == tensor.device else result.to(device=tensor.device)
+
+    def _expert_payload_bytes(self, layer: ExpertLayerState) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        state_bytes = 0
+        gradient_bytes = 0
+        for param in (layer.gate_up_proj, layer.down_proj):
+            local = _local_tensor_view(param)
+            slot_numel = int(local[0].numel())
+            state_bytes += slot_numel * int(local.element_size())
+            gradient_bytes += slot_numel * self.gradient_bytes_per_element
+            state_tensors = _optimizer_state_slot_tensors_from_bindings(
+                self._optimizer_param_bindings.get(id(param), ()), param
+            )
+            if not state_tensors:
+                state_tensors = _optimizer_state_slot_tensors(self.optimizer, param)
+            for tensor in state_tensors:
+                local_state = _local_tensor_view(tensor)
+                state_bytes += int(local_state[0].numel()) * int(local_state.element_size())
+        return (
+            (state_bytes,) * layer.num_experts,
+            (gradient_bytes,) * layer.num_experts,
+        )
 
     def _planner_for_layer(
         self,
@@ -2741,7 +3938,21 @@ class ExpertSwapManager:
         communication_scale: float,
         forward_compute_per_assignment: float,
     ) -> CurrentRoutePlanner:
-        return CurrentRoutePlanner(
+        if self.expert_swap_mode != "layer":
+            return CurrentRoutePlanner(
+                hierarchy=self.hierarchy,
+                perf_model=self.perf_model,
+                hidden_size=layer.latest_hidden_size,
+                bytes_per_element=layer.latest_bytes_per_element,
+                slots_per_rank=layer.num_local_experts,
+                communication_scale=communication_scale,
+                forward_compute_per_assignment=forward_compute_per_assignment,
+                reducer=self._planner_reduce_sum,
+                candidate_chunk_size=_SWAP_COST_CHUNK_CANDIDATES,
+            )
+        expert_state_bytes, expert_gradient_bytes = self._expert_payload_bytes(layer)
+        return CoReMoEPlanner(
+            ep_rank=self.ep_rank,
             hierarchy=self.hierarchy,
             perf_model=self.perf_model,
             hidden_size=layer.latest_hidden_size,
@@ -2750,7 +3961,12 @@ class ExpertSwapManager:
             communication_scale=communication_scale,
             forward_compute_per_assignment=forward_compute_per_assignment,
             reducer=self._planner_reduce_sum,
-            candidate_chunk_size=_SWAP_COST_CHUNK_CANDIDATES,
+            gather_fixed=self._planner_gather_fixed,
+            collective_backend=self._planner_collective_backend(),
+            route_sample_size=self.planner_route_sample_size,
+            expert_state_bytes=expert_state_bytes,
+            expert_gradient_bytes=expert_gradient_bytes,
+            verify_collective_digest=self.ep_group is not None and self.ep_size > 1,
         )
 
     @staticmethod
@@ -2772,6 +3988,8 @@ class ExpertSwapManager:
 
     @torch.no_grad()
     def prepare_calibrations(self, step: int) -> None:
+        if not self.layer_calibration_enabled():
+            return
         started = time.perf_counter()
         updated = 0
         for layer_key in sorted(self.layers):
@@ -2845,6 +4063,8 @@ class ExpertSwapManager:
             "hiermoe/placement_replica_count": plan.replica_rounds,
             "hiermoe/placement_predicted_communication_ms": plan.final_cost.communication,
             "hiermoe/placement_predicted_compute_ms": plan.final_cost.compute,
+            "hiermoe/placement_predicted_state_move_ms": plan.final_cost.state_move_exposed,
+            "hiermoe/placement_predicted_gradient_sync_ms": plan.final_cost.gradient_sync,
             "hiermoe/placement_predicted_total_ms": plan.final_cost.total,
             "hiermoe/placement_baseline_total_ms": plan.baseline_cost.total,
         }
@@ -2852,54 +4072,213 @@ class ExpertSwapManager:
             self._accumulate_metric(key, value)
 
     @torch.no_grad()
-    def _execute_placement_plan(self, layer: ExpertLayerState, plan: PlacementPlan) -> list[str]:
-        if not plan.actions and tuple(int(value) for value in self._layer_layout(layer).tolist()) == plan.final_layout:
+    def _execute_placement_plan(
+        self,
+        layer: ExpertLayerState,
+        plan: PlacementPlan,
+        *,
+        timing_prefix: str | None = None,
+    ) -> list[str]:
+        quota_policy = tuple(QuotaPolicyEntry.from_tuple(row) for row in plan.quota_policy)
+        final_owner_slots = tuple(int(value) for value in plan.final_owner_slots)
+        algorithm_version = getattr(plan, "algorithm_version", None)
+        if algorithm_version == CORE_MOE_ALGORITHM_VERSION and len(final_owner_slots) != layer.num_experts:
+            raise RuntimeError(
+                f"CoRe-MoE placement plan for {layer.key} must provide exactly {layer.num_experts} owner slots."
+            )
+        if final_owner_slots and len(final_owner_slots) != layer.num_experts:
+            raise RuntimeError(
+                f"HierMoE placement plan for {layer.key} has {len(final_owner_slots)} owners, "
+                f"expected {layer.num_experts}."
+            )
+        current_layout = self._layer_layout(layer)
+        if len(plan.final_layout) != int(current_layout.numel()):
+            raise RuntimeError(
+                f"HierMoE placement plan for {layer.key} has {len(plan.final_layout)} physical slots, "
+                f"expected {current_layout.numel()}."
+            )
+        if not plan.actions and tuple(int(value) for value in current_layout.tolist()) == plan.final_layout:
+            with _placement_timing_range(timing_prefix, "apply"):
+                if layer.slot_layout_enabled:
+                    validated_layout, validated_owners = self._validate_placement_layout(
+                        layer,
+                        current_layout,
+                        final_owner_slots or None,
+                    )
+                    quota_policy = self._validate_quota_policy(layer, validated_layout, quota_policy)
+                    if validated_owners is not None:
+                        self._refresh_layer_mapping_from_slots(layer, validated_owners)
+                elif quota_policy:
+                    raise RuntimeError(f"HierMoE compact placement for {layer.key} cannot install replica quota rows.")
+                layer.active_quota_policy = tuple(quota_policy)
             return []
-        working = self._layer_layout(layer)
+        working = current_layout.clone()
+        origin_by_slot = torch.arange(int(working.numel()), dtype=torch.long)
         committed: list[str] = []
-        swap_plans: list[_LayerSwapPlan] = []
-        for action in plan.swaps:
-            op = _SlotOpCandidate("swap", action.src_slot, action.dst_slot)
-            swap_plans.append(self._slot_op_swap_plan(layer.key, op))
-            working = self._apply_slot_op_to_layout(working, op)
+        for action in plan.actions:
+            src_slot = int(action.src_slot)
+            dst_slot = int(action.dst_slot)
+            if not 0 <= src_slot < int(working.numel()) or not 0 <= dst_slot < int(working.numel()):
+                raise RuntimeError(
+                    f"HierMoE placement action contains an out-of-range physical slot: {action.format()}."
+                )
+            if action.kind == "swap":
+                if (
+                    int(working[src_slot].item()) != action.src_logical
+                    or int(working[dst_slot].item()) != action.dst_logical
+                ):
+                    raise RuntimeError(
+                        f"HierMoE placement swap does not match the ordered working layout: {action.format()}."
+                    )
+                working[src_slot], working[dst_slot] = (
+                    working[dst_slot].clone(),
+                    working[src_slot].clone(),
+                )
+                origin_by_slot[src_slot], origin_by_slot[dst_slot] = (
+                    origin_by_slot[dst_slot].clone(),
+                    origin_by_slot[src_slot].clone(),
+                )
+            elif action.kind == "replica":
+                if (
+                    action.src_logical < 0
+                    or int(working[src_slot].item()) != action.src_logical
+                    or int(working[dst_slot].item()) != action.dst_logical
+                ):
+                    raise RuntimeError(
+                        f"HierMoE placement cover does not match the ordered working layout: {action.format()}."
+                    )
+                working[dst_slot] = action.src_logical
+                origin_by_slot[dst_slot] = origin_by_slot[src_slot]
+            elif action.kind == "empty":
+                if (
+                    src_slot != dst_slot
+                    or int(working[dst_slot].item()) != action.src_logical
+                    or action.dst_logical != -1
+                ):
+                    raise RuntimeError(
+                        f"HierMoE placement empty action does not match the ordered working layout: {action.format()}."
+                    )
+                working[dst_slot] = -1
+                origin_by_slot[dst_slot] = -1
+            else:
+                raise RuntimeError(f"HierMoE placement plan contains an unknown action kind: {action.kind!r}.")
             committed.append(f"{layer.key}:{action.format()}")
-        if swap_plans:
-            self._execute_swap_plans(swap_plans)
 
         final_layout = torch.tensor(plan.final_layout, dtype=torch.long)
-        for dst_slot in range(int(final_layout.numel())):
-            desired = int(final_layout[dst_slot].item())
-            current = int(working[dst_slot].item())
-            if desired == current:
-                continue
-            dst_rank = dst_slot // layer.num_local_experts
-            if desired < 0:
-                entries = self._slot_op_cover_entries(layer, dst_slot, dst_slot)
-                _zero_slot_entries(entries, dst_rank, self.ep_rank)
-                working[dst_slot] = -1
-                continue
-            sources = torch.nonzero(working == desired, as_tuple=False).flatten()
-            if sources.numel() == 0:
-                raise RuntimeError(f"HierMoE placement plan lost the source copy of logical expert {desired}.")
-            src_slot = int(sources[0].item())
-            src_rank = src_slot // layer.num_local_experts
-            entries = self._slot_op_cover_entries(layer, src_slot, dst_slot)
-            _cover_slot_entries(entries, src_rank, dst_rank, self.ep_rank, self.ep_group)
-            working[dst_slot] = desired
-            committed.append(f"{layer.key}:replica({desired}->{dst_slot})")
-
         if tuple(int(value) for value in working.tolist()) != plan.final_layout:
             raise RuntimeError(f"HierMoE executor diverged from the planner for layer {layer.key}.")
+
+        directed_transfers: list[tuple[int, int]] = []
+        zero_slots: list[int] = []
+        for dst_slot in range(int(final_layout.numel())):
+            desired = int(final_layout[dst_slot].item())
+            initial = int(current_layout[dst_slot].item())
+            if desired == initial:
+                continue
+            if desired < 0:
+                zero_slots.append(dst_slot)
+                continue
+            source_origin = int(origin_by_slot[dst_slot].item())
+            if (
+                source_origin < 0
+                or source_origin >= int(current_layout.numel())
+                or int(current_layout[source_origin].item()) != desired
+            ):
+                raise RuntimeError(
+                    f"HierMoE placement plan has no original state source for logical expert {desired} "
+                    f"at physical slot {dst_slot}."
+                )
+            directed_transfers.append((source_origin, dst_slot))
+        if final_owner_slots:
+            for logical_expert, physical_slot in enumerate(final_owner_slots):
+                if not 0 <= physical_slot < int(working.numel()):
+                    raise RuntimeError(
+                        f"HierMoE placement owner slot {physical_slot} for logical expert {logical_expert} "
+                        "is out of range."
+                    )
+                if int(working[physical_slot].item()) != logical_expert:
+                    raise RuntimeError(
+                        f"HierMoE placement owner slot {physical_slot} does not contain logical expert "
+                        f"{logical_expert}."
+                    )
         if layer.slot_layout_enabled:
-            layer.slot_to_logical = working
-            self._refresh_layer_mapping_from_slots(layer)
-        else:
-            mapping = torch.empty((layer.num_experts,), dtype=torch.long)
-            for physical_slot, logical in enumerate(working.tolist()):
-                mapping[int(logical)] = int(physical_slot)
-            layer.logical_to_physical = mapping
-            layer.refresh_identity()
-            layer.invalidate_cache()
+            working, _ = self._validate_placement_layout(layer, working, final_owner_slots or None)
+        elif quota_policy:
+            raise RuntimeError(f"HierMoE compact placement for {layer.key} cannot install replica quota rows.")
+        quota_policy = self._validate_quota_policy(layer, working, quota_policy)
+
+        grouped_entries: dict[tuple[int, int], list[_CoverTensorEntry]] = defaultdict(list)
+        written_slots: set[int] = set()
+        for _src_slot, dst_slot in directed_transfers:
+            if dst_slot in written_slots:
+                raise RuntimeError(f"HierMoE placement plan writes physical slot {dst_slot} more than once.")
+            written_slots.add(dst_slot)
+        overlapping_zero_slots = written_slots.intersection(zero_slots)
+        if overlapping_zero_slots:
+            slot = min(overlapping_zero_slots)
+            raise RuntimeError(f"HierMoE placement plan both copies into and clears physical slot {slot}.")
+
+        originally_missing_grads = tuple(
+            param for param in (layer.gate_up_proj, layer.down_proj) if getattr(param, "grad", None) is None
+        )
+        with _placement_timing_range(timing_prefix, "transfer"):
+            try:
+                state_tensors = self._slot_op_state_tensors(layer) if directed_transfers or zero_slots else []
+                for src_slot, dst_slot in directed_transfers:
+                    src_rank = src_slot // layer.num_local_experts
+                    dst_rank = dst_slot // layer.num_local_experts
+                    grouped_entries[(src_rank, dst_rank)].extend(
+                        self._slot_op_cover_entries_from_tensors(
+                            state_tensors,
+                            num_local_experts=layer.num_local_experts,
+                            src_slot=src_slot,
+                            dst_slot=dst_slot,
+                        )
+                    )
+                zero_entries = {
+                    dst_slot: self._slot_op_cover_entries_from_tensors(
+                        state_tensors,
+                        num_local_experts=layer.num_local_experts,
+                        src_slot=dst_slot,
+                        dst_slot=dst_slot,
+                    )
+                    for dst_slot in zero_slots
+                }
+                if zero_slots:
+                    _cover_grouped_slot_entries_atomic(
+                        grouped_entries,
+                        self.ep_rank,
+                        self.ep_size,
+                        self.ep_group,
+                        zero_entry_groups=(
+                            (dst_slot // layer.num_local_experts, zero_entries[dst_slot]) for dst_slot in zero_slots
+                        ),
+                    )
+                else:
+                    _cover_grouped_slot_entries_atomic(
+                        grouped_entries,
+                        self.ep_rank,
+                        self.ep_size,
+                        self.ep_group,
+                    )
+            except Exception:
+                for param in originally_missing_grads:
+                    param.grad = None
+                raise
+
+        with _placement_timing_range(timing_prefix, "apply"):
+            if layer.slot_layout_enabled:
+                layer.slot_to_logical = working
+                layer.fixed_r2_layout = False
+                self._refresh_layer_mapping_from_slots(layer, final_owner_slots or None)
+            else:
+                mapping = torch.empty((layer.num_experts,), dtype=torch.long)
+                for physical_slot, logical in enumerate(working.tolist()):
+                    mapping[int(logical)] = int(physical_slot)
+                layer.logical_to_physical = mapping
+                layer.refresh_identity()
+                layer.invalidate_cache()
+            layer.active_quota_policy = quota_policy
         return committed
 
     @staticmethod
@@ -2912,15 +4291,268 @@ class ExpertSwapManager:
         return layout
 
     def _verify_plan_consistency(self, layer: ExpertLayerState, plan: PlacementPlan) -> None:
-        if self.ep_group is None or self.ep_size <= 1:
+        if self.ep_size <= 1:
             return
-        digest = zlib.crc32(repr((plan.actions, plan.final_layout)).encode("utf-8"))
+        if self.ep_group is None:
+            raise RuntimeError("HierMoE placement consistency validation requires an EP process group.")
+        digest = hashlib.sha256(
+            repr(
+                (
+                    plan.algorithm_version,
+                    plan.actions,
+                    plan.initial_layout,
+                    plan.final_layout,
+                    plan.final_owner_slots,
+                    plan.layout_digest,
+                    tuple(int(value) for value in self._layer_layout(layer).tolist()),
+                    tuple(int(value) for value in layer.logical_to_physical.tolist()),
+                )
+            ).encode("utf-8")
+        ).digest()
+        digest_words = tuple(
+            int.from_bytes(digest[offset : offset + 8], "little", signed=True) for offset in range(0, 32, 8)
+        )
         device = _local_tensor_view(layer.gate_up_proj).device
-        local_digest = torch.tensor([digest], dtype=torch.int64, device=device)
-        gathered_digests = torch.empty((self.ep_size,), dtype=torch.int64, device=device)
+        backend = str(dist.get_backend(self.ep_group)).lower().rsplit(".", maxsplit=1)[-1]
+        collective_device = torch.device("cpu") if backend == "gloo" else device
+        local_digest = torch.tensor(digest_words, dtype=torch.int64, device=collective_device)
+        gathered_digests = torch.empty(
+            (self.ep_size * len(digest_words),), dtype=torch.int64, device=collective_device
+        )
         dist.all_gather_into_tensor(gathered_digests, local_digest, group=self.ep_group)
-        if bool((gathered_digests != gathered_digests[0]).any().item()):
+        digest_rows = gathered_digests.view(self.ep_size, len(digest_words))
+        if bool((digest_rows != digest_rows[0]).any().item()):
             raise RuntimeError(f"HierMoE planner produced inconsistent plans for layer {layer.key}.")
+
+
+    @torch.no_grad()
+    def _plan_exact_single_swap_layers(self, layers: list[ExpertLayerState], step: int) -> list[str]:
+        """Plan paper-exact P1 swaps and execute them through the current state migrator."""
+
+        if not layers:
+            return []
+
+        with _full_timing_range("hiermoe_exact_p1_stats"):
+            stats_started = time.perf_counter()
+            local_rows: list[torch.Tensor] = []
+            row_lengths: list[int] = []
+            group_rows: list[list[int]] = []
+            group_mappings: list[list[torch.Tensor]] = []
+            common_device: torch.device | None = None
+
+            for layer in layers:
+                if layer.num_experts > _EXACT_SINGLE_SWAP_MAX_EXPERTS:
+                    raise ValueError(
+                        "hiermoe_exact_p1 supports at most "
+                        f"{_EXACT_SINGLE_SWAP_MAX_EXPERTS} experts per layer, got {layer.num_experts}."
+                    )
+                selected = layer.latest_selected_experts
+                layer_device = (
+                    selected.device
+                    if selected is not None and selected.numel() > 0
+                    else _local_tensor_view(layer.gate_up_proj).device
+                )
+                if common_device is None:
+                    common_device = layer_device
+                elif layer_device != common_device:
+                    raise ValueError("hiermoe_exact_p1 requires all planned layers to reside on one device.")
+
+                if selected is None or selected.numel() == 0:
+                    selected = torch.empty((0, 1), dtype=torch.long, device=layer_device)
+                selected = selected.to(device=layer_device, dtype=torch.long, non_blocking=True)
+                token_expert_hits = _token_expert_hit_matrix(selected, layer.num_experts)
+                logical_to_physical = layer.mapping_for_device(layer_device)
+
+                num_local_experts = max(1, layer.num_experts // self.hierarchy.ep_size)
+                mappings = [torch.div(logical_to_physical, num_local_experts, rounding_mode="floor")]
+                num_group_rows = [self.hierarchy.ep_size]
+                level_shapes = _hierarchy_level_group_shapes(self.hierarchy, layer.num_experts)
+                expected_levels = max(0, max(1, int(self.hierarchy.selected_dim)) - 1)
+                if len(level_shapes) != expected_levels:
+                    raise ValueError("hiermoe_exact_p1 hierarchy is incompatible with the expert count.")
+                for u_i, num_groups in level_shapes:
+                    expert_group_size = max(
+                        1,
+                        layer.num_experts // max(1, self.hierarchy.ep_size // u_i),
+                    )
+                    mappings.append(torch.div(logical_to_physical, expert_group_size, rounding_mode="floor"))
+                    num_group_rows.append(num_groups)
+
+                flat_row = torch.cat(
+                    [
+                        _flatten_exact_single_swap_group_stats(
+                            _exact_single_swap_group_stats(token_expert_hits, group_by_logical, num_groups)
+                        )
+                        for group_by_logical, num_groups in zip(mappings, num_group_rows, strict=True)
+                    ],
+                    dim=0,
+                )
+                local_rows.append(flat_row)
+                row_lengths.append(int(flat_row.numel()))
+                group_rows.append(num_group_rows)
+                group_mappings.append(mappings)
+
+            if common_device is None:
+                return []
+            max_stats = max(row_lengths)
+            stats_bytes = len(layers) * max_stats * torch.tensor([], dtype=torch.float32).element_size()
+            if stats_bytes > _EXACT_SINGLE_SWAP_MAX_STATS_BYTES:
+                raise ValueError(
+                    "hiermoe_exact_p1 statistics exceed the fixed payload limit: "
+                    f"{stats_bytes} > {_EXACT_SINGLE_SWAP_MAX_STATS_BYTES} bytes."
+                )
+            global_stats = torch.zeros((len(layers), max_stats), dtype=torch.float32, device=common_device)
+            for layer_idx, row in enumerate(local_rows):
+                global_stats[layer_idx, : row.numel()] = row
+            stats_ms = (time.perf_counter() - stats_started) * 1000.0
+
+        with _full_timing_range("hiermoe_exact_p1_collective"):
+            collective_started = time.perf_counter()
+            if self.ep_group is not None and self.ep_size > 1:
+                dist.all_reduce(global_stats, op=dist.ReduceOp.SUM, group=self.ep_group)
+            collective_ms = (time.perf_counter() - collective_started) * 1000.0
+
+        with _full_timing_range("hiermoe_exact_p1_score"):
+            score_started = time.perf_counter()
+            decision_rows: list[torch.Tensor] = []
+            candidate_total = 0
+            for layer_idx, layer in enumerate(layers):
+                flat_row = global_stats[layer_idx, : row_lengths[layer_idx]]
+                offset = 0
+                exact_stats: list[_ExactSingleSwapGroupStats] = []
+                for num_groups in group_rows[layer_idx]:
+                    stats, offset = _unpack_exact_single_swap_group_stats(
+                        flat_row,
+                        offset=offset,
+                        num_experts=layer.num_experts,
+                        num_groups=num_groups,
+                    )
+                    exact_stats.append(stats)
+                if offset != row_lengths[layer_idx]:
+                    raise RuntimeError("hiermoe_exact_p1 statistics were unpacked incorrectly.")
+
+                pair_cache_key = (layer.num_experts, common_device)
+                pairs = self._exact_candidate_pair_cache.get(pair_cache_key)
+                if pairs is None:
+                    pairs = _all_candidate_pairs(layer.num_experts, common_device)
+                    self._exact_candidate_pair_cache[pair_cache_key] = pairs
+                current_cost, candidate_costs = _exact_single_swap_costs_from_group_stats(
+                    group_stats=exact_stats,
+                    group_by_logical=group_mappings[layer_idx],
+                    pairs=pairs,
+                    num_experts=layer.num_experts,
+                    hidden_size=layer.latest_hidden_size,
+                    bytes_per_element=layer.latest_bytes_per_element,
+                    hierarchy=self.hierarchy,
+                    perf_model=self.perf_model,
+                    gamma=self.smooth_max_gamma,
+                )
+                candidate_total += int(pairs.shape[0])
+                if candidate_costs.numel() > 0:
+                    candidate_value, best_idx = torch.min(candidate_costs, dim=0)
+                    improved = candidate_value < current_cost
+                    best_value = torch.where(improved, candidate_value, current_cost)
+                    chosen_pair = torch.where(
+                        improved,
+                        pairs[best_idx],
+                        torch.full((2,), -1, dtype=torch.long, device=common_device),
+                    )
+                else:
+                    best_value = current_cost
+                    chosen_pair = torch.full((2,), -1, dtype=torch.long, device=common_device)
+                decision_rows.append(
+                    torch.cat(
+                        (
+                            current_cost.reshape(1),
+                            best_value.reshape(1),
+                            chosen_pair.to(torch.float32),
+                        )
+                    )
+                )
+
+            decisions_cpu = torch.stack(decision_rows, dim=0).detach().to(torch.device("cpu"))
+            selections: list[tuple[ExpertLayerState, float, float, tuple[int, int] | None]] = []
+            accepted = 0
+            for layer, row in zip(layers, decisions_cpu.tolist(), strict=True):
+                current_value, best_value, lhs_value, rhs_value = row
+                lhs, rhs = int(lhs_value), int(rhs_value)
+                chosen_pair = None if lhs < 0 or rhs < 0 else (lhs, rhs)
+                accepted += int(chosen_pair is not None)
+                selections.append((layer, float(current_value), float(best_value), chosen_pair))
+            score_ms = (time.perf_counter() - score_started) * 1000.0
+
+        self._accumulate_metric("hiermoe/exact_p1_stats_ms", stats_ms)
+        self._accumulate_metric("hiermoe/exact_p1_collective_ms", collective_ms)
+        self._accumulate_metric("hiermoe/exact_p1_score_ms", score_ms)
+        self._accumulate_metric("hiermoe/exact_p1_candidate_count", candidate_total)
+        self._accumulate_metric("hiermoe/exact_p1_accepted_count", accepted)
+
+        layer_count = max(1, len(selections))
+        committed: list[str] = []
+        for layer, current_value, best_value, chosen_pair in selections:
+            initial_layout_tensor = self._layer_layout(layer)
+            final_layout_tensor = initial_layout_tensor.clone()
+            actions: tuple[PlacementAction, ...] = ()
+            if chosen_pair is not None:
+                lhs, rhs = chosen_pair
+                src_slot = int(layer.logical_to_physical[lhs].item())
+                dst_slot = int(layer.logical_to_physical[rhs].item())
+                if (
+                    int(initial_layout_tensor[src_slot].item()) != lhs
+                    or int(initial_layout_tensor[dst_slot].item()) != rhs
+                ):
+                    raise RuntimeError(f"hiermoe_exact_p1 layout mismatch for layer {layer.key}.")
+                final_layout_tensor[src_slot], final_layout_tensor[dst_slot] = (
+                    final_layout_tensor[dst_slot].clone(),
+                    final_layout_tensor[src_slot].clone(),
+                )
+                actions = (PlacementAction("swap", src_slot, dst_slot, lhs, rhs),)
+
+            baseline_cost = PlacementCost(
+                communication=current_value,
+                compute=0.0,
+                communication_model_units=current_value,
+                peak_communication_rank=-1,
+                peak_compute_rank=-1,
+                selected_dim=int(self.hierarchy.selected_dim),
+            )
+            final_cost = PlacementCost(
+                communication=best_value,
+                compute=0.0,
+                communication_model_units=best_value,
+                peak_communication_rank=-1,
+                peak_compute_rank=-1,
+                selected_dim=int(self.hierarchy.selected_dim),
+            )
+            initial_layout = tuple(int(value) for value in initial_layout_tensor.tolist())
+            final_layout = tuple(int(value) for value in final_layout_tensor.tolist())
+            plan = PlacementPlan(
+                actions=actions,
+                initial_layout=initial_layout,
+                final_layout=final_layout,
+                baseline_cost=baseline_cost,
+                final_cost=final_cost,
+                swap_rounds=len(actions),
+                replica_rounds=0,
+                planning_ms=(stats_ms + collective_ms + score_ms) / layer_count,
+                route_stats_ms=stats_ms / layer_count,
+                swap_ms=(collective_ms + score_ms) / layer_count,
+                replica_ms=0.0,
+                swap_score_ms=score_ms / layer_count,
+                swap_update_ms=0.0,
+                swap_collective_ms=collective_ms / layer_count,
+                replica_score_ms=0.0,
+                replica_update_ms=0.0,
+                replica_collective_ms=0.0,
+                decision_sync_ms=collective_ms / layer_count,
+                finalization_ms=0.0,
+                algorithm_version=_EXACT_SINGLE_SWAP_ALGORITHM_VERSION,
+                layout_digest=hashlib.sha256(repr(final_layout).encode("utf-8")).hexdigest(),
+            )
+            layer.last_plan = plan
+            self._record_plan_metrics(plan)
+            committed.extend(self._execute_placement_plan(layer, plan, timing_prefix="hiermoe_exact_p1"))
+        return committed
 
     @torch.no_grad()
     def _plan_current_layer(self, layer: ExpertLayerState, step: int) -> list[str]:
@@ -2948,19 +4580,83 @@ class ExpertSwapManager:
             layer.last_plan = plan
             self._record_plan_metrics(plan)
         with _full_timing_range("hiermoe_placement_transfer"):
-            return self._execute_placement_plan(layer, plan)
+            committed = self._execute_placement_plan(layer, plan)
+        if self.expert_swap_mode == "layer" and plan.local_physical_routes is not None:
+            layer.pending_physical_routes = plan.local_physical_routes
+            layer.pending_route_data_ptr = selected.data_ptr()
+        return committed
+
+    @torch.no_grad()
+    def _plan_legacy_batched_layers(self, layers: list[ExpertLayerState]) -> list[str]:
+        from .legacy_batched_selector import LegacyBatchedSelector
+
+        with _full_timing_range("hiermoe_expert_swap_select"):
+            pair_lists = LegacyBatchedSelector(self).select(layers)
+
+        plans: list[_LayerSwapPlan] = []
+        with _full_timing_range("hiermoe_expert_swap_plan"):
+            for layer in layers:
+                for pair in pair_lists.get(layer.key, ()):
+                    plan = self._build_layer_swap_plan(layer.key, pair)
+                    if plan is not None:
+                        plans.append(plan)
+
+        with _full_timing_range("hiermoe_expert_swap_exchange"):
+            self._execute_swap_plans(plans)
+
+        committed: list[str] = []
+        with _full_timing_range("hiermoe_expert_swap_apply"):
+            for plan in plans:
+                layer = self.layers[plan.layer_key]
+                lhs, rhs = plan.logical_lhs, plan.logical_rhs
+                layer.logical_to_physical[lhs], layer.logical_to_physical[rhs] = (
+                    layer.logical_to_physical[rhs].clone(),
+                    layer.logical_to_physical[lhs].clone(),
+                )
+                layer.refresh_identity()
+                layer.invalidate_cache()
+                committed.append(f"{plan.layer_key}:{lhs}<->{rhs}")
+        return committed
 
     @torch.no_grad()
     def maybe_swap(self, step: int) -> str:
         self._begin_metrics_step(step)
-        self.prepare_calibrations(step)
-        if int(step) <= 0 or self.expert_swap_interval <= 0 or int(step) % self.expert_swap_interval != 0:
+        if (
+            self.layers
+            and self.expert_swap_max_pairs_per_layer == 0
+            and self.max_replica_rounds == 0
+            and all(layer.fixed_r2_layout for layer in self.layers.values())
+        ):
             self.latest_pair = "none"
             return self.latest_pair
-        committed: list[str] = []
-        with _full_timing_range("hiermoe_current_route_plan"):
-            for layer_key in sorted(self.layers):
-                committed.extend(self._plan_current_layer(self.layers[layer_key], int(step)))
+
+        if self.expert_swap_selector == "legacy_batched" and self.expert_swap_max_pairs_per_layer <= 0:
+            self.latest_pair = "none"
+            return self.latest_pair
+
+        if self.expert_swap_selector == "hiermoe_exact_p1":
+            if int(step) <= 0 or self.expert_swap_interval <= 0 or int(step) % self.expert_swap_interval != 0:
+                self.latest_pair = "none"
+                return self.latest_pair
+            with _full_timing_range("hiermoe_exact_p1_plan"):
+                layers = [self.layers[layer_key] for layer_key in sorted(self.layers)]
+                committed = self._plan_exact_single_swap_layers(layers, int(step))
+        elif self.expert_swap_selector == "legacy_batched":
+            if int(step) <= 0 or self.expert_swap_interval <= 0 or int(step) % self.expert_swap_interval != 0:
+                self.latest_pair = "none"
+                return self.latest_pair
+            with _full_timing_range("hiermoe_legacy_batched_plan"):
+                layers = [self.layers[layer_key] for layer_key in sorted(self.layers)]
+                committed = self._plan_legacy_batched_layers(layers)
+        else:
+            self.prepare_calibrations(step)
+            if int(step) <= 0 or self.expert_swap_interval <= 0 or int(step) % self.expert_swap_interval != 0:
+                self.latest_pair = "none"
+                return self.latest_pair
+            committed = []
+            with _full_timing_range("hiermoe_current_route_plan"):
+                for layer_key in sorted(self.layers):
+                    committed.extend(self._plan_current_layer(self.layers[layer_key], int(step)))
         self.latest_pair = ",".join(committed) if committed else "none"
         return self.latest_pair
 
@@ -2995,8 +4691,12 @@ class ExpertSwapManager:
         if self._layer_has_accumulated_grad(layer):
             self.latest_pair = "none"
             return self.latest_pair
-        with _full_timing_range("hiermoe_current_route_layer_plan"):
-            committed = self._plan_current_layer(layer, int(step))
+        if self.expert_swap_selector == "hiermoe_exact_p1":
+            with _full_timing_range("hiermoe_exact_p1_layer_plan"):
+                committed = self._plan_exact_single_swap_layers([layer], int(step))
+        else:
+            with _full_timing_range("hiermoe_current_route_layer_plan"):
+                committed = self._plan_current_layer(layer, int(step))
         self.latest_pair = ",".join(committed) if committed else "none"
         return self.latest_pair
 
@@ -3067,7 +4767,7 @@ class ExpertSwapManager:
 
     def state_dict(self) -> dict[str, Any]:
         return {
-            "version": 2,
+            "version": 3,
             "ep_size": self.ep_size,
             "layers": {
                 key: (
@@ -3077,6 +4777,9 @@ class ExpertSwapManager:
                         "num_local_experts": layer.num_local_experts,
                         "logical_to_physical": layer.logical_to_physical.tolist(),
                         "slot_to_logical": layer.slot_to_logical.tolist(),
+                        "quota_algorithm_version": CORE_MOE_ALGORITHM_VERSION,
+                        "quota_layout_crc32": zlib.crc32(repr(tuple(layer.slot_to_logical.tolist())).encode()),
+                        "quota_policy": [entry.as_tuple() for entry in layer.active_quota_policy],
                     }
                     if layer.slot_to_logical is not None
                     else {
@@ -3121,6 +4824,8 @@ class ExpertSwapManager:
         if not self.layers:
             self._pending_state = state_dict
             return
+        staged: dict[str, tuple[torch.Tensor | None, torch.Tensor, tuple[QuotaPolicyEntry, ...]]] = {}
+        incompatible_quota_key: str | None = None
         for key, payload in state_dict.get("layers", {}).items():
             layer = self.layers.get(key)
             if layer is None:
@@ -3134,25 +4839,45 @@ class ExpertSwapManager:
                     raise RuntimeError(
                         f"Checkpoint contains HierMoE slot layout for {key}, but current layer has no redundant slots."
                     )
-                if slot_to_logical.numel() != layer.num_physical_slots:
-                    raise ValueError(
-                        f"HierMoE checkpoint slot layout for {key} has {slot_to_logical.numel()} slots, "
-                        f"expected {layer.num_physical_slots}."
-                    )
-                active = slot_to_logical[slot_to_logical >= 0]
-                counts = (
-                    torch.bincount(active, minlength=layer.num_experts)
-                    if active.numel()
-                    else torch.zeros((layer.num_experts,), dtype=torch.long)
+                slot_to_logical, _ = self._validate_placement_layout(layer, slot_to_logical)
+                checkpoint_owners = payload.get("logical_to_physical")
+                if checkpoint_owners is None:
+                    derived_owners: list[int] = []
+                    for logical_expert in range(layer.num_experts):
+                        slots = torch.nonzero(slot_to_logical == logical_expert, as_tuple=False).flatten().tolist()
+                        canonical = (
+                            -1
+                            if layer.canonical_physical_slots is None
+                            else int(layer.canonical_physical_slots[logical_expert].item())
+                        )
+                        derived_owners.append(canonical if canonical in slots else int(slots[0]))
+                    checkpoint_owners = derived_owners
+                slot_to_logical, owner_mapping = self._validate_placement_layout(
+                    layer,
+                    slot_to_logical,
+                    checkpoint_owners,
                 )
-                if torch.any(counts <= 0):
-                    raise ValueError(f"HierMoE checkpoint slot layout for {key} drops at least one logical expert.")
-                if not self._slot_layout_is_device_unique(layer, slot_to_logical):
-                    raise ValueError(f"HierMoE checkpoint slot layout for {key} duplicates an expert on one device.")
-                layer.slot_to_logical = slot_to_logical
-                self._refresh_layer_mapping_from_slots(layer)
+                assert owner_mapping is not None
+                policy_version = payload.get("quota_algorithm_version")
+                raw_policy = payload.get("quota_policy", ())
+                if raw_policy and policy_version != CORE_MOE_ALGORITHM_VERSION:
+                    incompatible_quota_key = incompatible_quota_key or key
+                    quota_policy = ()
+                else:
+                    quota_policy = tuple(QuotaPolicyEntry.from_tuple(row) for row in raw_policy)
+                expected_crc = payload.get("quota_layout_crc32")
+                actual_crc = zlib.crc32(repr(tuple(slot_to_logical.tolist())).encode())
+                if expected_crc is not None and int(expected_crc) != actual_crc:
+                    raise ValueError(f"HierMoE checkpoint quota policy for {key} does not match its slot layout.")
+                quota_policy = self._validate_quota_policy(layer, slot_to_logical, quota_policy)
+                staged[key] = (slot_to_logical, owner_mapping, quota_policy)
                 continue
 
+            if layer.slot_to_logical is not None:
+                raise RuntimeError(
+                    f"Checkpoint contains a compact HierMoE layout for {key}, "
+                    "but the current layer reserves redundant slots."
+                )
             mapping = torch.tensor(payload["logical_to_physical"], dtype=torch.long)
             if mapping.numel() != layer.num_experts:
                 raise ValueError(
@@ -3161,6 +4886,53 @@ class ExpertSwapManager:
                 )
             if sorted(mapping.tolist()) != list(range(layer.num_experts)):
                 raise ValueError(f"HierMoE checkpoint placement for {key} is not a valid permutation.")
-            layer.logical_to_physical = mapping
-            layer.refresh_identity()
-            layer.invalidate_cache()
+            staged[key] = (None, mapping, ())
+
+        snapshots = {
+            key: (
+                None if self.layers[key].slot_to_logical is None else self.layers[key].slot_to_logical.clone(),
+                self.layers[key].logical_to_physical.clone(),
+                self.layers[key].active_quota_policy,
+                self.layers[key].pending_physical_routes,
+                self.layers[key].pending_route_data_ptr,
+                self.layers[key].fixed_r2_layout,
+            )
+            for key in staged
+        }
+        try:
+            for key, (slot_to_logical, owner_mapping, quota_policy) in staged.items():
+                layer = self.layers[key]
+                layer.slot_to_logical = None if slot_to_logical is None else slot_to_logical.clone()
+                layer.fixed_r2_layout = False
+                layer.logical_to_physical = owner_mapping.clone()
+                layer.active_quota_policy = quota_policy
+                layer.pending_physical_routes = None
+                layer.pending_route_data_ptr = 0
+                layer.refresh_identity()
+                layer.invalidate_cache()
+        except Exception:
+            for key, (
+                slot_to_logical,
+                owner_mapping,
+                quota_policy,
+                pending_routes,
+                pending_data_ptr,
+                fixed_r2_layout,
+            ) in snapshots.items():
+                layer = self.layers[key]
+                layer.slot_to_logical = slot_to_logical
+                layer.logical_to_physical = owner_mapping
+                layer.active_quota_policy = quota_policy
+                layer.pending_physical_routes = pending_routes
+                layer.pending_route_data_ptr = pending_data_ptr
+                layer.fixed_r2_layout = fixed_r2_layout
+                layer.refresh_identity()
+                layer.invalidate_cache()
+            raise
+        if incompatible_quota_key is not None:
+            logger.warning(
+                "HierMoE checkpoint quota policy for %s uses a version other than %r; "
+                "restoring expert layouts and clearing all incompatible quota policies.",
+                incompatible_quota_key,
+                CORE_MOE_ALGORITHM_VERSION,
+            )

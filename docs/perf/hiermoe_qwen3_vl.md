@@ -45,6 +45,52 @@ bash scripts/profile/run_qwen3_vl_30b_full_ep32_4node_light_profile_100step_npu.
   --train.hiermoe.expert_swap true
 ```
 
+### Expert-swap selector
+
+`train.hiermoe.expert_swap_selector` selects the P1 implementation:
+
+- `current_joint` (default) keeps the current-route communication-plus-compute planner.
+- `hiermoe_exact_p1` evaluates every expert pair with the paper-exact,
+  duplicate-free hierarchical communication objective, and applies the globally
+  best pair only when its cost is strictly lower.
+- `legacy_batched` restores the historical approximate selector: P1 batches
+  fast-2D/fast-hierarchy statistics across all MoE layers, while P4 gathers one
+  compact route-summary batch and selects up to four disjoint pairs locally.
+
+The exact selector batches additive route statistics for all registered MoE
+layers into one EP all-reduce per swap boundary. It is intentionally limited to
+`expert_swap_mode=step`, `expert_swap_max_pairs_per_layer=1`, no redundant
+slots, at most 256 experts per layer, and at most 64 MiB of packed statistics.
+These constraints fail fast instead of silently changing the P1 algorithm.
+
+The profile launcher exposes the selector as
+`HIERMOE_EXPERT_SWAP_SELECTOR`. For a direct four-node P1 comparison with the
+existing runner, use:
+
+```bash
+E2E_VARIANT=p1_current RUN_SUFFIX=<tag> \
+  bash /home/tzq/npu_profile_outputs/hiermoe_exact_p1_optional_20260721/run_p1_e2e_4node.sh
+E2E_VARIANT=p1_exact RUN_SUFFIX=<tag> \
+  bash /home/tzq/npu_profile_outputs/hiermoe_exact_p1_optional_20260721/run_p1_e2e_4node.sh
+E2E_VARIANT=p1_legacy RUN_SUFFIX=<tag> \
+  bash /home/tzq/npu_profile_outputs/hiermoe_exact_p1_optional_20260721/run_p1_e2e_4node.sh
+E2E_VARIANT=p4_legacy RUN_SUFFIX=<tag> \
+  bash /home/tzq/npu_profile_outputs/hiermoe_exact_p1_optional_20260721/run_p1_e2e_4node.sh
+```
+
+The P1 variants use one swap pair and `p4_legacy` uses four; all use no
+redundant slots and the full ShareGPT4V dataset. The legacy selector requires
+`expert_swap_mode=step`. The runner defaults to six steps; set
+`MAX_STEPS_OVERRIDE=100` for a longer throughput comparison. Exact-selector metrics are logged under
+`hiermoe/exact_p1_*`, including statistics, collective and scoring time,
+candidate count, and accepted count.
+
+The full dataset is physically split into 16 JSON-array shards at
+`sharegpt4v_instruct_gpt4-vision_cap100k_coco_abs_share_full_shards`. The NPU
+launcher defaults to `DATA_NUM_WORKERS=4` and `DATA_PREFETCH_FACTOR=2`, so the
+datasets runtime no longer caps the loader to one worker because of a
+single-file dataset. Both values and `DATA_PATH` remain environment overrides.
+
 Expert Swap is implemented for `ep_fsdp_size=1`, where EP partitions complete
 experts and each EP rank owns whole local expert slots. This matches the
 4-node Qwen3-VL profile setting `DP_SHARD_SIZE=32` and `EP_SIZE=32`.

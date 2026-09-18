@@ -21,7 +21,7 @@ import torch.distributed as dist
 from ....utils import logging
 from .expert_swap import ExpertSwapManager, expand_redundant_expert_slots
 from .metrics import peek_hiermoe_metrics
-from .perf_model import HierMoEPerfModel
+from .perf_model import HierMoEPerfModel, fit_perf_model_on_startup
 from .topology import Hierarchy, infer_hierarchy
 
 
@@ -45,6 +45,8 @@ class HierMoEState:
     hierarchy: Hierarchy
     perf_model: HierMoEPerfModel
     active: bool
+    planner_route_sample_size: int = 1024
+    expert_swap_selector: str = "current_joint"
     activation_checkpointing_enabled: bool = False
     placement_mapping_enabled: bool = True
     expert_swap_manager: ExpertSwapManager | None = None
@@ -96,11 +98,15 @@ def configure_hiermoe(
     if config.enable and ep_size <= 1:
         logger.warning_rank0("HierMoE is enabled but EP size is <= 1; falling back to the original MoE path.")
 
-    if config.enable and config.fit_perf_model_on_startup:
-        raise NotImplementedError(
-            "train.hiermoe.fit_perf_model_on_startup=true is reserved for startup alpha/beta fitting, "
-            "which is not implemented. Provide train.hiermoe.perf_model_path or use the default model."
+    if config.enable and config.fit_perf_model_on_startup and ep_size > 1:
+        if ep_group is None:
+            raise RuntimeError("HierMoE startup performance fitting requires the EP process group.")
+        perf_model = fit_perf_model_on_startup(
+            perf_model,
+            group=ep_group,
+            local_world_size=hierarchy.local_world_size,
         )
+        logger.info_rank0("HierMoE startup performance fitting completed: %s", perf_model.to_payload())
 
     if active and placement_enabled and int(ep_fsdp_size) != 1:
         raise NotImplementedError(
@@ -130,10 +136,13 @@ def configure_hiermoe(
             hierarchy=hierarchy,
             perf_model=perf_model,
             expert_swap_mode=str(config.expert_swap_mode),
+            expert_swap_selector=str(config.expert_swap_selector),
             activation_checkpointing_enabled=activation_checkpointing_enabled,
             gradient_bytes_per_element=gradient_bytes_per_element,
             configured_max_replica_rounds=configured_replica_rounds,
             replica_slot_capacity=int(config.redundant_slot_increment_per_device) * ep_size,
+            planner_route_sample_size=int(config.planner_route_sample_size),
+            debug_validate=bool(config.debug_validate),
         )
 
     _STATE = HierMoEState(
@@ -155,13 +164,17 @@ def configure_hiermoe(
         perf_model=perf_model,
         activation_checkpointing_enabled=bool(activation_checkpointing_enabled),
         active=active,
+        planner_route_sample_size=int(config.planner_route_sample_size),
+        expert_swap_selector=str(config.expert_swap_selector),
         expert_swap_manager=expert_swap_manager,
     )
     if config.enable:
         logger.info_rank0(
             "HierMoE configured: active=%s ep_size=%s hierarchy=%s perf_model_source=%s expert_swap=%s "
-            "expert_swap_max_pairs_per_layer=%s expert_swap_mode=%s redundant_slot_increment_per_device=%s "
-            "max_slot_op_search_rounds=%s replica_slot_capacity=%s max_replica_rounds=%s",
+            "expert_swap_max_pairs_per_layer=%s expert_swap_mode=%s expert_swap_selector=%s "
+            "redundant_slot_increment_per_device=%s "
+            "max_slot_op_search_rounds=%s replica_slot_capacity=%s max_replica_rounds=%s "
+            "planner_route_sample_size=%s runtime_cost_model=%s",
             active,
             ep_size,
             hierarchy.group_sizes,
@@ -169,11 +182,21 @@ def configure_hiermoe(
             placement_enabled,
             config.expert_swap_max_pairs_per_layer,
             config.expert_swap_mode,
+            config.expert_swap_selector,
             config.redundant_slot_increment_per_device,
             config.max_slot_op_search_rounds,
             int(config.redundant_slot_increment_per_device) * ep_size,
             max_replica_rounds,
+            config.planner_route_sample_size,
+            perf_model.runtime_cost_status,
         )
+        if placement_enabled and not perf_model.has_runtime_placement_costs:
+            logger.warning_rank0(
+                "HierMoE performance model %s does not contain state-migration and redundant-gradient-sync "
+                "coefficients; CoRe-MoE placement will use explicitly marked fallback coefficients. Formal "
+                "performance validation requires a schema-v2 model with both sections.",
+                perf_model.source,
+            )
     return _STATE
 
 

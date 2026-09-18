@@ -9,7 +9,7 @@ cd "${REPO_ROOT}"
 RUN_NAME=${RUN_NAME:-qwen3vl_a3b_npu_ep32_profile_4step_$(date +%Y%m%d_%H%M%S)}
 RUN_ROOT=${RUN_ROOT:-"${REPO_ROOT}/pretrain_runs/${RUN_NAME}"}
 MODEL_PATH=${MODEL_PATH:-/workspace/model/Qwen3-VL-30B-A3B-Instruct}
-DATA_PATH=${DATA_PATH:-/workspace/dataset/ShareGPT4V/sharegpt4v_instruct_gpt4-vision_cap100k_coco_abs_share.json}
+DATA_PATH=${DATA_PATH:-/workspace/dataset/ShareGPT4V/sharegpt4v_instruct_gpt4-vision_cap100k_coco_abs_share_full_shards}
 
 NNODES=${NNODES:-4}
 NODE_RANK=${NODE_RANK:?NODE_RANK must be set to 0, 1, 2, or 3}
@@ -22,7 +22,8 @@ MAX_STEPS=${MAX_STEPS:-4}
 MICRO_BATCH_SIZE=${MICRO_BATCH_SIZE:-1}
 GLOBAL_BATCH_SIZE=${GLOBAL_BATCH_SIZE:-32}
 MAX_SEQ_LEN=${MAX_SEQ_LEN:-4096}
-DATA_NUM_WORKERS=${DATA_NUM_WORKERS:-2}
+DATA_NUM_WORKERS=${DATA_NUM_WORKERS:-4}
+DATA_PREFETCH_FACTOR=${DATA_PREFETCH_FACTOR:-2}
 DP_REPLICATE_SIZE=${DP_REPLICATE_SIZE:-1}
 DP_SHARD_SIZE=${DP_SHARD_SIZE:-${TOTAL_PROCS}}
 EP_SIZE=${EP_SIZE:-32}
@@ -83,6 +84,8 @@ MAX_STEPS=${MAX_STEPS}
 MICRO_BATCH_SIZE=${MICRO_BATCH_SIZE}
 GLOBAL_BATCH_SIZE=${GLOBAL_BATCH_SIZE}
 MAX_SEQ_LEN=${MAX_SEQ_LEN}
+DATA_NUM_WORKERS=${DATA_NUM_WORKERS}
+DATA_PREFETCH_FACTOR=${DATA_PREFETCH_FACTOR}
 DP_REPLICATE_SIZE=${DP_REPLICATE_SIZE}
 DP_SHARD_SIZE=${DP_SHARD_SIZE}
 EP_SIZE=${EP_SIZE}
@@ -139,6 +142,7 @@ torchrun \
     --data.datasets_type iterable \
     --data.source_name sharegpt4v_sft \
     --data.dataloader.num_workers "${DATA_NUM_WORKERS}" \
+    --data.dataloader.prefetch_factor "${DATA_PREFETCH_FACTOR}" \
     --data.max_seq_len "${MAX_SEQ_LEN}" \
     --train.micro_batch_size "${MICRO_BATCH_SIZE}" \
     --train.global_batch_size "${GLOBAL_BATCH_SIZE}" \

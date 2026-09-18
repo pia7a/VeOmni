@@ -17,6 +17,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
+from veomni.distributed.moe.hiermoe.core_planner import CoReMoEPlanner
 from veomni.distributed.moe.hiermoe.oracle import load_route_snapshot
 from veomni.distributed.moe.hiermoe.perf_model import HierMoEPerfModel
 from veomni.distributed.moe.hiermoe.planner import CurrentRoutePlanner
@@ -44,6 +45,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--configs", nargs="+", choices=tuple(_CONFIGS), default=list(_CONFIGS))
     parser.add_argument("--warmup", type=int, default=8)
     parser.add_argument("--iterations", type=int, default=20)
+    parser.add_argument("--planner", choices=("legacy", "core"), default="legacy")
+    parser.add_argument("--route-sample-size", type=int, default=1024)
     parser.add_argument(
         "--stress", action="store_true", help="Also benchmark a top-k 8 route accepting near-capacity replicas."
     )
@@ -138,6 +141,8 @@ def _benchmark_config(
     iterations: int,
     device: torch.device,
     record_device_timing: bool,
+    planner_kind: str,
+    route_sample_size: int,
 ) -> dict[str, object]:
     ep_size = hierarchy.ep_size
     slots_per_rank = num_experts // ep_size + slots_per_rank_increment
@@ -149,17 +154,37 @@ def _benchmark_config(
     def reducer(tensor: torch.Tensor) -> None:
         dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
 
-    planner = CurrentRoutePlanner(
-        hierarchy=hierarchy,
-        perf_model=HierMoEPerfModel.default(),
-        hidden_size=hidden_size,
-        bytes_per_element=bytes_per_element,
-        slots_per_rank=slots_per_rank,
-        communication_scale=communication_scale,
-        forward_compute_per_assignment=compute_scale,
-        reducer=reducer,
-        record_device_timing=record_device_timing,
-    )
+    def gather_fixed(tensor: torch.Tensor) -> torch.Tensor:
+        gathered = torch.empty((ep_size, tensor.numel()), dtype=tensor.dtype, device=tensor.device)
+        dist.all_gather_into_tensor(gathered, tensor)
+        return gathered
+
+    if planner_kind == "core":
+        planner = CoReMoEPlanner(
+            hierarchy=hierarchy,
+            perf_model=HierMoEPerfModel.default(),
+            hidden_size=hidden_size,
+            bytes_per_element=bytes_per_element,
+            slots_per_rank=slots_per_rank,
+            communication_scale=communication_scale,
+            forward_compute_per_assignment=compute_scale,
+            reducer=reducer,
+            gather_fixed=gather_fixed,
+            route_sample_size=route_sample_size,
+            record_device_timing=record_device_timing,
+        )
+    else:
+        planner = CurrentRoutePlanner(
+            hierarchy=hierarchy,
+            perf_model=HierMoEPerfModel.default(),
+            hidden_size=hidden_size,
+            bytes_per_element=bytes_per_element,
+            slots_per_rank=slots_per_rank,
+            communication_scale=communication_scale,
+            forward_compute_per_assignment=compute_scale,
+            reducer=reducer,
+            record_device_timing=record_device_timing,
+        )
     max_replicas = slots_per_rank_increment * ep_size
     metric_names = (
         "planning_ms",
@@ -312,6 +337,8 @@ def main() -> None:
             iterations=args.iterations,
             device=device,
             record_device_timing=args.device_timing,
+            planner_kind=args.planner,
+            route_sample_size=args.route_sample_size,
         )
     if args.stress or args.stress_only:
         local_experts = torch.arange(rank * 8, rank * 8 + 8, dtype=torch.long)
@@ -337,12 +364,16 @@ def main() -> None:
             iterations=args.iterations,
             device=device,
             record_device_timing=args.device_timing,
+            planner_kind=args.planner,
+            route_sample_size=args.route_sample_size,
         )
     output = {
         "snapshot": str(args.snapshot),
         "world_size": world_size,
         "warmup": args.warmup,
         "iterations": args.iterations,
+        "planner": args.planner,
+        "route_sample_size": args.route_sample_size,
         "configs": configs,
     }
     if rank == 0:

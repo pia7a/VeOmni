@@ -44,6 +44,7 @@ train:
     expert_swap: true
     expert_swap_interval: 1
     expert_swap_max_pairs_per_layer: 1
+    expert_swap_selector: current_joint
     expert_swap_mode: step
     use_from_step: 0
     topology: auto
