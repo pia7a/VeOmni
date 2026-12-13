@@ -585,6 +585,13 @@ def get_hiermoe_redundant_grad_norm_masks() -> dict[int, Any]:
     return state.expert_swap_manager.redundant_grad_norm_masks()
 
 
+def get_hiermoe_redundant_grad_norm_device_masks() -> dict[int, Any]:
+    state = _STATE
+    if state is None or state.expert_swap_manager is None:
+        return {}
+    return state.expert_swap_manager.redundant_grad_norm_device_masks()
+
+
 def get_hiermoe_expert_layer_key(module: Any) -> str | None:
     state = _STATE
     if state is None or state.expert_swap_manager is None:

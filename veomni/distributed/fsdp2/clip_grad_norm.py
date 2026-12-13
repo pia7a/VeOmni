@@ -47,6 +47,38 @@ def clip_grad_norm(
     return grad_norm
 
 
+def _active_redundant_grad_row_masks() -> dict[int, tuple[bool, bool, torch.Tensor] | torch.Tensor]:
+    from ..moe.hiermoe import (
+        get_hiermoe_redundant_grad_norm_device_masks,
+        get_hiermoe_redundant_grad_norm_masks,
+    )
+
+    device_masks = get_hiermoe_redundant_grad_norm_device_masks()
+    if device_masks:
+        return device_masks
+    return get_hiermoe_redundant_grad_norm_masks()
+
+
+def _resolve_grad_row_mask(
+    mask_entry: tuple[bool, bool, torch.Tensor] | torch.Tensor,
+    device: torch.device,
+) -> tuple[bool, bool, torch.Tensor]:
+    if isinstance(mask_entry, tuple):
+        has_any, has_all, mask_f32 = mask_entry
+        if mask_f32.device != device:
+            mask_f32 = mask_f32.to(device=device, dtype=torch.float32, non_blocking=True)
+        return has_any, has_all, mask_f32
+    mask_detached = mask_entry.detach()
+    has_any = bool(mask_detached.any().item())
+    has_all = bool(mask_detached.all().item())
+    mask_f32 = (
+        mask_detached.to(device=device, dtype=torch.float32)
+        if (has_any and not has_all)
+        else mask_detached
+    )
+    return has_any, has_all, mask_f32
+
+
 def _fsdp_grad_norm_reduce_groups(ps) -> List[tuple[str, dist.ProcessGroup | None]]:
     """Return process groups that own distinct FSDP gradient shards."""
     if ps.dp_mode != "fsdp2":
@@ -69,10 +101,12 @@ def _cpu_offload_fsdp2_clip_grad_norm(
 ) -> torch.Tensor:
     ps = get_parallel_state()
     params = [p for p in model.parameters() if p.grad is not None]
+    grad_row_masks = _active_redundant_grad_row_masks()
     total_norm_or_pth_sum = _fsdp2_reduce_group(
         params=params,
         norm_type=norm_type,
         reduce_groups=_fsdp_grad_norm_reduce_groups(ps),
+        grad_row_masks=grad_row_masks or None,
     )
     total_norm = _finalize_total_norm(total_norm_or_pth_sum, norm_type)
     _raise_if_nonfinite(total_norm, norm_type, error_if_nonfinite)
@@ -97,6 +131,7 @@ def extra_parallel_fsdp2_clip_grad_norm(
     - Use a single global clip coefficient for both groups.
     """
     ps = get_parallel_state()
+    grad_row_masks = _active_redundant_grad_row_masks() or None
     extra_parallel_group = {
         para: ps.extra_parallel_group(para) if ps.extra_parallel_enabled(para) else None
         for para in ps.extra_parallel_names
@@ -147,6 +182,7 @@ def extra_parallel_fsdp2_clip_grad_norm(
         params=non_extra_parallel_params,
         norm_type=norm_type,
         reduce_groups=_fsdp_grad_norm_reduce_groups(ps),
+        grad_row_masks=grad_row_masks,
     )
     logger.debug_rank0(f"non_extra_parallel total grad norm: {non_extra_parallel_total}")
 
@@ -169,6 +205,7 @@ def extra_parallel_fsdp2_clip_grad_norm(
                     (f"{para}_fsdp", extra_parallel_fsdp_group[para]),
                     (f"{para}", extra_parallel_group[para]),
                 ],
+                grad_row_masks=grad_row_masks,
             )
             extra_parallel_total[para] = para_total
             logger.debug_rank0(f"{para} total grad norm: {para_total}")
@@ -189,6 +226,7 @@ def extra_parallel_fsdp2_clip_grad_norm(
                 reduce_groups=[
                     (f"{para}_fsdp", extra_parallel_fsdp_group[para]),
                 ],
+                grad_row_masks=grad_row_masks,
             )
             extra_parallel_replicated_total[para] = para_total
             logger.debug_rank0(f"{para} replicated total grad norm: {para_total}")
@@ -243,8 +281,12 @@ def _raise_if_nonfinite(total_norm: torch.Tensor, norm_type: float, error_if_non
         )
 
 
-def _local_pth_sum(params: List[torch.nn.Parameter], p: float) -> torch.Tensor:
-    """Compute the local p-th norm sum without materializing fp32 gradients."""
+def _local_pth_sum(
+    params: List[torch.nn.Parameter],
+    p: float,
+    grad_row_masks: dict[int, tuple[bool, bool, torch.Tensor] | torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Compute the local p-th norm sum, deduplicating non-canonical expert replicas when masked."""
     reduce_device = torch.device(get_device_type())
     res = torch.tensor(0.0, device=reduce_device, dtype=torch.float32)
 
@@ -256,6 +298,30 @@ def _local_pth_sum(params: List[torch.nn.Parameter], p: float) -> torch.Tensor:
             if isinstance(g, DTensor):
                 g = g.to_local()
             g = g.detach()
+
+            mask_entry = None if grad_row_masks is None else grad_row_masks.get(id(param))
+            if mask_entry is not None:
+                has_any, has_all, mask_f32 = _resolve_grad_row_mask(mask_entry, g.device)
+                if g.ndim == 0 or int(mask_f32.numel()) != int(g.shape[0]):
+                    raise RuntimeError(
+                        "HierMoE gradient-norm mask does not match the local expert-slot dimension: "
+                        f"mask=({int(mask_f32.numel())},), grad={tuple(g.shape)}."
+                    )
+                if not has_any:
+                    continue
+                if not has_all:
+                    # Static-shape per-slot FP32 row reduction avoids dynamic-shape slicing
+                    # and multi-dim vector_norm stalls on Ascend NPU while releasing the
+                    # single-parameter FP32 buffer immediately.
+                    g_rows = g.reshape(int(g.shape[0]), -1).to(torch.float32)
+                    if p == 2.0:
+                        row_pth = torch.sum(torch.square(g_rows), dim=1)
+                    else:
+                        row_pth = torch.sum(torch.pow(torch.abs(g_rows), p), dim=1)
+                    del g_rows
+                    res = res + torch.sum(row_pth * mask_f32).to(device=reduce_device, dtype=torch.float32)
+                    continue
+
             # ``dtype`` controls accumulation inside the reduction kernel. In
             # contrast, ``g.to(float32)`` creates a full-size temporary, which
             # can exceed the remaining VRAM for multi-billion-element experts.
@@ -270,21 +336,39 @@ def _local_pth_sum(params: List[torch.nn.Parameter], p: float) -> torch.Tensor:
     return res
 
 
-def _local_max(params: List[torch.nn.Parameter]) -> torch.Tensor:
+def _local_max(
+    params: List[torch.nn.Parameter],
+    grad_row_masks: dict[int, tuple[bool, bool, torch.Tensor] | torch.Tensor] | None = None,
+) -> torch.Tensor:
     reduce_device = torch.device(get_device_type())
     mx = None
-    for q in params:
-        g = q.grad
-        if g is None:
-            continue
-        if isinstance(g, DTensor):
-            g_local = g.to_local()
-        else:
-            g_local = g
-        if mx is None:
-            mx = torch.tensor(0.0, device=reduce_device, dtype=torch.float32)
-        gn = torch.max(torch.abs(g_local.detach().to(torch.float32)))
-        mx = torch.maximum(mx, gn.to(reduce_device))
+    with torch.no_grad():
+        for q in params:
+            g = q.grad
+            if g is None:
+                continue
+            g_local = g.to_local() if isinstance(g, DTensor) else g
+            g_local = g_local.detach()
+            mask_entry = None if grad_row_masks is None else grad_row_masks.get(id(q))
+            if mask_entry is not None:
+                has_any, has_all, mask_f32 = _resolve_grad_row_mask(mask_entry, g_local.device)
+                if g_local.ndim == 0 or int(mask_f32.numel()) != int(g_local.shape[0]):
+                    raise RuntimeError(
+                        "HierMoE gradient-norm mask does not match the local expert-slot dimension: "
+                        f"mask=({int(mask_f32.numel())},), grad={tuple(g_local.shape)}."
+                    )
+                if not has_any:
+                    continue
+                if not has_all:
+                    row_max = torch.amax(torch.abs(g_local.reshape(int(g_local.shape[0]), -1)), dim=1).to(torch.float32)
+                    gn = torch.max(row_max * mask_f32)
+                else:
+                    gn = torch.max(torch.abs(g_local)).to(torch.float32)
+            else:
+                gn = torch.max(torch.abs(g_local)).to(torch.float32)
+            if mx is None:
+                mx = torch.tensor(0.0, device=reduce_device, dtype=torch.float32)
+            mx = torch.maximum(mx, gn.to(reduce_device))
     if mx is None:
         mx = torch.tensor(0.0, device=reduce_device, dtype=torch.float32)
     return mx
@@ -294,6 +378,7 @@ def _fsdp2_reduce_group(
     params: List[torch.nn.Parameter],
     norm_type: float,
     reduce_groups: List[tuple[str, dist.ProcessGroup | None]],
+    grad_row_masks: dict[int, tuple[bool, bool, torch.Tensor] | torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Compute local group statistic and reduce over provided groups.
 
@@ -301,14 +386,14 @@ def _fsdp2_reduce_group(
     For inf, returns the globally-reduced max.
     """
     if math.isinf(norm_type):
-        val = _local_max(params)
+        val = _local_max(params, grad_row_masks=grad_row_masks)
         for _, group in reduce_groups:
             if group is not None:
                 dist.all_reduce(val, op=dist.ReduceOp.MAX, group=group)
         return val
     else:
         p = float(norm_type)
-        val = _local_pth_sum(params, p)
+        val = _local_pth_sum(params, p, grad_row_masks=grad_row_masks)
         logger.debug_rank0(f"local total grad norm: {val}. ProcessGroups to sum {reduce_groups}")
         for name, group in reduce_groups:
             if group is not None:

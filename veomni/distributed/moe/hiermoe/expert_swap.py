@@ -503,6 +503,9 @@ class ExpertLayerState:
     )
     _redundant_copy_groups_cache: tuple[tuple[int, tuple[int, ...]], ...] | None = None
     _replica_grad_schedule_cache: _ReplicaGradSchedule | None = None
+    _grad_norm_cpu_mask_cache: torch.Tensor | None = None
+    _grad_norm_device_mask_cache: dict[torch.device, tuple[bool, bool, torch.Tensor]] = field(default_factory=dict)
+    _cache_generation: int = 0
     placement_version: int = 0
     pending_timing: _PendingLayerTiming | None = None
     cost_model_timings: list[_CostModelTiming] = field(default_factory=list)
@@ -525,8 +528,42 @@ class ExpertLayerState:
         self._device_source_mapping_cache.clear()
         self._device_slot_layout_cache.clear()
         self._device_redundant_groups_cache.clear()
+        self._grad_norm_device_mask_cache.clear()
+        self._grad_norm_cpu_mask_cache = None
         self._redundant_copy_groups_cache = None
         self._replica_grad_schedule_cache = None
+        self._cache_generation += 1
+
+    def grad_norm_owner_mask_cpu(self, ep_rank: int) -> torch.Tensor:
+        cached = self._grad_norm_cpu_mask_cache
+        if cached is not None:
+            return cached
+        local_slots = int(self.num_local_experts)
+        start_slot = int(ep_rank) * local_slots
+        end_slot = start_slot + local_slots
+        owners = self.logical_to_physical.detach().cpu()
+        local_owners = owners[(owners >= start_slot) & (owners < end_slot)] - start_slot
+        mask = torch.zeros((local_slots,), dtype=torch.bool)
+        if local_owners.numel() > 0:
+            mask[local_owners] = True
+        self._grad_norm_cpu_mask_cache = mask
+        return mask
+
+    def grad_norm_owner_mask_for_device(
+        self,
+        device: torch.device,
+        ep_rank: int,
+    ) -> tuple[bool, bool, torch.Tensor]:
+        cached = self._grad_norm_device_mask_cache.get(device)
+        if cached is not None:
+            return cached
+        mask_cpu = self.grad_norm_owner_mask_cpu(ep_rank)
+        has_any = bool(mask_cpu.any().item())
+        has_all = bool(mask_cpu.all().item())
+        mask_f32 = mask_cpu.to(device=device, dtype=torch.float32, non_blocking=True)
+        cached = (has_any, has_all, mask_f32)
+        self._grad_norm_device_mask_cache[device] = cached
+        return cached
 
     def refresh_identity(self) -> None:
         if self.slot_to_logical is not None:
@@ -3182,6 +3219,8 @@ class ExpertSwapManager:
         self.layers: dict[str, ExpertLayerState] = {}
         self.module_id_to_key: dict[int, str] = {}
         self.param_id_to_key: dict[int, str] = {}
+        self._grad_norm_device_masks_key: tuple[tuple[int, int], ...] | None = None
+        self._grad_norm_device_masks_cache: dict[int, tuple[bool, bool, torch.Tensor]] | None = None
         self.optimizer: Any = None
         self._optimizer_param_bindings: dict[int, tuple[_OptimizerParamBinding, ...]] = {}
         # Replica-gradient waves are executed layer by layer and synchronously
@@ -7370,17 +7409,32 @@ class ExpertSwapManager:
                 self._accumulate_metric("hiermoe/pipeline_grad_sync_deadline_miss", 1)
 
     def redundant_grad_norm_masks(self) -> dict[int, torch.Tensor]:
+        if self.redundant_slot_increment_per_device <= 0 or not self.layers:
+            return {}
         masks: dict[int, torch.Tensor] = {}
         for layer in self.layers.values():
-            if not layer.slot_layout_enabled or not layer.redundant_copy_groups():
+            if not layer.slot_layout_enabled:
                 continue
-            mask = torch.zeros((layer.num_local_experts,), dtype=torch.bool)
-            for physical_slot in layer.logical_to_physical.tolist():
-                rank, local_slot = divmod(int(physical_slot), layer.num_local_experts)
-                if rank == self.ep_rank:
-                    mask[local_slot] = True
+            mask = layer.grad_norm_owner_mask_cpu(self.ep_rank)
             for param in layer.expert_parameters:
                 masks[id(param)] = mask
+        return masks
+
+    def redundant_grad_norm_device_masks(self) -> dict[int, tuple[bool, bool, torch.Tensor]]:
+        if self.redundant_slot_increment_per_device <= 0 or not self.layers:
+            return {}
+        cache_key = tuple((id(layer), layer._cache_generation) for layer in self.layers.values())
+        if self._grad_norm_device_masks_key == cache_key and self._grad_norm_device_masks_cache is not None:
+            return self._grad_norm_device_masks_cache
+        masks: dict[int, tuple[bool, bool, torch.Tensor]] = {}
+        for layer in self.layers.values():
+            if not layer.slot_layout_enabled:
+                continue
+            for param in layer.expert_parameters:
+                dev = _local_tensor_view(param).device
+                masks[id(param)] = layer.grad_norm_owner_mask_for_device(dev, self.ep_rank)
+        self._grad_norm_device_masks_key = cache_key
+        self._grad_norm_device_masks_cache = masks
         return masks
 
     def _planner_collective_backend(self, process_group: dist.ProcessGroup | None = None) -> str | None:
