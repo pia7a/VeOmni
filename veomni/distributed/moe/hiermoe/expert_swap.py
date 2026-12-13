@@ -5353,13 +5353,13 @@ class ExpertSwapManager:
                 return
             previous_layer_key = next(reversed(self._pipeline_grad_futures), None)
             previous_future = None if previous_layer_key is None else self._pipeline_grad_futures[previous_layer_key]
-        if previous_future is not None:
+        device = self._pipeline_device(layer)
+        if previous_future is not None and device.type != "npu":
             wait_started = time.perf_counter()
             self._wait_pipeline_gradient_result(previous_future)
             exposed_ms = (time.perf_counter() - wait_started) * 1000.0
             self._pipeline_grad_window_exposed_ms += exposed_ms
             self._accumulate_metric("hiermoe/pipeline_grad_sync_backpressure_exposed_ms", exposed_ms)
-        device = self._pipeline_device(layer)
         dispatch_event = self._pipeline_ready_event(device)
         with self._pipeline_lock:
             parameter_events = tuple(

@@ -78,8 +78,13 @@ def _is_hiermoe_redundant_slot_expert_param(
         return False
     if tensor_shape[0] % int(para_size) != 0:
         return False
+    from ..distributed.parallel_plan import _hiermoe_initial_layout_path
+
     base_chunk_dim0 = tensor_shape[0] // int(para_size)
-    return target_shape[0] > base_chunk_dim0 and tuple(tensor_shape[1:]) == tuple(target_shape[1:])
+    has_initial_layout = target_shape[0] == base_chunk_dim0 and bool(_hiermoe_initial_layout_path())
+    return (target_shape[0] > base_chunk_dim0 or has_initial_layout) and tuple(tensor_shape[1:]) == tuple(
+        target_shape[1:]
+    )
 
 
 _FLOAT8_DTYPES = tuple(

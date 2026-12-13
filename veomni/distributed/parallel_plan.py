@@ -126,13 +126,17 @@ def _is_hiermoe_redundant_slot_expert_param(
     target_shape: tuple,
     para_size: int,
 ) -> bool:
+    base_chunk_dim0 = tensor_shape[0] // int(para_size) if int(para_size) > 0 and len(tensor_shape) >= 1 else 0
     return bool(
         shard_group == "ep"
         and len(tensor_shape) >= 1
         and len(target_shape) >= 1
         and is_stacked_expert_parameter_name(parameter_name)
         and tensor_shape[0] % int(para_size) == 0
-        and target_shape[0] > tensor_shape[0] // int(para_size)
+        and (
+            target_shape[0] > base_chunk_dim0
+            or (target_shape[0] == base_chunk_dim0 and bool(_hiermoe_initial_layout_path()))
+        )
         and tuple(tensor_shape[1:]) == tuple(target_shape[1:])
     )
 
