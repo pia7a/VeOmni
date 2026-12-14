@@ -2104,7 +2104,11 @@ def _plan_layer(
         num_experts=args.num_experts,
         slots_per_rank=args.slots_per_rank,
     )
-    if args.ep_size % 2 == 0 and topology.total_slots == 2 * args.num_experts:
+    if (
+        capacity.active_replicas == args.num_experts
+        and args.ep_size % 2 == 0
+        and topology.total_slots == 2 * args.num_experts
+    ):
         seed_plan = mirrored_r2_plan(topology)
         seed_key = seed_plan.source_logical_to_physical.tobytes()
         seed_cost = cost_cache.get(seed_key)
